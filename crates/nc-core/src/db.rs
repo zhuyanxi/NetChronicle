@@ -200,8 +200,18 @@ impl Database {
             None => crate::graph::store::GraphInner::new(),
         };
 
-        // 2. Replay the log on top of it.
+        // 2. Scan the log, repair a torn tail, then replay it on top of the snapshot.
         let scan = wal::scan(&wal_path)?;
+        if scan.truncated_tail {
+            let file_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+            tracing::warn!(
+                path = %wal_path.display(),
+                valid_bytes = scan.valid_bytes,
+                file_bytes,
+                "write-ahead log has a torn tail or incomplete header; truncating to the last intact record before replay"
+            );
+            wal::truncate_valid_prefix(&wal_path, scan.valid_bytes)?;
+        }
         let mut replayed = 0u64;
         for record in &scan.records {
             if record.seq <= snapshot_seq {
@@ -216,13 +226,6 @@ impl Database {
                 )?;
             }
             replayed += 1;
-        }
-        if scan.truncated_tail {
-            tracing::warn!(
-                path = %wal_path.display(),
-                valid_bytes = scan.valid_bytes,
-                "write-ahead log ended with a partial frame; replay stopped at the last intact record"
-            );
         }
 
         // 3. Id watermarks. Take the max of what the catalog knows and what the

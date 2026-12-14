@@ -6,7 +6,7 @@
 
 | 层 | 位置 | 运行方式 | 说明 |
 |---|---|---|---|
-| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs` | `cargo test --workspace` | 既有 85 个测试；必须始终通过 |
+| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs` | `cargo test --workspace` | 当前 92 passed + 4 ignored；必须始终通过（WAL 单测已计入） |
 | 查询/API 缺陷复现 | `crates/nc-server/tests/regressions.rs` | `cargo test -p nc-server --test regressions -- --ignored` | 当前以 `#[ignore]` 标记，按 NC 编号等待修复 |
 | 崩溃/恢复复现 | `crates/nc-core/tests/durability.rs`、`crates/nc-server/tests/crash_recovery.rs` | 需要 `test-failpoints` feature，见下 | 写 WAL、快照、提交、目录与子进程崩溃 |
 | 并发/可见性复现 | `crates/nc-core/tests/concurrency.rs` | 需要 `test-failpoints` feature | checkpoint/flush/GC 并发与失败注入 |
@@ -40,12 +40,10 @@ cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 
 ## 3. 已知缺陷复现矩阵
 
-截至 2026-12-14，共 19 个 `#[ignore]` 复现用例，全部失败；通过的基线用例见 3.1。
+截至 2026-12-14，共 17 个 `#[ignore]` 复现用例，全部失败；已修复的 NC-002 回归用例见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **102 passed / 17 ignored / 0 failed**。
 
 | 任务 | 复现用例 | 文件 | 当前症状 |
 |---|---|---|---|
-| NC-002 | `restart_then_write_breaks_recovery` | `crates/nc-core/tests/durability.rs` | 重启后写入覆盖 WAL 头，第三次打开报 `bad magic header` |
-| NC-002 | `server_restart_then_write_before_checkpoint_breaks_recovery` | `crates/nc-server/tests/crash_recovery.rs` | 真实子进程 SIGKILL 复现，第三次启动退出码 1 |
 | NC-003 | `wal_only_recovery_preserves_symbols_and_identity` | `crates/nc-core/tests/durability.rs` | 恢复后 kind/type 为空，按 `kind+key` 查询失败/身份分裂 |
 | NC-003 | `wal_replay_after_snapshot_restores_new_symbols` | `crates/nc-core/tests/durability.rs` | snapshot 之后新增的 kind/type 在 WAL 回放中丢失 |
 | NC-004 | `invalid_batch_leaves_no_partial_state` | `crates/nc-core/tests/durability.rs` | 非法批次返回 400 但留下实体/版本/commit_seq/change 事件 |
@@ -66,7 +64,22 @@ cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 
 尚未预置复现用例的任务（NC-008、NC-012–NC-022）在实施时应按同样格式补充测试。
 
-### 3.1 通过的基线用例
+### 3.1 已修复回归（NC-002）
+
+以下用例已取消 `#[ignore]` 并进入常规 feature-gated 套件，验证 WAL 重开追加、torn-tail 截断与损坏策略：
+
+- `restart_then_write_recovers_without_corrupting_wal`（`crates/nc-core/tests/durability.rs`）：进程重开后追加写入不再覆盖 WAL 头，第三次打开恢复成功。
+- `server_restart_then_write_recovers_without_corrupting_wal`（`crates/nc-server/tests/crash_recovery.rs`）：真实子进程两次 SIGKILL 后第三次启动成功并保留两条实体。
+- `torn_wal_tail_is_truncated_before_next_append`、`short_wal_header_is_reinitialized_on_open`、`bad_magic_wal_aborts_startup`（`crates/nc-core/tests/durability.rs`）：torn tail/短残头/坏 magic 三种恢复策略。
+- `graph::wal::tests::*` 新增单测（`crates/nc-core/src/graph/wal.rs`）：重开追加、truncate 后重开、torn tail 与 mid-file 损坏截断后再追加（含 `bytes()`/`batches()` 校验）、短头与坏 magic。
+
+当前恢复策略：
+
+- 0–7 字节残头：视为创建期 torn header，告警并重新初始化（不会丢任何完整帧）。
+- 有效 header 之后的坏帧/截断帧（包括后面仍有字节的 mid-file 损坏）：仅重放其前的完整帧，随后截断 WAL 到 `valid_bytes` 再允许追加；告警包含有效字节数与文件大小。
+- 至少 8 字节但 magic 错误：启动直接失败并保留原文件，不覆写、不当作空库启动。
+
+### 3.2 通过的基线用例
 
 这些用例与故障注入/子进程 helper 一起验证测试基座本身：
 

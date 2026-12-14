@@ -1,7 +1,7 @@
 //! Storage durability and recovery reproductions.
 //!
-//! The `#[ignore]` tests currently fail against the v0.1.0 engine and track the
-//! remediation tasks named in their ignore reason. Run them with:
+//! The `#[ignore]` tests track the remediation tasks named in their ignore
+//! reason and currently fail until those tasks land. Run them with:
 //!
 //! ```text
 //! cargo test -p nc-core --features test-failpoints --test durability -- --ignored
@@ -14,14 +14,27 @@ mod support;
 
 use std::sync::Arc;
 
+use nc_core::db::Database;
 use nc_core::failpoints::{self, names, session};
 use nc_core::model::EntityRef;
 use nc_core::query::TimeContext;
 use support::{entity, open_db, relation, relation_no_autocreate, try_open_db, MemCatalog};
 
+fn keys_at(db: &Database, at: i64) -> Vec<String> {
+    let mut keys: Vec<String> = db
+        .query()
+        .as_of(TimeContext::at(at), &[], &[], 10, false)
+        .unwrap()
+        .nodes
+        .into_iter()
+        .map(|node| node.key)
+        .collect();
+    keys.sort();
+    keys
+}
+
 #[test]
-#[ignore = "blocked by NC-002: WAL reopen writes at offset 0 and corrupts its header"]
-fn restart_then_write_breaks_recovery() {
+fn restart_then_write_recovers_without_corrupting_wal() {
     let _session = session();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("data");
@@ -47,6 +60,90 @@ fn restart_then_write_breaks_recovery() {
         .as_of(TimeContext::at(300), &[], &[], 10, false)
         .unwrap();
     assert_eq!(graph.nodes.len(), 2);
+}
+
+#[test]
+fn torn_wal_tail_is_truncated_before_next_append() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+
+    {
+        let db = open_db(&dir, Arc::clone(&catalog));
+        db.ingest_graph(&[entity("c", "A", 100, &[])], &[]).unwrap();
+        db.ingest_graph(&[entity("c", "B", 200, &[])], &[]).unwrap();
+    }
+
+    // Corrupt the trailing frame's checksum: A is intact, B is a torn tail.
+    let wal_path = dir.join("graph").join("graph.wal");
+    let mut bytes = std::fs::read(&wal_path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&wal_path, &bytes).unwrap();
+
+    {
+        let db = open_db(&dir, Arc::clone(&catalog));
+        assert_eq!(
+            keys_at(&db, 300),
+            vec!["A"],
+            "recovery must replay the intact prefix and drop the torn frame"
+        );
+        // Appending after recovery must remain readable on the next reopen.
+        db.ingest_graph(&[entity("c", "C", 300, &[])], &[]).unwrap();
+    }
+
+    let db = open_db(&dir, catalog);
+    assert_eq!(keys_at(&db, 400), vec!["A", "C"]);
+}
+
+#[test]
+fn short_wal_header_is_reinitialized_on_open() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    std::fs::create_dir_all(dir.join("graph")).unwrap();
+    let wal_path = dir.join("graph").join("graph.wal");
+    std::fs::write(&wal_path, b"NCWA").unwrap();
+    let catalog = Arc::new(MemCatalog::default());
+
+    {
+        let db = open_db(&dir, Arc::clone(&catalog));
+        assert_eq!(db.stats().entities, 0);
+        db.ingest_graph(&[entity("c", "A", 100, &[])], &[]).unwrap();
+    }
+    assert_eq!(&std::fs::read(&wal_path).unwrap()[..8], b"NCWAL001");
+
+    let db = open_db(&dir, catalog);
+    assert_eq!(keys_at(&db, 300), vec!["A"]);
+}
+
+#[test]
+fn bad_magic_wal_aborts_startup() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    {
+        let db = open_db(&dir, Arc::clone(&catalog));
+        db.ingest_graph(&[entity("c", "A", 100, &[])], &[]).unwrap();
+    }
+
+    let wal_path = dir.join("graph").join("graph.wal");
+    let mut bytes = std::fs::read(&wal_path).unwrap();
+    bytes[..8].copy_from_slice(b"BADMAGIC");
+    std::fs::write(&wal_path, &bytes).unwrap();
+
+    let err = try_open_db(&dir, catalog).expect_err("bad magic must abort startup");
+    assert!(
+        err.to_string().contains("bad magic header"),
+        "startup error must identify the corrupt header: {err}"
+    );
+    assert_eq!(
+        &std::fs::read(&wal_path).unwrap()[..8],
+        b"BADMAGIC",
+        "recovery must not overwrite a corrupt WAL header"
+    );
 }
 
 #[test]

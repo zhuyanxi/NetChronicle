@@ -29,7 +29,7 @@
 | 顺序 | ID | 优先级 | 任务 | 直接依赖 | 规模 | 状态 |
 |---:|---|---|---|---|---|---|
 | 1 | NC-001 | P0 | 崩溃/并发测试基座与缺陷复现用例 | — | M | 已完成（复现基线） |
-| 2 | NC-002 | P0 | 修复 WAL 打开定位、torn-tail 截断与追加语义 | NC-001 | S | 待办 |
+| 2 | NC-002 | P0 | 修复 WAL 打开定位、torn-tail 截断与追加语义 | NC-001 | S | 已完成 |
 | 3 | NC-003 | P0 | 恢复图符号表与全部 ID 高水位 | NC-001, NC-002 | M/L | 待办 |
 | 4 | NC-004 | P0 | 提交路径原子化、全量预校验与 WAL 失败语义 | NC-001, NC-002 | M | 待办 |
 | 5 | NC-005 | P0 | checkpoint 原子协议、单飞互斥与失败重挂 | NC-001, NC-002, NC-004 | M | 待办 |
@@ -187,13 +187,13 @@ flowchart TD
 - 新增 `test-failpoints` feature（`nc-core` / `nc-meta` / `nc-server`）与 `nc_core::failpoints` 模块，覆盖 WAL append/truncate、WAL detach/attach、snapshot save、segment write、metrics flush、GC remove、SQLite catalog 写入 hook；默认构建不编译 hook。
 - 新增测试支持：`crates/nc-core/tests/support/mod.rs`、`crates/nc-server/tests/support/mod.rs`（真实子进程、SIGKILL/SIGTERM、`/v1/health` 轮询、最小 HTTP 客户端、可重开 `MemCatalog`）。
 - 新增复现套件：`crates/nc-core/tests/durability.rs`（7 ignored + 1 通过基线）、`crates/nc-core/tests/concurrency.rs`（5 ignored）、`crates/nc-server/tests/crash_recovery.rs`（3 ignored + 1 通过基线）、`crates/nc-server/tests/regressions.rs`（4 ignored）。
-- 新增入口与说明：`./scripts/run-repro-tests.sh` 与 [testing.md](testing.md)；当前 19 个 `#[ignore]` 复现用例全部稳定失败，失败信息对应 NC-002–NC-011 的缺陷。
+- 新增入口与说明：`./scripts/run-repro-tests.sh` 与 [testing.md](testing.md)；实现时 19 个 `#[ignore]` 复现用例全部稳定失败；NC-002 完成后剩余 17 个，对应 NC-003–NC-011 的缺陷。
 
 ---
 
 ### NC-002 — 修复 WAL 打开定位、torn-tail 截断与追加语义 `P0`
 
-- **规模**：S ｜ **状态**：待办
+- **规模**：S ｜ **状态**：已完成
 - **依赖**：NC-001
 - **主要文件**：`crates/nc-core/src/graph/wal.rs`、`crates/nc-core/src/db.rs`、`crates/nc-core/tests/`（新增 durability 用例）
 
@@ -212,6 +212,14 @@ flowchart TD
 - 重启后写入不会覆盖既有 WAL；`kill -9` 后再次启动可恢复已 ACK 批次。
 - torn-tail 截断后再追加的数据可被下次回放读到。
 - 新增单测/集成测试通过；原 `wal_replay_without_snapshot_rebuilds_history` 不回归。
+
+**实施记录（2026-12-14）**：
+
+- `WalWriter::open` 改为 append 模式：校验已有 header 的 magic 后定位到 EOF；0–7 字节残头告警并重新初始化；文件 ≥ 8 字节但 magic 错误时返回 `NcError::Wal`，不覆写原文件。
+- `wal::scan` 将 0–7 字节残头报告为 `truncated_tail = true, valid_bytes = 0`；`Database::open` 在回放前按 `valid_bytes` 调用 `wal::truncate_valid_prefix` 截断 torn tail，再打开 WAL 追加。坏 magic 仍中止启动。
+- `truncate()` 重置 `batches`，`bytes()` 与实际文件长度同步；补充 7 个 WAL 单测（重开追加、truncate 后重开、torn tail 与 mid-file 损坏截断后再追加、短头、坏 magic、空文件）。
+- 取消 NC-002 两个复现用例的 `#[ignore]`：`restart_then_write_recovers_without_corrupting_wal`、`server_restart_then_write_recovers_without_corrupting_wal`（真实子进程 SIGKILL 路径）；新增集成回归 `torn_wal_tail_is_truncated_before_next_append`、`short_wal_header_is_reinitialized_on_open`、`bad_magic_wal_aborts_startup`。
+- 更新 `docs/architecture.md` 的 WAL/recovery 语义与 [testing.md](testing.md) 回归矩阵；验证：WAL 单测 11/11、durability 5 passed/6 ignored、crash_recovery 2 passed/2 ignored、all-features 102 passed/17 ignored；剩余 17 个复现仍按预期失败。
 
 ---
 

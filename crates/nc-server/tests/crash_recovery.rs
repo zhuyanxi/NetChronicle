@@ -72,8 +72,7 @@ fn seed_metric(state: &AppState) -> u64 {
 }
 
 #[test]
-#[ignore = "blocked by NC-002: WAL reopened by a second process overwrites its header on write"]
-fn server_restart_then_write_before_checkpoint_breaks_recovery() {
+fn server_restart_then_write_recovers_without_corrupting_wal() {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
 

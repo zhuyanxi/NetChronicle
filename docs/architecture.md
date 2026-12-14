@@ -119,13 +119,20 @@ engine deliberately has one recovery mode.
 ### 2.5 Durability
 
 * **WAL** (`graph/graph.wal`): `[u32 len][u32 crc32][payload]` frames, one per batch.
-  Recovery stops at the first frame that does not line up and reports the byte offset of the
-  last intact frame; a torn tail is therefore a warning, not a corruption.
+  The writer opens an existing log in append mode and positions at EOF after validating
+  the header, so a reopen never starts writing at offset 0. Recovery scans from the start:
+  intact frames before the first bad or partial frame are replayed, then the file is
+  truncated to the end of that intact prefix (`valid_bytes`) before appending resumes.
+  A 0–7 byte incomplete header is treated as a torn header and reinitialized with a warning;
+  a file of at least 8 bytes with the wrong magic is rejected as corrupt rather than
+  silently treated as empty or appended to. A torn tail is therefore a warning with explicit
+  truncation, not a silent corruption.
 * **Snapshot** (`graph/snapshot.ncs`): magic, length, payload, crc32. Written to a temp file
   and renamed, so a crash mid-write cannot leave a snapshot that looks current.
-* **Recovery**: load snapshot → replay frames with `seq > snapshot.commit_seq` → rebuild
-  adjacency from the edges → serve. No repair mode, no silent empty database: a checksum
-  failure aborts startup.
+* **Recovery**: load snapshot → scan and repair the WAL tail → replay frames with
+  `seq > snapshot.commit_seq` → rebuild adjacency from the edges → serve. A snapshot
+  checksum failure or a WAL with a bad magic header aborts startup: the process does not
+  come up on an empty database in place of a corrupt one.
 
 Id watermarks are persisted to SQLite in blocks of 4096 *before* the ids are used. A crash can
 burn ids; it can never recycle them.
