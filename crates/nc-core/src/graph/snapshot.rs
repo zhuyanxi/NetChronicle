@@ -324,6 +324,13 @@ impl GraphSnapshot {
 
     /// Writes the snapshot atomically to `path`.
     pub fn save(&self, path: &Path) -> NcResult<u64> {
+        #[cfg(feature = "test-failpoints")]
+        crate::failpoints::hit(crate::failpoints::names::SNAPSHOT_SAVE_BEFORE).map_err(|msg| {
+            NcError::Snapshot {
+                path: path.display().to_string(),
+                msg,
+            }
+        })?;
         let payload = self.encode();
         let crc = crc32fast::hash(&payload);
         let mut out = Vec::with_capacity(payload.len() + 16);
@@ -347,6 +354,13 @@ impl GraphSnapshot {
                 .map_err(|e| NcError::io(tmp.display().to_string(), e))?;
         }
         std::fs::rename(&tmp, path).map_err(|e| NcError::io(path.display().to_string(), e))?;
+        #[cfg(feature = "test-failpoints")]
+        crate::failpoints::hit(crate::failpoints::names::SNAPSHOT_SAVE_AFTER).map_err(|msg| {
+            NcError::Snapshot {
+                path: path.display().to_string(),
+                msg,
+            }
+        })?;
         Ok(out.len() as u64)
     }
 

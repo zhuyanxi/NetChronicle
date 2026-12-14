@@ -42,6 +42,17 @@ fn map_err(e: rusqlite::Error) -> NcError {
     NcError::Unavailable(format!("sqlite: {e}"))
 }
 
+#[cfg(feature = "test-failpoints")]
+fn failpoint(name: &'static str) -> NcResult<()> {
+    nc_core::failpoints::hit(name)
+        .map_err(|msg| NcError::Unavailable(format!("sqlite failpoint: {msg}")))
+}
+
+#[cfg(not(feature = "test-failpoints"))]
+fn failpoint(_name: &'static str) -> NcResult<()> {
+    Ok(())
+}
+
 /// The metadata database.
 pub struct MetaStore {
     conn: Mutex<Connection>,
@@ -266,6 +277,7 @@ impl MetaStore {
 
 impl Catalog for MetaStore {
     fn reserve_id(&self, kind: IdKind, high_water: u64) -> NcResult<()> {
+        failpoint("meta.reserve_id.before")?;
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO seq(name, high_water) VALUES(?1, ?2)
@@ -291,6 +303,7 @@ impl Catalog for MetaStore {
 
     fn save_segment(&self, row: &SegmentRow) -> NcResult<()> {
         let mut conn = self.conn.lock();
+        failpoint("meta.save_segment.before")?;
         let tx = conn.transaction().map_err(map_err)?;
         tx.execute(
             "INSERT INTO segments(id, path, start_ts, end_ts, bytes, series_count, created_at)
@@ -367,6 +380,7 @@ impl Catalog for MetaStore {
 
     fn delete_segment(&self, id: u64) -> NcResult<()> {
         let mut conn = self.conn.lock();
+        failpoint("meta.delete_segment.before")?;
         let tx = conn.transaction().map_err(map_err)?;
         tx.execute(
             "DELETE FROM segment_series WHERE segment_id=?1",
@@ -381,6 +395,7 @@ impl Catalog for MetaStore {
 
     fn save_series(&self, rows: &[SeriesRow]) -> NcResult<()> {
         let mut conn = self.conn.lock();
+        failpoint("meta.save_series.before")?;
         let tx = conn.transaction().map_err(map_err)?;
         {
             let mut stmt = tx
@@ -436,6 +451,7 @@ impl Catalog for MetaStore {
 
     fn save_symbols(&self, names: &[String]) -> NcResult<()> {
         let mut conn = self.conn.lock();
+        failpoint("meta.save_symbols.before")?;
         let tx = conn.transaction().map_err(map_err)?;
         {
             let mut stmt = tx
@@ -470,6 +486,7 @@ impl Catalog for MetaStore {
             return Ok(());
         }
         let mut conn = self.conn.lock();
+        failpoint("meta.save_entities.before")?;
         let tx = conn.transaction().map_err(map_err)?;
         {
             let mut stmt = tx
@@ -492,6 +509,7 @@ impl Catalog for MetaStore {
             return Ok(());
         }
         let mut conn = self.conn.lock();
+        failpoint("meta.save_relations.before")?;
         let tx = conn.transaction().map_err(map_err)?;
         {
             let mut stmt = tx

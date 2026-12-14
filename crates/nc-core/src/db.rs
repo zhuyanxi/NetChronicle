@@ -354,12 +354,24 @@ impl Database {
         // Truncate only after the snapshot is durably on disk: a crash between
         // the two steps replays records that are already in the snapshot, which
         // the seq filter then ignores.
+        #[cfg(feature = "test-failpoints")]
+        crate::failpoints::hit(crate::failpoints::names::WAL_DETACH_BEFORE)
+            .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
         let log = self.graph.detach_log();
+        #[cfg(feature = "test-failpoints")]
+        crate::failpoints::hit(crate::failpoints::names::WAL_DETACH_AFTER)
+            .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
         if let Some(wal) = self.wal.as_ref() {
             wal.truncate()?;
         }
         if let Some(log) = log {
+            #[cfg(feature = "test-failpoints")]
+            crate::failpoints::hit(crate::failpoints::names::WAL_ATTACH_BEFORE)
+                .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
             self.graph.attach_log(log);
+            #[cfg(feature = "test-failpoints")]
+            crate::failpoints::hit(crate::failpoints::names::WAL_ATTACH_AFTER)
+                .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
         }
         Ok(Some(bytes))
     }

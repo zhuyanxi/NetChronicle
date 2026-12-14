@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "NetChronicle metadata, catalog and sqlite-backed job scheduler"
 
+[features]
+test-failpoints = ["nc-core/test-failpoints"]
+
 [dependencies]
 nc-core.workspace = true
 thiserror.workspace = true

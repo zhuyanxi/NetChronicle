@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "NetChronicle temporal graph + columnar metric storage engine"
 
+[features]
+# Compiles deterministic failpoint hooks used by crash/concurrency tests.
+# Default builds contain no hook code.
+test-failpoints = []
+
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
@@ -16,3 +21,13 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[test]]
+name = "durability"
+path = "tests/durability.rs"
+required-features = ["test-failpoints"]
+
+[[test]]
+name = "concurrency"
+path = "tests/concurrency.rs"
+required-features = ["test-failpoints"]

@@ -32,6 +32,8 @@
 pub mod codec;
 pub mod db;
 pub mod error;
+#[cfg(feature = "test-failpoints")]
+pub mod failpoints;
 pub mod graph;
 pub mod metrics;
 pub mod model;

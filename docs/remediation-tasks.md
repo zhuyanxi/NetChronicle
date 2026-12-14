@@ -28,7 +28,7 @@
 
 | 顺序 | ID | 优先级 | 任务 | 直接依赖 | 规模 | 状态 |
 |---:|---|---|---|---|---|---|
-| 1 | NC-001 | P0 | 崩溃/并发测试基座与缺陷复现用例 | — | M | 待办 |
+| 1 | NC-001 | P0 | 崩溃/并发测试基座与缺陷复现用例 | — | M | 已完成（复现基线） |
 | 2 | NC-002 | P0 | 修复 WAL 打开定位、torn-tail 截断与追加语义 | NC-001 | S | 待办 |
 | 3 | NC-003 | P0 | 恢复图符号表与全部 ID 高水位 | NC-001, NC-002 | M/L | 待办 |
 | 4 | NC-004 | P0 | 提交路径原子化、全量预校验与 WAL 失败语义 | NC-001, NC-002 | M | 待办 |
@@ -154,7 +154,7 @@ flowchart TD
 
 ### NC-001 — 崩溃/并发测试基座与缺陷复现用例 `P0`
 
-- **规模**：M ｜ **状态**：待办
+- **规模**：M ｜ **状态**：已完成（复现基线；待 P0 用例转绿后关闭）
 - **依赖**：无
 - **主要文件**：`crates/nc-core/tests/`、`crates/nc-server/tests/`、测试辅助模块；可能为故障注入新增 Cargo feature 或内部 hook
 
@@ -181,6 +181,13 @@ flowchart TD
 - 崩溃/并发测试可重复运行，不依赖固定 `sleep`；单次 `cargo test --workspace` 时长可控。
 
 **备注**：与 NC-019 的 CI 门禁配合；故障注入 hook 不能只在库的 `#[cfg(test)]` 单测内可用，集成/崩溃测试需要能通过 feature 或测试 API 触发。
+
+**实施记录（2026-12-14）**：
+
+- 新增 `test-failpoints` feature（`nc-core` / `nc-meta` / `nc-server`）与 `nc_core::failpoints` 模块，覆盖 WAL append/truncate、WAL detach/attach、snapshot save、segment write、metrics flush、GC remove、SQLite catalog 写入 hook；默认构建不编译 hook。
+- 新增测试支持：`crates/nc-core/tests/support/mod.rs`、`crates/nc-server/tests/support/mod.rs`（真实子进程、SIGKILL/SIGTERM、`/v1/health` 轮询、最小 HTTP 客户端、可重开 `MemCatalog`）。
+- 新增复现套件：`crates/nc-core/tests/durability.rs`（7 ignored + 1 通过基线）、`crates/nc-core/tests/concurrency.rs`（5 ignored）、`crates/nc-server/tests/crash_recovery.rs`（3 ignored + 1 通过基线）、`crates/nc-server/tests/regressions.rs`（4 ignored）。
+- 新增入口与说明：`./scripts/run-repro-tests.sh` 与 [testing.md](testing.md)；当前 19 个 `#[ignore]` 复现用例全部稳定失败，失败信息对应 NC-002–NC-011 的缺陷。
 
 ---
 

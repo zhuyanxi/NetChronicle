@@ -13,6 +13,9 @@ path = "src/lib.rs"
 name = "netchronicle"
 path = "src/main.rs"
 
+[features]
+test-failpoints = ["nc-core/test-failpoints", "nc-meta/test-failpoints"]
+
 [dependencies]
 nc-core.workspace = true
 nc-meta.workspace = true
@@ -34,3 +37,8 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 tower.workspace = true
 http-body-util.workspace = true
 tempfile.workspace = true
+
+[[test]]
+name = "crash_recovery"
+path = "tests/crash_recovery.rs"
+required-features = ["test-failpoints"]

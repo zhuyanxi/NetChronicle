@@ -57,6 +57,9 @@ pub fn write_segment(
     series: &[(u64, u32, Vec<Point>)],
     compress: bool,
 ) -> NcResult<SegmentMeta> {
+    #[cfg(feature = "test-failpoints")]
+    crate::failpoints::hit(crate::failpoints::names::SEGMENT_WRITE_BEFORE)
+        .map_err(|msg| NcError::Block { block: id, msg })?;
     std::fs::create_dir_all(dir).map_err(|e| NcError::io(dir.display().to_string(), e))?;
     let mut payload = Encoder::with_capacity(series.len() * 32);
     for (sid, metric, points) in series {
@@ -102,6 +105,9 @@ pub fn write_segment(
             .map_err(|e| NcError::io(tmp.display().to_string(), e))?;
     }
     std::fs::rename(&tmp, &path).map_err(|e| NcError::io(path.display().to_string(), e))?;
+    #[cfg(feature = "test-failpoints")]
+    crate::failpoints::hit(crate::failpoints::names::SEGMENT_WRITE_AFTER)
+        .map_err(|msg| NcError::Block { block: id, msg })?;
 
     Ok(SegmentMeta {
         id,

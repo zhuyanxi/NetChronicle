@@ -141,6 +141,9 @@ impl WalWriter {
     /// Truncates the log to its header. Called after a snapshot has captured
     /// everything the log described.
     pub fn truncate(&self) -> NcResult<()> {
+        #[cfg(feature = "test-failpoints")]
+        crate::failpoints::hit(crate::failpoints::names::WAL_TRUNCATE_BEFORE)
+            .map_err(|msg| NcError::Wal { seq: 0, msg })?;
         let mut state = self.state.lock();
         state
             .file
@@ -159,6 +162,10 @@ impl WalWriter {
             .sync_all()
             .map_err(|e| NcError::io(state.path.display().to_string(), e))?;
         state.bytes = HEADER_LEN as u64;
+        drop(state);
+        #[cfg(feature = "test-failpoints")]
+        crate::failpoints::hit(crate::failpoints::names::WAL_TRUNCATE_AFTER)
+            .map_err(|msg| NcError::Wal { seq: 0, msg })?;
         Ok(())
     }
 }
@@ -168,6 +175,13 @@ impl CommitLog for WalWriter {
         if ops.is_empty() {
             return Ok(());
         }
+        #[cfg(feature = "test-failpoints")]
+        crate::failpoints::hit(crate::failpoints::names::WAL_APPEND_BEFORE).map_err(|msg| {
+            NcError::Wal {
+                seq: ops[0].commit_seq(),
+                msg,
+            }
+        })?;
         let mut state = self.state.lock();
         let mut payload = Encoder::with_capacity(256);
         payload.varint(ops[0].commit_seq());
@@ -195,6 +209,14 @@ impl CommitLog for WalWriter {
                 .sync_data()
                 .map_err(|e| NcError::io(state.path.display().to_string(), e))?;
         }
+        drop(state);
+        #[cfg(feature = "test-failpoints")]
+        crate::failpoints::hit(crate::failpoints::names::WAL_APPEND_AFTER).map_err(|msg| {
+            NcError::Wal {
+                seq: ops[0].commit_seq(),
+                msg,
+            }
+        })?;
         Ok(())
     }
 }

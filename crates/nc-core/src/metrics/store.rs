@@ -420,6 +420,9 @@ impl MetricStore {
     ///
     /// Returns the new segment metadata, or None when nothing was buffered.
     pub fn flush(&self) -> NcResult<Option<SegmentMeta>> {
+        #[cfg(feature = "test-failpoints")]
+        crate::failpoints::hit(crate::failpoints::names::METRICS_FLUSH_BEFORE)
+            .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
         let mut g = self.inner.write();
         if g.buffers.is_empty() {
             return Ok(None);
@@ -444,6 +447,9 @@ impl MetricStore {
         let segment_id = g.next_segment;
         g.next_segment += 1;
         drop(g);
+        #[cfg(feature = "test-failpoints")]
+        crate::failpoints::hit(crate::failpoints::names::METRICS_FLUSH_BEFORE_WRITE)
+            .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
 
         let meta =
             segment::write_segment(&self.dir, segment_id, start, end, &prepared, self.compress)?;
@@ -459,6 +465,10 @@ impl MetricStore {
             }
         }
         g.segments.insert(meta.id, meta.clone());
+        drop(g);
+        #[cfg(feature = "test-failpoints")]
+        crate::failpoints::hit(crate::failpoints::names::METRICS_FLUSH_AFTER)
+            .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
         Ok(Some(meta))
     }
 
@@ -668,7 +678,13 @@ impl MetricStore {
         let mut removed = 0usize;
         let mut bytes = 0u64;
         for meta in doomed {
+            #[cfg(feature = "test-failpoints")]
+            crate::failpoints::hit(crate::failpoints::names::METRICS_GC_REMOVE_BEFORE)
+                .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
             segment::remove(&meta)?;
+            #[cfg(feature = "test-failpoints")]
+            crate::failpoints::hit(crate::failpoints::names::METRICS_GC_REMOVE_AFTER)
+                .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
             bytes += meta.bytes;
             removed += 1;
             let mut g = self.inner.write();
