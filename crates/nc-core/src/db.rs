@@ -217,6 +217,14 @@ impl Database {
             if record.seq <= snapshot_seq {
                 continue;
             }
+            for (id, name) in &record.symbols {
+                inner
+                    .restore_symbol(*id, name)
+                    .map_err(|err| NcError::Wal {
+                        seq: record.seq,
+                        msg: err.to_string(),
+                    })?;
+            }
             for op in &record.ops {
                 crate::graph::store::apply_op(
                     &mut inner,
@@ -227,16 +235,26 @@ impl Database {
             }
             replayed += 1;
         }
+        inner.validate_symbols()?;
 
-        // 3. Id watermarks. Take the max of what the catalog knows and what the
-        //    recovered graph implies, so ids are never handed out twice.
+        // 3. Id watermarks. Derive next ids from the snapshot + replayed graph,
+        //    then raise them to the catalog high-water marks when those are
+        //    ahead. Ceilings are reset to the resulting next ids so a failed
+        //    reservation can never leave a silently advanced ceiling.
+        inner.reconcile_id_counters();
+        let mut series_high_water = 0u64;
         if let Some(cat) = catalog.as_ref() {
             let e = cat.id_high_water(IdKind::Entity)?;
             let r = cat.id_high_water(IdKind::Relation)?;
-            inner.next_entity = inner.next_entity.max(e.max(1));
-            inner.entity_ceiling = inner.next_entity;
-            inner.next_relation = inner.next_relation.max(r.max(1));
-            inner.relation_ceiling = inner.next_relation;
+            series_high_water = cat.id_high_water(IdKind::Series)?;
+            if e > inner.next_entity {
+                inner.next_entity = e;
+                inner.entity_ceiling = e;
+            }
+            if r > inner.next_relation {
+                inner.next_relation = r;
+                inner.relation_ceiling = r;
+            }
         }
 
         let high_water: Option<Arc<dyn IdHighWater>> = catalog
@@ -274,6 +292,7 @@ impl Database {
                 symbols,
                 series.iter().map(|s| (s.id, s.owner, s.metric)).collect(),
                 seg_metas,
+                series_high_water,
             );
         }
 

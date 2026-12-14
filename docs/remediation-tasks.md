@@ -30,7 +30,7 @@
 |---:|---|---|---|---|---|---|
 | 1 | NC-001 | P0 | 崩溃/并发测试基座与缺陷复现用例 | — | M | 已完成（复现基线） |
 | 2 | NC-002 | P0 | 修复 WAL 打开定位、torn-tail 截断与追加语义 | NC-001 | S | 已完成 |
-| 3 | NC-003 | P0 | 恢复图符号表与全部 ID 高水位 | NC-001, NC-002 | M/L | 待办 |
+| 3 | NC-003 | P0 | 恢复图符号表与全部 ID 高水位 | NC-001, NC-002 | M/L | 已完成 |
 | 4 | NC-004 | P0 | 提交路径原子化、全量预校验与 WAL 失败语义 | NC-001, NC-002 | M | 待办 |
 | 5 | NC-005 | P0 | checkpoint 原子协议、单飞互斥与失败重挂 | NC-001, NC-002, NC-004 | M | 待办 |
 | 6 | NC-006 | P1 | 指标 ACK/flush 可见性与失败恢复 | NC-001 | M | 待办 |
@@ -187,7 +187,7 @@ flowchart TD
 - 新增 `test-failpoints` feature（`nc-core` / `nc-meta` / `nc-server`）与 `nc_core::failpoints` 模块，覆盖 WAL append/truncate、WAL detach/attach、snapshot save、segment write、metrics flush、GC remove、SQLite catalog 写入 hook；默认构建不编译 hook。
 - 新增测试支持：`crates/nc-core/tests/support/mod.rs`、`crates/nc-server/tests/support/mod.rs`（真实子进程、SIGKILL/SIGTERM、`/v1/health` 轮询、最小 HTTP 客户端、可重开 `MemCatalog`）。
 - 新增复现套件：`crates/nc-core/tests/durability.rs`（7 ignored + 1 通过基线）、`crates/nc-core/tests/concurrency.rs`（5 ignored）、`crates/nc-server/tests/crash_recovery.rs`（3 ignored + 1 通过基线）、`crates/nc-server/tests/regressions.rs`（4 ignored）。
-- 新增入口与说明：`./scripts/run-repro-tests.sh` 与 [testing.md](testing.md)；实现时 19 个 `#[ignore]` 复现用例全部稳定失败；NC-002 完成后剩余 17 个，对应 NC-003–NC-011 的缺陷。
+- 新增入口与说明：`./scripts/run-repro-tests.sh` 与 [testing.md](testing.md)；实现时 19 个 `#[ignore]` 复现用例全部稳定失败；NC-002、NC-003 完成后剩余 15 个，对应 NC-004–NC-007、NC-009–NC-011 的缺陷。
 
 ---
 
@@ -225,7 +225,7 @@ flowchart TD
 
 ### NC-003 — 恢复图符号表与全部 ID 高水位 `P0`
 
-- **规模**：M/L ｜ **状态**：待办
+- **规模**：M/L ｜ **状态**：已完成
 - **依赖**：NC-001, NC-002
 - **主要文件**：`crates/nc-core/src/graph/wal.rs`、`crates/nc-core/src/graph/mod.rs`、`crates/nc-core/src/graph/store.rs`、`crates/nc-core/src/db.rs`、`crates/nc-core/src/metrics/store.rs`
 
@@ -245,6 +245,15 @@ flowchart TD
 - 重启后新增同名 kind 不会贴错标签或创建重复实体；ID 不被复用。
 - 原 `wal_replay_without_snapshot_rebuilds_history` 扩展为同时断言 kind/type/身份；新增测试通过。
 - 文档说明 WAL 符号恢复机制与 ID 预留边界。
+
+**实施记录（2026-12-14）**：
+
+- WAL 帧尾部新增 graph symbol table（`varint(count) + (id, name)*`）；`CommitLog` 增加默认 `append_with_symbols`，`GraphStore::commit` 随批次写入当前完整 interner，`WalWriter::append` 保持兼容（空表）。旧帧无尾部表仍可解码（空符号表）；新帧 CRC 覆盖符号表。
+- 回放时在重放每个 WAL 记录前调用 `GraphInner::restore_symbol` 按精确 id 恢复符号（校验名称冲突、乱序、重复名）；回放后 `validate_symbols` 校验所有实体 kind 与关系 rel_type 可解析，缺失时中止启动而非返回空标签。
+- ID 高水位：`apply_op` 更新 `next_entity`/`next_relation`；`GraphInner::reconcile_id_counters` 从 snapshot + 回放后的实际最大 id 推导 next 并重置 ceiling；`Database::open` 再与 catalog 的 entity/relation/series 高水位取最大值；series 高水位传入 `restore_catalog` 初始化 `next_series`/`series_ceiling`。
+- 预留语义：`alloc_range` 与新增 `alloc_series_id` 仅在 `reserve` 成功后提交 ceiling，失败不推进；无 catalog 路径不再重号。
+- 取消两个 NC-003 复现的 `#[ignore]`；新增 6 个 durability 回归（无 catalog id 推导、snapshot+WAL+catalog 落后、entity/series reserve 失败、series 高水位重启、未解析符号中止）、2 个 store 单测、2 个 WAL 单测，并扩展 `wal_replay_without_snapshot_rebuilds_history` 的 kind/type/身份断言。
+- 更新 `docs/architecture.md` 与 [testing.md](testing.md)；验证：all-features **114 passed / 15 ignored / 0 failed**，剩余 15 个复现仍按预期失败，fmt/clippy 通过。
 
 ---
 

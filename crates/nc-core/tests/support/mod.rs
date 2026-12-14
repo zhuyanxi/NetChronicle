@@ -10,7 +10,7 @@ use nc_core::graph::store::{EntityEvent, RelationEvent};
 use nc_core::graph::wal::SyncMode;
 use nc_core::metrics::store::{MetricSample, Owner};
 use nc_core::model::{EntityRef, PropValue, Props};
-use nc_core::{Database, IdKind, NcResult, RelationId};
+use nc_core::{Database, IdKind, NcError, NcResult, RelationId};
 use parking_lot::Mutex;
 
 /// Minimal persistent catalog used across database reopens in tests.
@@ -22,10 +22,33 @@ pub struct MemCatalog {
     symbols: Mutex<Vec<String>>,
     entities: Mutex<Vec<(u64, String, String)>>,
     relations: Mutex<Vec<(u64, u64, u64, String)>>,
+    fail_reserve: Mutex<Option<IdKind>>,
+}
+
+impl MemCatalog {
+    /// Makes the next reservation for `kind` fail with an injected error.
+    pub fn fail_next_reserve(&self, kind: IdKind) {
+        *self.fail_reserve.lock() = Some(kind);
+    }
+
+    /// Current persisted high-water mark for `kind`.
+    pub fn high_water(&self, kind: IdKind) -> u64 {
+        *self.watermarks.lock().get(kind.as_str()).unwrap_or(&0)
+    }
 }
 
 impl Catalog for MemCatalog {
     fn reserve_id(&self, kind: IdKind, high_water: u64) -> NcResult<()> {
+        {
+            let mut fail = self.fail_reserve.lock();
+            if *fail == Some(kind) {
+                *fail = None;
+                return Err(NcError::Unavailable(format!(
+                    "injected reserve failure for {}",
+                    kind.as_str()
+                )));
+            }
+        }
         let mut marks = self.watermarks.lock();
         let entry = marks.entry(kind.as_str()).or_insert(0);
         *entry = (*entry).max(high_water);
@@ -106,6 +129,11 @@ pub fn config() -> DbConfig {
 /// Opens a database rooted at `dir` with the supplied persistent catalog.
 pub fn open_db(dir: &Path, catalog: Arc<MemCatalog>) -> Database {
     Database::open(dir, config(), Some(catalog as Arc<dyn Catalog>)).expect("open database")
+}
+
+/// Opens a database without any catalog (embedded / no SQLite path).
+pub fn open_db_without_catalog(dir: &Path) -> Database {
+    Database::open(dir, config(), None).expect("open database without catalog")
 }
 
 /// Opens a database and returns the raw result (for expected startup failures).

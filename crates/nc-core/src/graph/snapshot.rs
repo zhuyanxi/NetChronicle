@@ -212,6 +212,7 @@ impl GraphSnapshot {
                 },
             );
         }
+        inner.reconcile_id_counters();
         inner
     }
 

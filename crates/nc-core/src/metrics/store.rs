@@ -224,6 +224,20 @@ struct MetricInner {
     next_segment: u64,
 }
 
+fn alloc_series_id(g: &mut MetricInner, authority: Option<&Arc<dyn IdHighWater>>) -> NcResult<u64> {
+    while g.next_series >= g.series_ceiling {
+        let proposed = g.series_ceiling.saturating_add(ID_RESERVE_BLOCK);
+        if let Some(hw) = authority {
+            hw.reserve(IdKind::Series, proposed)?;
+        }
+        // Commit the ceiling only after the reservation is durable.
+        g.series_ceiling = proposed;
+    }
+    let id = g.next_series;
+    g.next_series = g.next_series.saturating_add(1);
+    Ok(id)
+}
+
 /// Columnar metric store.
 pub struct MetricStore {
     dir: PathBuf,
@@ -305,14 +319,7 @@ impl MetricStore {
         if let Some(id) = g.lookup.get(&(owner, mid)) {
             return Ok(*id);
         }
-        while g.next_series >= g.series_ceiling {
-            g.series_ceiling += ID_RESERVE_BLOCK;
-            if let Some(hw) = self.high_water.as_ref() {
-                hw.reserve(IdKind::Series, g.series_ceiling)?;
-            }
-        }
-        let id = g.next_series;
-        g.next_series += 1;
+        let id = alloc_series_id(&mut g, self.high_water.as_ref())?;
         g.lookup.insert((owner, mid), id);
         g.series.insert(
             id,
@@ -365,14 +372,7 @@ impl MetricStore {
             let sid = match g.lookup.get(&(s.owner, mid)) {
                 Some(id) => *id,
                 None => {
-                    while g.next_series >= g.series_ceiling {
-                        g.series_ceiling += ID_RESERVE_BLOCK;
-                        if let Some(hw) = self.high_water.as_ref() {
-                            hw.reserve(IdKind::Series, g.series_ceiling)?;
-                        }
-                    }
-                    let id = g.next_series;
-                    g.next_series += 1;
+                    let id = alloc_series_id(&mut g, self.high_water.as_ref())?;
                     g.lookup.insert((s.owner, mid), id);
                     g.series.insert(
                         id,
@@ -501,12 +501,14 @@ impl MetricStore {
         g.segments.insert(meta.id, meta);
     }
 
-    /// Restores the catalog from sqlite at startup.
+    /// Restores the catalog from sqlite at startup and seeds the series id
+    /// allocator with the persisted high-water mark.
     pub fn restore_catalog(
         &self,
         symbols: Vec<String>,
         series: Vec<(u64, Owner, u32)>,
         segments: Vec<SegmentMeta>,
+        series_high_water: u64,
     ) {
         let mut g = self.inner.write();
         g.interner = Interner::from_names(symbols);
@@ -525,6 +527,11 @@ impl MetricStore {
             });
             g.next_series = g.next_series.max(id + 1);
         }
+        // Reserved-but-unpersisted series ids are burned, matching the graph
+        // allocator: never hand out an id at or below the persisted high-water
+        // mark, even when its series row never reached SQLite.
+        g.next_series = g.next_series.max(series_high_water).max(1);
+        g.series_ceiling = g.series_ceiling.max(series_high_water);
         for meta in segments {
             g.next_segment = g.next_segment.max(meta.id + 1);
             let ids: Vec<u64> = meta.series.clone();

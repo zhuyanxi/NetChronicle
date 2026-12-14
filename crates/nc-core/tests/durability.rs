@@ -16,9 +16,16 @@ use std::sync::Arc;
 
 use nc_core::db::Database;
 use nc_core::failpoints::{self, names, session};
-use nc_core::model::EntityRef;
+use nc_core::graph::store::{CommitLog, GraphOp};
+use nc_core::graph::wal::{SyncMode, WalWriter};
+use nc_core::metrics::store::Owner;
+use nc_core::model::{EntityRef, Props};
 use nc_core::query::TimeContext;
-use support::{entity, open_db, relation, relation_no_autocreate, try_open_db, MemCatalog};
+use nc_core::{IdKind, RelationId};
+use support::{
+    entity, open_db, open_db_without_catalog, relation, relation_no_autocreate, sample,
+    try_open_db, MemCatalog,
+};
 
 fn keys_at(db: &Database, at: i64) -> Vec<String> {
     let mut keys: Vec<String> = db
@@ -147,7 +154,6 @@ fn bad_magic_wal_aborts_startup() {
 }
 
 #[test]
-#[ignore = "blocked by NC-003: WAL replay does not restore the kind/relation-type interner"]
 fn wal_only_recovery_preserves_symbols_and_identity() {
     let _session = session();
     let tmp = tempfile::tempdir().unwrap();
@@ -207,7 +213,6 @@ fn wal_only_recovery_preserves_symbols_and_identity() {
 }
 
 #[test]
-#[ignore = "blocked by NC-003: symbols introduced after a snapshot are lost during WAL replay"]
 fn wal_replay_after_snapshot_restores_new_symbols() {
     let _session = session();
     let tmp = tempfile::tempdir().unwrap();
@@ -247,6 +252,171 @@ fn wal_replay_after_snapshot_restores_new_symbols() {
     );
     assert_eq!(graph.edges.len(), 1);
     assert_eq!(graph.edges[0].rel_type, "calls");
+}
+
+#[test]
+fn wal_only_recovery_derives_next_ids_without_catalog() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+
+    {
+        let db = open_db_without_catalog(&dir);
+        db.ingest_graph(
+            &[entity("c", "A", 100, &[]), entity("c", "B", 100, &[])],
+            &[relation("c", "A", "c", "B", "calls", 100)],
+        )
+        .unwrap();
+    }
+    let db = open_db_without_catalog(&dir);
+    assert_eq!(db.stats().entities, 2);
+    assert_eq!(db.stats().relations, 1);
+
+    db.ingest_graph(
+        &[entity("c", "C", 200, &[])],
+        &[relation("c", "A", "c", "C", "calls", 200)],
+    )
+    .unwrap();
+    assert_eq!(db.stats().entities, 3);
+    assert_eq!(db.stats().relations, 2);
+    assert_eq!(keys_at(&db, 300), vec!["A", "B", "C"]);
+    assert!(db.graph().entity_id(&EntityRef::new("c", "C")).is_some());
+}
+
+#[test]
+fn snapshot_plus_wal_ids_not_reused_with_behind_catalog() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let first_catalog = Arc::new(MemCatalog::default());
+
+    {
+        let db = open_db(&dir, Arc::clone(&first_catalog));
+        db.ingest_graph(&[entity("c", "A", 100, &[])], &[]).unwrap();
+        db.checkpoint_graph().unwrap();
+        db.ingest_graph(&[entity("c", "B", 200, &[])], &[]).unwrap();
+        db.ingest_graph(&[], &[relation("c", "A", "c", "B", "calls", 200)])
+            .unwrap();
+    }
+
+    // A catalog that knows nothing about earlier reservations must not let
+    // recovery hand out ids that the snapshot/WAL already used.
+    let behind_catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&behind_catalog));
+    assert_eq!(db.stats().entities, 2);
+    assert_eq!(db.stats().relations, 1);
+
+    db.ingest_graph(
+        &[entity("c", "C", 300, &[])],
+        &[relation("c", "A", "c", "C", "calls", 300)],
+    )
+    .unwrap();
+    assert_eq!(db.stats().entities, 3);
+    assert_eq!(db.stats().relations, 2);
+    assert_eq!(keys_at(&db, 400), vec!["A", "B", "C"]);
+}
+
+#[test]
+fn reserve_failure_does_not_advance_ceiling() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+
+    catalog.fail_next_reserve(IdKind::Entity);
+    assert!(db.ingest_graph(&[entity("c", "A", 100, &[])], &[]).is_err());
+    assert_eq!(db.stats().entities, 0);
+    assert_eq!(catalog.high_water(IdKind::Entity), 0);
+
+    db.ingest_graph(&[entity("c", "B", 200, &[])], &[]).unwrap();
+    assert_eq!(db.stats().entities, 1);
+    assert!(
+        catalog.high_water(IdKind::Entity) > 0,
+        "a successful retry must persist the id reservation"
+    );
+}
+
+#[test]
+fn series_reserve_failure_does_not_advance_ceiling() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+
+    catalog.fail_next_reserve(IdKind::Series);
+    assert!(db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).is_err());
+    assert_eq!(db.stats().series, 0);
+    assert_eq!(catalog.high_water(IdKind::Series), 0);
+
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+    assert_eq!(db.stats().series, 1);
+    assert!(
+        catalog.high_water(IdKind::Series) > 0,
+        "a successful retry must persist the series reservation"
+    );
+}
+
+#[test]
+fn series_high_water_is_loaded_on_restart() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let owner = Owner::Relation(RelationId(1));
+
+    {
+        let db = open_db(&dir, Arc::clone(&catalog));
+        db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+        assert_eq!(db.metrics().find_series(owner, "rps"), Some(1));
+        // Drop without flushing: the series row is not persisted, but the
+        // reservation high-water mark (4096) is.
+    }
+    assert_eq!(catalog.high_water(IdKind::Series), 4096);
+
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_metrics(&[sample(1, "latency", 1_000, 7.0)])
+        .unwrap();
+    let second = db
+        .metrics()
+        .find_series(owner, "latency")
+        .expect("new series after restart");
+    assert!(
+        second >= 4096,
+        "restart must not reuse reserved series ids, got {second}"
+    );
+    assert!(catalog.high_water(IdKind::Series) > 4096);
+}
+
+#[test]
+fn unresolved_symbols_abort_startup() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    std::fs::create_dir_all(dir.join("graph")).unwrap();
+    let wal_path = dir.join("graph").join("graph.wal");
+    let w = WalWriter::open(&wal_path, SyncMode::Always).unwrap();
+    // A frame with no symbol table cannot name kind id 0.
+    w.append(&[GraphOp::EntityVersion {
+        id: 1,
+        kind: 0,
+        key: "A".into(),
+        vt_from: 100,
+        vt_to: None,
+        commit_seq: 1,
+        ingest_ts: 100,
+        props: Some(Props::new()),
+    }])
+    .unwrap();
+    drop(w);
+
+    let err = try_open_db(&dir, Arc::new(MemCatalog::default()))
+        .expect_err("unresolved symbols must abort startup");
+    assert!(
+        err.to_string().contains("unresolved"),
+        "startup error must identify the unresolved symbol: {err}"
+    );
 }
 
 #[test]

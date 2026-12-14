@@ -485,7 +485,15 @@ fn wal_replay_without_snapshot_rebuilds_history() {
     let dir = tmp.path().to_path_buf();
     {
         let db = Database::open(&dir, cfg(), Some(cat.clone() as Arc<dyn Catalog>)).unwrap();
-        db.ingest_graph(&[ent("container", "a", 1_000, &[("v", "1")])], &[])
+        db.ingest_graph(
+            &[
+                ent("container", "a", 1_000, &[("v", "1")]),
+                ent("container", "b", 1_000, &[]),
+            ],
+            &[],
+        )
+        .unwrap();
+        db.ingest_graph(&[], &[rel("a", "b", "calls", 1_000, &[])])
             .unwrap();
         db.ingest_graph(&[ent("container", "a", 2_000, &[("v", "2")])], &[])
             .unwrap();
@@ -495,13 +503,27 @@ fn wal_replay_without_snapshot_rebuilds_history() {
         .query()
         .as_of(TimeContext::at(1_500), &[], &[], 10, false)
         .unwrap();
-    assert_eq!(at1.nodes.len(), 1);
-    assert_eq!(at1.nodes[0].props["v"], PropValue::Str("1".into()));
+    assert_eq!(at1.nodes.len(), 2);
+    assert!(
+        at1.nodes.iter().all(|n| n.kind == "container"),
+        "WAL replay must restore kind symbols: {at1:?}"
+    );
+    let a1 = at1.nodes.iter().find(|n| n.key == "a").unwrap();
+    assert_eq!(a1.props["v"], PropValue::Str("1".into()));
+    assert_eq!(at1.edges.len(), 1);
+    assert_eq!(at1.edges[0].rel_type, "calls");
+    assert!(db
+        .graph()
+        .entity_id(&EntityRef::new("container", "a"))
+        .is_some());
     let at2 = db
         .query()
         .as_of(TimeContext::at(2_500), &[], &[], 10, false)
         .unwrap();
-    assert_eq!(at2.nodes[0].props["v"], PropValue::Str("2".into()));
+    let a2 = at2.nodes.iter().find(|n| n.key == "a").unwrap();
+    assert_eq!(a2.props["v"], PropValue::Str("2".into()));
+    assert_eq!(at2.edges.len(), 1);
+    assert_eq!(at2.edges[0].rel_type, "calls");
 }
 
 #[test]

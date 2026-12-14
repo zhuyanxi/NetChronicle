@@ -82,14 +82,16 @@ fn alloc_range(
     n: u64,
     authority: Option<&Arc<dyn IdHighWater>>,
 ) -> NcResult<u64> {
-    while *next + n > *ceiling {
-        *ceiling += ID_RESERVE_BLOCK.max(n);
+    while (*next).saturating_add(n) > *ceiling {
+        let proposed = (*ceiling).saturating_add(ID_RESERVE_BLOCK.max(n));
         if let Some(a) = authority {
-            a.reserve(kind, *ceiling)?;
+            a.reserve(kind, proposed)?;
         }
+        // Commit the new ceiling only after the reservation is durable.
+        *ceiling = proposed;
     }
     let start = *next;
-    *next += n;
+    *next = (*next).saturating_add(n);
     Ok(start)
 }
 
@@ -266,6 +268,81 @@ impl GraphInner {
     pub fn find_relation(&self, src: u64, dst: u64, rel_type: u32) -> Option<RelationId> {
         self.relation_lookup.get(&(src, dst, rel_type)).copied()
     }
+
+    /// Restores an interned kind/relation-type symbol at its exact numeric id.
+    ///
+    /// Used while replaying the WAL and validating snapshots. An existing id
+    /// must map to the same name; a new id must be the next dense id, otherwise
+    /// subsequent lookups could disagree with the process that wrote the data.
+    pub fn restore_symbol(&mut self, id: u32, name: &str) -> NcResult<()> {
+        if let Some(existing) = self.interner.resolve(id) {
+            if existing == name {
+                return Ok(());
+            }
+            return Err(NcError::Unavailable(format!(
+                "symbol id {id} conflicts during recovery: existing {existing:?}, recovered {name:?}"
+            )));
+        }
+        if id as usize != self.interner.len() {
+            return Err(NcError::Unavailable(format!(
+                "symbol id {id} ({name:?}) is out of order; next expected id is {}",
+                self.interner.len()
+            )));
+        }
+        let assigned = self.interner.intern(name);
+        if assigned != id {
+            return Err(NcError::Unavailable(format!(
+                "symbol name {name:?} was already interned at id {assigned}, expected id {id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates that every recovered entity kind and relation type resolves to
+    /// a known symbol. Recovery must not serve empty kind/type labels.
+    pub fn validate_symbols(&self) -> NcResult<()> {
+        for (id, rec) in &self.entities {
+            if self.interner.resolve(rec.kind.0).is_none() {
+                return Err(NcError::Unavailable(format!(
+                    "recovered entity {} references unresolved kind symbol {}",
+                    id.0, rec.kind.0
+                )));
+            }
+        }
+        for (id, rec) in &self.relations {
+            if self.interner.resolve(rec.rel_type.0).is_none() {
+                return Err(NcError::Unavailable(format!(
+                    "recovered relation {} references unresolved type symbol {}",
+                    id.0, rec.rel_type.0
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Derives the next id counters from recovered entities/relations and resets
+    /// both reservation ceilings to match.
+    ///
+    /// Snapshot counters are preserved (they may include burned id gaps), and
+    /// ids observed in WAL replay are folded in via `max(id + 1)`.
+    pub fn reconcile_id_counters(&mut self) {
+        let max_entity = self
+            .entities
+            .keys()
+            .map(|id| id.0.saturating_add(1))
+            .max()
+            .unwrap_or(1);
+        let max_relation = self
+            .relations
+            .keys()
+            .map(|id| id.0.saturating_add(1))
+            .max()
+            .unwrap_or(1);
+        self.next_entity = self.next_entity.max(max_entity).max(1);
+        self.next_relation = self.next_relation.max(max_relation).max(1);
+        self.entity_ceiling = self.next_entity;
+        self.relation_ceiling = self.next_relation;
+    }
 }
 
 /// Applies one mutation to the in-memory graph.
@@ -291,6 +368,7 @@ pub fn apply_op(
             props,
         } => {
             let id = EntityId(*id);
+            inner.next_entity = inner.next_entity.max(id.0.saturating_add(1));
             let existed = inner.entities.contains_key(&id);
             if !existed {
                 inner.entity_lookup.insert((*kind, key.clone()), id);
@@ -337,6 +415,7 @@ pub fn apply_op(
             props,
         } => {
             let id = RelationId(*id);
+            inner.next_relation = inner.next_relation.max(id.0.saturating_add(1));
             if !inner.entities.contains_key(&EntityId(*src)) {
                 return Err(NcError::Unavailable(format!(
                     "relation {} references unknown source {}",
@@ -526,6 +605,14 @@ pub trait CommitLog: Send + Sync {
     /// Persists a committed batch. Called while the writer lock is held so the
     /// log order matches the commit order exactly.
     fn append(&self, ops: &[GraphOp]) -> NcResult<()>;
+
+    /// Persists a committed batch together with the graph symbol table.
+    ///
+    /// Recovery needs the kind/relation-type names to rebuild the interner; logs
+    /// that do not store symbols may keep the default implementation.
+    fn append_with_symbols(&self, ops: &[GraphOp], _symbols: &[(u32, String)]) -> NcResult<()> {
+        self.append(ops)
+    }
 }
 
 /// The temporal graph store.
@@ -945,8 +1032,16 @@ impl GraphStore {
         result.entity_ops = result.entity_ids.len() as u64;
         result.relation_ops = result.relation_ids.len() as u64;
 
+        // Persist the symbol table alongside the batch: WAL-only recovery (and
+        // symbols introduced after the last snapshot) cannot reconstruct names
+        // from numeric op ids alone.
+        let symbols: Vec<(u32, String)> = g
+            .interner
+            .iter()
+            .map(|(id, name)| (id, name.to_string()))
+            .collect();
         if let Some(log) = self.log.read().as_ref() {
-            log.append(&ops)?;
+            log.append_with_symbols(&ops, &symbols)?;
         }
         Ok(result)
     }
@@ -1040,4 +1135,66 @@ pub fn metric_prop(v: f64) -> PropValue {
 /// Convenience constructor for an observation timestamp.
 pub fn observed_now() -> Tick {
     now_micros()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_symbol_validates_order_names_and_conflicts() {
+        let mut inner = GraphInner::new();
+        inner.restore_symbol(0, "pod").unwrap();
+        inner.restore_symbol(0, "pod").unwrap();
+        inner.restore_symbol(1, "service").unwrap();
+
+        assert!(inner.restore_symbol(1, "calls").is_err());
+        assert!(inner.restore_symbol(3, "late").is_err());
+        assert_eq!(inner.interner.names(), &["pod", "service"]);
+    }
+
+    #[test]
+    fn reconcile_id_counters_uses_recovered_max_and_resets_ceilings() {
+        let mut inner = GraphInner::new();
+        let entity = |id: u64, key: &str| GraphOp::EntityVersion {
+            id,
+            kind: 0,
+            key: key.to_string(),
+            vt_from: 100,
+            vt_to: None,
+            commit_seq: 1,
+            ingest_ts: 100,
+            props: Some(Props::new()),
+        };
+        apply_op(&mut inner, &entity(5, "a"), 16, 4).unwrap();
+        apply_op(&mut inner, &entity(7, "b"), 16, 4).unwrap();
+        apply_op(
+            &mut inner,
+            &GraphOp::RelationVersion {
+                id: 9,
+                src: 5,
+                dst: 7,
+                rel_type: 0,
+                vt_from: 100,
+                vt_to: None,
+                commit_seq: 1,
+                ingest_ts: 100,
+                props: Some(Props::new()),
+            },
+            16,
+            4,
+        )
+        .unwrap();
+        inner.next_entity = 0;
+        inner.next_relation = 0;
+        inner.entity_ceiling = 1;
+        inner.relation_ceiling = 1;
+
+        inner.reconcile_id_counters();
+
+        assert_eq!(inner.next_entity, 8);
+        assert_eq!(inner.entity_ceiling, 8);
+        assert_eq!(inner.next_relation, 10);
+        assert_eq!(inner.relation_ceiling, 10);
+    }
 }

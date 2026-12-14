@@ -106,15 +106,17 @@ commit(entities, relations)
   ├─ 2. commit_seq = current + 1                     ← the batch's transaction time
   ├─ 3. cascade: every deleted vertex closes its open incident edges at the same vt_from
   ├─ 4. apply_op for each op, in order               ← the ONLY mutation path
-  └─ 5. wal.append(ops)                              ← after apply, before ack
+  └─ 5. wal.append(ops + symbol table)               ← after apply, before ack
 ```
 
 Step 4 and the replay path are the same function. A bug in `apply_op` cannot produce a live
 graph that differs from a recovered one.
 
-Step 5 happens after step 4 but before the response, so a crash loses only unacknowledged
-batches. The alternative ordering (log then apply) would need a redo-only recovery mode; this
-engine deliberately has one recovery mode.
+Step 5 persists both the ops and the current graph symbol table (kind / relation-type names),
+because numeric op ids alone cannot rebuild labels after a WAL-only recovery or for symbols
+introduced after the last snapshot. Step 5 happens after step 4 but before the response, so a
+crash loses only unacknowledged batches. The alternative ordering (log then apply) would need a
+redo-only recovery mode; this engine deliberately has one recovery mode.
 
 ### 2.5 Durability
 
@@ -127,15 +129,26 @@ engine deliberately has one recovery mode.
   a file of at least 8 bytes with the wrong magic is rejected as corrupt rather than
   silently treated as empty or appended to. A torn tail is therefore a warning with explicit
   truncation, not a silent corruption.
+  Each frame carries the graph symbol table after the op list. Recovery applies a frame's
+  symbols (exact numeric id → name, rejecting conflicts or out-of-order ids) before its ops,
+  and after replay validates that every entity kind and relation type resolves to a symbol;
+  unresolved names abort startup instead of surfacing as empty labels. The table is appended
+  rather than prepended so legacy frames without it still decode (with an empty symbol table).
 * **Snapshot** (`graph/snapshot.ncs`): magic, length, payload, crc32. Written to a temp file
   and renamed, so a crash mid-write cannot leave a snapshot that looks current.
 * **Recovery**: load snapshot → scan and repair the WAL tail → replay frames with
-  `seq > snapshot.commit_seq` → rebuild adjacency from the edges → serve. A snapshot
-  checksum failure or a WAL with a bad magic header aborts startup: the process does not
-  come up on an empty database in place of a corrupt one.
+  `seq > snapshot.commit_seq` (symbols first, then ops) → validate symbols → derive id counters
+  → rebuild adjacency from the edges → serve. Next entity/relation ids are the max of the
+  snapshot counters, recovered `max(id) + 1`, and SQLite high-water marks; reservation
+  ceilings are reset to the resulting next ids. A snapshot checksum failure, a WAL bad magic
+  header, or unresolved symbols abort startup: the process does not come up on an empty
+  database in place of a corrupt one.
 
-Id watermarks are persisted to SQLite in blocks of 4096 *before* the ids are used. A crash can
-burn ids; it can never recycle them.
+Id watermarks (entities, relations and metric series) are persisted to SQLite in blocks of
+4096 *before* the ids are used. A failed reservation does not advance the in-memory ceiling,
+so the next successful allocation reserves again. A restart starts after the persisted
+high-water mark (and after `max(recovered id) + 1`), so a crash can burn ids but never recycle
+them — including reserved blocks whose rows were never persisted.
 
 ## 3. The metric plane
 
@@ -146,7 +159,9 @@ SeriesKey { owner: Entity(EntityId) | Relation(RelationId), metric: MetricId }
 ```
 
 A series id is allocated once per (owner, metric) pair and never reused. Points live in a hot
-buffer until the flush job seals them into a segment.
+buffer until the flush job seals them into a segment. The persisted `series` high-water mark
+is loaded at startup and seeds the allocator's next id/ceiling, so reserved series ids are
+burned across restarts just like graph ids.
 
 ### 3.2 Point encoding
 
@@ -254,14 +269,15 @@ A worker that is killed mid-run leaves an expired lease; the next tick reclaims 
 3. **An edge exists only while both endpoints exist.** Enforced at write (cascade) and at read
    (`endpoints_present`); the two cover different failure modes.
 4. **Geometry changes and metric refreshes never share a code path.**
-5. **Ids are burned, not recycled.**
+5. **Ids are burned, not recycled.** This includes reserved blocks for entities, relations and
+   metric series, even when only some ids in the block reached durable catalog rows.
 6. **SQLite holds metadata only.** If a query needs the graph, it does not touch SQLite.
 
 ## 8. File formats at a glance
 
 | file | magic | contents |
 |------|-------|----------|
-| `graph.wal` | `NCWAL001` | framed batches of `GraphOp`, each carrying both time axes |
+| `graph.wal` | `NCWAL001` | framed batches of `GraphOp` (both time axes) + trailing symbol table |
 | `snapshot.ncs` | `NCSNAP01` | interner, id counters, every version chain |
 | `seg-*.ncm` | `NCMSEG01` | per-series Gorilla blocks, zstd compressed |
 | `meta.db` | SQLite | catalog, watermarks, schedule, leases |

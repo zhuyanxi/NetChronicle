@@ -19,6 +19,11 @@
 //! file of at least 8 bytes with the wrong magic is rejected as corrupt rather
 //! than silently treated as empty.
 //!
+//! Each frame also carries the writer's graph symbol table (kind and relation
+//! type names) after the op list. The table is appended rather than prepended,
+//! so frames written before the table existed still decode (with an empty
+//! symbol table). Recovery applies each frame's symbols before its ops.
+//!
 //! # What is *not* here
 //!
 //! The log stores resolved ids, not external keys: replay must be a pure
@@ -49,6 +54,9 @@ pub struct WalRecord {
     pub seq: u64,
     /// Mutations in apply order.
     pub ops: Vec<GraphOp>,
+    /// Graph symbol table (kind / relation-type names) at commit time, ordered
+    /// by dense id. Empty for legacy frames that predate symbol persistence.
+    pub symbols: Vec<(u32, String)>,
 }
 
 /// Whether appends force an fsync.
@@ -207,6 +215,10 @@ impl WalWriter {
 
 impl CommitLog for WalWriter {
     fn append(&self, ops: &[GraphOp]) -> NcResult<()> {
+        self.append_with_symbols(ops, &[])
+    }
+
+    fn append_with_symbols(&self, ops: &[GraphOp], symbols: &[(u32, String)]) -> NcResult<()> {
         if ops.is_empty() {
             return Ok(());
         }
@@ -223,6 +235,13 @@ impl CommitLog for WalWriter {
         payload.varint(ops.len() as u64);
         for op in ops {
             encode_op(&mut payload, op);
+        }
+        // Trailing symbol table keeps legacy frames (which end after the ops)
+        // decodable: an old payload simply has no table bytes.
+        payload.varint(symbols.len() as u64);
+        for (id, name) in symbols {
+            payload.varint(*id as u64);
+            payload.str(name);
         }
         let payload = payload.finish();
         let crc = crc32fast::hash(&payload);
@@ -325,7 +344,23 @@ pub fn scan(path: &Path) -> NcResult<WalScan> {
         for _ in 0..n {
             ops.push(decode_op(&mut dec)?);
         }
-        out.records.push(WalRecord { seq, ops });
+        let mut symbols = Vec::new();
+        if !dec.at_end() {
+            let nsym = dec.varint()? as usize;
+            symbols.reserve(nsym);
+            for _ in 0..nsym {
+                let id = dec.varint()? as u32;
+                let name = dec.str()?.to_string();
+                symbols.push((id, name));
+            }
+            if !dec.at_end() {
+                return Err(NcError::codec(
+                    dec.pos(),
+                    "trailing bytes after WAL symbol table",
+                ));
+            }
+        }
+        out.records.push(WalRecord { seq, ops, symbols });
         pos = body_start + len;
         out.valid_bytes = pos as u64;
     }
@@ -645,5 +680,66 @@ mod tests {
         assert!(after.records.is_empty());
         assert!(!after.truncated_tail);
         assert_eq!(after.valid_bytes, HEADER_LEN as u64);
+    }
+
+    #[test]
+    fn symbol_table_roundtrips_per_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.wal");
+        let w = WalWriter::open(&path, SyncMode::Always).unwrap();
+        w.append_with_symbols(
+            &[op(1)],
+            &[(0, "container".to_string()), (1, "calls".to_string())],
+        )
+        .unwrap();
+        w.append_with_symbols(
+            &[op(2)],
+            &[
+                (0, "container".to_string()),
+                (1, "calls".to_string()),
+                (2, "rps".to_string()),
+            ],
+        )
+        .unwrap();
+        drop(w);
+
+        let scan = scan(&path).unwrap();
+        assert_eq!(scan.records.len(), 2);
+        assert_eq!(
+            scan.records[0].symbols,
+            vec![(0, "container".to_string()), (1, "calls".to_string())]
+        );
+        assert_eq!(
+            scan.records[1].symbols,
+            vec![
+                (0, "container".to_string()),
+                (1, "calls".to_string()),
+                (2, "rps".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_frames_without_symbol_table_still_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.wal");
+
+        // Old frame layout: seq, op count, ops — no trailing symbol table.
+        let mut payload = Encoder::new();
+        payload.varint(7);
+        payload.varint(1);
+        encode_op(&mut payload, &op(7));
+        let payload = payload.finish();
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        std::fs::write(&path, bytes).unwrap();
+
+        let scan = scan(&path).unwrap();
+        assert_eq!(scan.records.len(), 1);
+        assert_eq!(scan.records[0].seq, 7);
+        assert!(scan.records[0].symbols.is_empty());
+        assert!(!scan.truncated_tail);
     }
 }
