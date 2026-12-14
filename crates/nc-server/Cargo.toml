@@ -1,0 +1,36 @@
+[package]
+name = "nc-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NetChronicle HTTP server, workers and runtime"
+
+[lib]
+name = "nc_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "netchronicle"
+path = "src/main.rs"
+
+[dependencies]
+nc-core.workspace = true
+nc-meta.workspace = true
+axum.workspace = true
+utoipa.workspace = true
+utoipa-swagger-ui.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tower.workspace = true
+http-body-util.workspace = true
+tempfile.workspace = true

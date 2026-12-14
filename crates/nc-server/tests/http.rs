@@ -1,0 +1,606 @@
+//! HTTP level tests driven through tower's oneshot adapter: no socket, no port.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use nc_server::api::router;
+use nc_server::config::ServerConfig;
+use nc_server::demo::{BASE, STEP};
+use nc_server::state::AppState;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+struct Harness {
+    app: axum::Router,
+    state: Arc<AppState>,
+}
+
+fn harness() -> (tempfile::TempDir, Harness) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().join("data"),
+        workers: false,
+        ..ServerConfig::default()
+    };
+    let state = AppState::open(cfg).unwrap();
+    let app = router(state.clone());
+    (dir, Harness { app, state })
+}
+
+async fn call(h: &Harness, req: Request<Body>) -> (StatusCode, Value) {
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let value: Value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, value)
+}
+
+async fn post(h: &Harness, path: &str, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    call(h, req).await
+}
+
+async fn get(h: &Harness, path: &str) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .body(Body::empty())
+        .unwrap();
+    call(h, req).await
+}
+
+fn entities_body(items: Value) -> Value {
+    json!({ "entities": items })
+}
+
+fn relations_body(items: Value) -> Value {
+    json!({ "relations": items })
+}
+
+#[tokio::test]
+async fn health_and_capabilities() {
+    let (_d, h) = harness();
+    let (s, v) = get(&h, "/v1/health").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["metadata_ok"], true);
+
+    let (s, v) = get(&h, "/v1/capabilities").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["interval_semantics"], "half_open");
+    assert_eq!(v["time_unit"], "microseconds_since_epoch");
+}
+
+#[tokio::test]
+async fn swagger_ui_and_openapi_are_served() {
+    let (_d, h) = harness();
+    let redirect = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/swagger")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redirect.status(), StatusCode::SEE_OTHER);
+    assert_eq!(redirect.headers()["location"], "/swagger/");
+
+    let page = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/swagger/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = page.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&html).contains("Swagger UI"));
+
+    let (status, spec) = get(&h, "/api-doc/openapi.json").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(spec["info"]["title"], "NetChronicle API");
+    assert!(spec["paths"]["/v1/health"]["get"].is_object());
+    assert_eq!(spec["servers"][0]["url"], "/");
+
+    let operations = [
+        ("/v1/health", "get"),
+        ("/v1/stats", "get"),
+        ("/v1/capabilities", "get"),
+        ("/v1/jobs", "get"),
+        ("/v1/jobs/{name}", "get"),
+        ("/v1/jobs/{name}/run", "post"),
+        ("/v1/entities", "post"),
+        ("/v1/relations", "post"),
+        ("/v1/metrics", "post"),
+        ("/v1/graph/as-of", "get"),
+        ("/v1/graph/during", "get"),
+        ("/v1/graph/diff", "get"),
+        ("/v1/query/traverse", "post"),
+        ("/v1/query/path", "post"),
+        ("/v1/entities/{kind}/{key}/history", "get"),
+        ("/v1/relations/{rel_id}/metrics", "get"),
+        ("/v1/changes", "get"),
+    ];
+    for (path, method) in operations {
+        assert!(
+            spec["paths"][path][method].is_object(),
+            "missing OpenAPI operation: {method} {path}"
+        );
+    }
+    assert_eq!(
+        spec["paths"]["/v1/entities"]["post"]["requestBody"]["content"]["application/json"]
+            ["example"]["entities"][0]["kind"],
+        "container"
+    );
+    assert!(
+        spec["paths"]["/v1/metrics"]["post"]["requestBody"]["content"]["application/json"]
+            ["example"]["series"]
+            .is_array()
+    );
+}
+
+#[tokio::test]
+async fn unknown_route_is_a_structured_404() {
+    let (_d, h) = harness();
+    let (s, v) = get(&h, "/v1/nope").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(v["error"]["code"], "route_not_found");
+}
+
+#[tokio::test]
+async fn write_then_query_roundtrip() {
+    let (_d, h) = harness();
+
+    let (s, v) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "a", "valid_from": 1_000, "props": { "pod": "api" } },
+            { "kind": "container", "key": "b", "valid_from": 1_000, "props": { "pod": "api" } }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["new_entities"], 2);
+    assert_eq!(v["commit_seq"], 1);
+
+    let (s, v) = post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"a"}, "dst": {"kind":"container","key":"b"},
+              "type": "calls", "valid_from": 1_000, "props": {"protocol": "TCP"} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["new_relations"], 1);
+
+    let (s, v) = get(&h, "/v1/graph/as-of?t=1500").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["node_count"], 2);
+    assert_eq!(v["edge_count"], 1);
+    assert_eq!(v["nodes"][0]["props"]["pod"], "api");
+
+    let (s, v) = get(&h, "/v1/stats").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["graph"]["entities"], 2);
+    assert_eq!(v["graph"]["relations"], 1);
+}
+
+#[tokio::test]
+async fn delete_closes_edges_and_timeline() {
+    let (_d, h) = harness();
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "a", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "b", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"a"}, "dst": {"kind":"container","key":"b"},
+              "type": "calls", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    // b disappears at 2000; the edge must disappear with it.
+    let (s, v) = post(
+        &h,
+        "/v1/entities",
+        entities_body(
+            json!([{ "kind": "container", "key": "b", "valid_from": 2_000, "op": "delete" }]),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let (_, v) = get(&h, "/v1/graph/as-of?t=1500").await;
+    assert_eq!(v["edge_count"], 1);
+    let (_, v) = get(&h, "/v1/graph/as-of?t=2500").await;
+    assert_eq!(v["node_count"], 1);
+    assert_eq!(v["edge_count"], 0);
+
+    let (_, v) = get(&h, "/v1/graph/diff?t1=1500&t2=2500").await;
+    assert_eq!(v["summary"]["nodes_removed"], 1);
+    assert_eq!(v["summary"]["edges_removed"], 1);
+}
+
+#[tokio::test]
+async fn during_window() {
+    let (_d, h) = harness();
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "a", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "b", "valid_from": 5_000, "props": {} }
+        ])),
+    )
+    .await;
+
+    let (s, v) = get(&h, "/v1/graph/during?from=4000&to=8000").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // a is open ended, so both overlap the window; b only exists from 5000 on.
+    assert_eq!(v["node_count"], 2);
+
+    let (s, v) = get(&h, "/v1/graph/during?from=2000&to=4000").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["node_count"], 1, "only a existed inside that window");
+
+    let (s, v) = get(&h, "/v1/graph/during?from=8000&to=4000").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], "invalid_argument");
+}
+
+#[tokio::test]
+async fn metrics_point_and_columnar_forms() {
+    let (_d, h) = harness();
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "a", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "b", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"a"}, "dst": {"kind":"container","key":"b"},
+              "type": "calls", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+
+    let rel_id = {
+        let g = h.state.db.graph();
+        let a = g
+            .entity_id(&nc_core::model::EntityRef::new("container", "a"))
+            .unwrap();
+        let b = g
+            .entity_id(&nc_core::model::EntityRef::new("container", "b"))
+            .unwrap();
+        g.relation_id(a, b, "calls").unwrap().0
+    };
+
+    let (s, v) = post(
+        &h,
+        "/v1/metrics",
+        json!({
+            "samples": [
+                { "src": {"kind":"container","key":"a"}, "dst": {"kind":"container","key":"b"},
+                  "type": "calls", "ts": 1_000, "metrics": { "rps": 10.0, "latency_p99": 2.0 } },
+                { "src": {"kind":"container","key":"a"}, "dst": {"kind":"container","key":"b"},
+                  "type": "calls", "ts": 1_030, "metrics": { "rps": 20.0 } }
+            ],
+            "series": [
+                { "src": {"kind":"container","key":"a"}, "dst": {"kind":"container","key":"b"},
+                  "type": "calls", "start": 1_060, "step_us": 30,
+                  "metrics": { "rps": [30.0, 40.0, 50.0] } }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // 3 point samples carrying 3 metric values, plus 3 columnar values.
+    assert_eq!(v["accepted"], 6);
+    assert_eq!(v["skipped_unknown_relations"], 0);
+
+    let (s, v) = get(
+        &h,
+        &format!("/v1/relations/{rel_id}/metrics?name=rps&from=0&to=99999"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["summary"]["count"], 5);
+    assert_eq!(v["summary"]["max"], 50.0);
+    assert_eq!(v["series"]["points"].as_array().unwrap().len(), 5);
+
+    let (s, v) = get(
+        &h,
+        &format!("/v1/relations/{rel_id}/metrics?name=rps&from=0&to=99999&step=60"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["series"]["resolution"], "step");
+
+    let (s, v) = get(
+        &h,
+        &format!("/v1/relations/{rel_id}/metrics?name=absent&from=0&to=99999"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(v["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn unknown_relation_metrics_are_reported_not_dropped() {
+    let (_d, h) = harness();
+    let (s, v) = post(&h, "/v1/metrics", json!({
+        "samples": [
+            { "src": {"kind":"container","key":"ghost"}, "dst": {"kind":"container","key":"ghost2"},
+              "type": "calls", "ts": 1_000, "metrics": { "rps": 1.0 } }
+        ]
+    })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["accepted"], 0);
+    assert_eq!(v["skipped_unknown_relations"], 1);
+    assert_eq!(
+        v["unknown_relation_examples"][0],
+        "container:ghost->container:ghost2:calls"
+    );
+}
+
+#[tokio::test]
+async fn traverse_and_path() {
+    let (_d, h) = harness();
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "a", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "b", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "c", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"a"}, "dst": {"kind":"container","key":"b"},
+              "type": "calls", "valid_from": 1_000, "props": {} },
+            { "src": {"kind":"container","key":"b"}, "dst": {"kind":"container","key":"c"},
+              "type": "calls", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({
+            "start": [{ "kind": "container", "key": "a" }],
+            "at": 1_500,
+            "max_depth": 3
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["nodes"].as_array().unwrap().len(), 3);
+
+    let (s, v) = post(
+        &h,
+        "/v1/query/path",
+        json!({
+            "src": { "kind": "container", "key": "a" },
+            "dst": { "kind": "container", "key": "c" },
+            "at": 1_500
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["found"], true);
+    assert_eq!(v["hops"], 2);
+    assert_eq!(v["nodes"].as_array().unwrap().len(), 3);
+
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({
+            "start": [{ "kind": "container", "key": "missing" }],
+            "at": 1_500
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(v["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn history_and_change_feed() {
+    let (_d, h) = harness();
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "pod", "key": "p", "valid_from": 1_000, "props": { "phase": "Pending" } }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "pod", "key": "p", "valid_from": 2_000, "props": { "phase": "Running" } }
+        ])),
+    )
+    .await;
+
+    let (s, v) = get(&h, "/v1/entities/pod/p/history?from=0&to=99999").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["version_count"], 2);
+    assert_eq!(v["versions"][0]["props"]["phase"], "Pending");
+    assert_eq!(v["versions"][0]["valid_to"], 2_000);
+
+    let (s, v) = get(&h, "/v1/changes?since=0").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["next_since"], 2);
+
+    let (_, v) = get(&h, "/v1/changes?since=1").await;
+    assert_eq!(v["count"], 1);
+}
+
+#[tokio::test]
+async fn validation_errors_are_explicit() {
+    let (_d, h) = harness();
+    let (s, v) = post(&h, "/v1/entities", entities_body(json!([]))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], "invalid_argument");
+
+    let (s, _v) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([{ "kind": "", "key": "x" }])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let (s, v) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "k", "key": "x", "op": "explode" }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown op"));
+
+    let (s, _v) = get(&h, "/v1/graph/as-of?t=not-a-time").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn human_timestamps_are_accepted() {
+    let (_d, h) = harness();
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "a", "valid_from": "2024-01-15T10:00:00Z", "props": {} }
+        ])),
+    )
+    .await;
+    let (s, v) = get(&h, "/v1/graph/as-of?t=2024-01-15T11:00:00Z").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["node_count"], 1);
+}
+
+#[tokio::test]
+async fn jobs_are_listed_and_manually_triggerable() {
+    let (_d, h) = harness();
+    let (s, v) = get(&h, "/v1/jobs").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let names: Vec<&str> = v["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"metrics.flush"));
+    assert!(names.contains(&"graph.checkpoint"));
+    assert!(names.contains(&"catalog.persist"));
+    assert!(names.contains(&"retention.gc"));
+
+    let (s, v) = post(&h, "/v1/jobs/metrics.flush/run", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["queued"], true);
+
+    let (s, _v) = post(&h, "/v1/jobs/does.not.exist/run", json!({})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn demo_dataset_is_queryable_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().join("demo"),
+        workers: false,
+        ..ServerConfig::default()
+    };
+    let state = nc_server::demo::seed(cfg, 20).unwrap();
+    let app = router(state.clone());
+    let h = Harness { app, state };
+
+    let (s, v) = get(&h, &format!("/v1/graph/as-of?t={}", BASE + 12 * STEP)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["node_count"], 4, "api-1 is gone at +12min");
+    assert_eq!(v["edge_count"], 3, "its two edges closed with it");
+
+    let (s, v) = get(
+        &h,
+        &format!(
+            "/v1/graph/diff?t1={}&t2={}",
+            BASE + 5 * STEP,
+            BASE + 16 * STEP
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["summary"]["edges_removed"], 2);
+    // api-1 gained the restarted property and api-2 churned its restarts counter.
+    assert_eq!(v["summary"]["nodes_changed"], 2);
+
+    let (s, v) = get(
+        &h,
+        &format!(
+            "/v1/graph/during?from={}&to={}&rel=calls",
+            BASE + 20 * STEP,
+            BASE + 25 * STEP
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["edge_count"], 3,
+        "three edges stay open past the death window"
+    );
+}

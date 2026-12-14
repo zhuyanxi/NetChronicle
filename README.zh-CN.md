@@ -1,0 +1,263 @@
+# NetChronicle
+
+[English](README.md) | 简体中文
+
+**面向基础设施可观测性的时态属性图数据库。**
+
+NetChronicle 将通常分散存储的三类信息——实体何时存在、关系何时存在，以及关系每 30 秒测得的指标——统一存储在一个引擎中，并回答跨越这三类信息的问题：
+
+```
+AS OF    在 10:35:00 时，网络拓扑是什么样？
+DURING   哪些关系曾在这个时间窗口内存在？
+DIFF     这两个时刻之间发生了哪些变化？
+TRAVERSE 按照某个时刻的图进行遍历，还可只沿着指标满足条件的边前进
+PATH     在时间约束下，查找两个容器之间的路径
+```
+
+每个查询结果都具备双时态语义：既可以询问“时间 T 时，世界中的事实是什么”（有效时间），也可以询问“截至提交序号 N，引擎当时记录的事实是什么”（事务时间）。因此，迟到的遥测数据可以被正确处理，而不只是勉强容忍。
+
+---
+
+## 为什么它不只是“图数据库 + 时序数据库”
+
+| | 通用图数据库 | 时序数据库 | NetChronicle |
+|---|---|---|---|
+| 时态拓扑（边在 10:30–10:45 之间存在） | 应用层处理 | 未建模 | 原生版本链 |
+| 每条边的指标历史 | 属性频繁变更 / 模拟实现 | 原生支持 | 原生列式数据段 |
+| “谁调用了谁，且延迟始终低于 50ms” | 两次查询，再在代码中连接结果 | 单独无法实现 | 一次带指标谓词的 `TRAVERSE` |
+| 在历史时刻遍历已删除的边 | 通常无法实现 | 不适用 | 原生支持（邻接关系只追加） |
+
+这些设计选择背后的研究见
+[docs/research/00-synthesis.md](docs/research/00-synthesis.md)，其中还包括对
+[AeonG](docs/research/01-aeong.md)、
+[AletheiaDB](docs/research/02-aletheiadb.md) 和
+[VMware 内存时态图](docs/research/03-vmware-temporal-graph.md) 的源码研究。
+
+---
+
+## 快速开始
+
+```bash
+cargo build --release
+./target/release/netchronicle serve --data-dir ./nc-data --bind 127.0.0.1:8080
+```
+
+服务启动后可访问 `http://127.0.0.1:8080/swagger` 打开交互式 API 文档并使用 **Try it out**。
+
+也可以用一条命令查看整个引擎的运行效果（无需服务器或客户端）：
+
+```bash
+cargo run --release -- demo
+```
+
+```text
+AS OF +5min : 5 nodes, 5 edges
+AS OF +12min: 4 nodes, 3 edges (api-1 gone, its edges closed)
+AS OF +16min: 5 nodes, 3 edges (api-1 back, old edges stay dead)
+DIFF +5 -> +16min: nodes +0/-0/~2  edges +0/-2/~0
+PATH api-1 -> db-1 at +5min: found=true hops=1 nodes=[1, 3]
+TRAVERSE api-1 at +8min where avg(rps) >= 180: 2 nodes
+TRAVERSE api-1 at +8min without a metric filter: 3 nodes
+storage: 33 versions (16 anchors = 48% full snapshots), 15 series, 1 segments, 300 points ingested
+```
+
+---
+
+## 写入数据
+
+本项目有意不提供客户端库：以下三个 REST 端点就是完整的写入接口。它们支持批量请求，因此采集器每 30 秒扫描一次后即可发送一条请求。
+
+### 1. 实体生命周期
+
+```bash
+curl -X POST localhost:8080/v1/entities -H 'content-type: application/json' -d '{
+  "entities": [
+    { "kind": "container", "key": "docker://api-7d9",
+      "valid_from": "2024-01-15T10:30:00Z",
+      "props": { "pod": "api-7d9f", "namespace": "prod", "node": "k8s-03" } }
+  ]
+}'
+```
+
+实体通过 `(kind, key)` 定位，而不是使用客户端生成的 id；因此，重复发送同一条观测会追加一个版本，而不会创建重复顶点。
+
+### 2. 关系生命周期
+
+```bash
+curl -X POST localhost:8080/v1/relations -H 'content-type: application/json' -d '{
+  "relations": [
+    { "src": { "kind": "container", "key": "docker://api-7d9" },
+      "dst": { "kind": "container", "key": "docker://db-1" },
+      "type": "calls",
+      "valid_from": "2024-01-15T10:30:00Z",
+      "props": { "protocol": "TCP" } }
+  ]
+}'
+```
+
+### 3. 边指标：列式存储（高频写入路径）
+
+```bash
+curl -X POST localhost:8080/v1/metrics -H 'content-type: application/json' -d '{
+  "series": [
+    { "src": { "kind": "container", "key": "docker://api-7d9" },
+      "dst": { "kind": "container", "key": "docker://db-1" },
+      "type": "calls",
+      "start": "2024-01-15T10:30:00Z",
+      "step_us": 30000000,
+      "metrics": {
+        "rps":         [120.5, 118.2, 131.0, 144.7],
+        "latency_p99": [8.2, 7.9, 9.4, 11.1],
+        "error_count": [0, 0, 1, 3]
+      } }
+  ]
+}'
+```
+
+也支持逐点形式（`{"samples":[{"ts":...,"metrics":{...}}]}`），并且同一请求中可以混用两种形式。对于关系未知的样本，系统会**统计并报告**数量，绝不会静默丢弃；详见响应中的 `skipped_unknown_relations`。
+
+---
+
+## 读取数据
+
+```bash
+# AS OF（查询某一时刻的图）
+curl 'localhost:8080/v1/graph/as-of?t=2024-01-15T10:35:00Z'
+
+# DURING（查询时间窗口内的图）
+curl 'localhost:8080/v1/graph/during?from=2024-01-15T10:30:00Z&to=2024-01-15T10:45:00Z'
+
+# DIFF（比较两个时刻）
+curl 'localhost:8080/v1/graph/diff?t1=2024-01-15T10:30:00Z&t2=2024-01-15T11:00:00Z'
+
+# TRAVERSE（只沿着窗口内平均 rps 超过 100 的边遍历）
+curl -X POST localhost:8080/v1/query/traverse -H 'content-type: application/json' -d '{
+  "start": [{ "kind": "container", "key": "docker://api-7d9" }],
+  "at": "2024-01-15T10:35:00Z",
+  "window": { "from": "2024-01-15T10:30:00Z", "to": "2024-01-15T10:40:00Z" },
+  "max_depth": 3,
+  "metric": { "name": "rps", "agg": "avg", "op": ">=", "value": 100 }
+}'
+
+# PATH（按测得的延迟加权，而不是按跳数加权）
+curl -X POST localhost:8080/v1/query/path -H 'content-type: application/json' -d '{
+  "src": { "kind": "container", "key": "docker://api-7d9" },
+  "dst": { "kind": "container", "key": "docker://db-1" },
+  "at": "2024-01-15T10:35:00Z",
+  "weight": "metric", "metric": "latency_p99", "agg": "avg"
+}'
+
+# 查询指标序列，并按 60 秒时间桶降采样
+curl 'localhost:8080/v1/relations/7/metrics?name=rps&from=0&to=1800000000000000&step=60000000'
+```
+
+所有时间戳均为 **自 Unix 纪元以来的微秒数**；为方便使用，所有支持时间戳的地方也都接受 RFC 3339 字符串和 `now`。完整参考见 [docs/api.md](docs/api.md)。
+
+---
+
+## 一页了解数据模型
+
+```text
+实体        (kind, key)  ──► 稠密 EntityId ──► 版本链 [valid_from, valid_to)
+关系        (src, dst, type) ──► 稠密 RelationId ──► 版本链 + 指标序列
+指标序列    (owner, metric name) ──► 只追加的数据点，封存为不可变数据段
+```
+
+* **有效时间（Valid time）** = 事实在现实世界中成立的时间。
+* **事务时间（Transaction time）** = 引擎记录该事实时对应的提交时间。
+* **区间采用左闭右开形式** `[from, to)`；`null` 表示“仍然有效”。
+* **删除顶点时，会在同一次提交中关闭其边。** 边连接的是仍然存活的实体；容器已经失效，就不应继续接收流量。使用相同 key 重启的容器**不会**继承旧边。
+* **迟到数据属于正常情况。** 记录过去事件时，系统会将其插入对应的有效时间位置；在较早事务时间读取时，仍会看到当时记录的旧认知。
+
+---
+
+## 存储布局
+
+```text
+nc-data/
+  engine/
+    graph/
+      snapshot.ncs          原子替换的图快照（受 crc32 校验保护）
+      graph.wal             从快照之后开始追加的提交日志
+    metrics/
+      seg-0000000001.ncm    不可变列式数据段（delta-of-delta + XOR + zstd）
+  meta.db                   SQLite 元数据：id 水位、身份注册表、指标目录、
+                            数据段目录、任务计划和租约
+```
+
+图数据和指标数据不会写入 SQLite；SQLite 只保存与它们**相关的元数据**。id 一经分配便永不复用；崩溃可能导致 id 被空耗，但绝不会回收后再次分配。
+
+---
+
+## 后台任务
+
+四个周期性任务分别以一条记录的形式存储在 SQLite 中，并带有租约和执行历史：
+
+| 任务 | 默认周期 | 作用 |
+|-----|---------|------|
+| `metrics.flush` | 10 s | 将缓冲的数据点封存到不可变数据段 |
+| `graph.checkpoint` | 60 s | 写入快照，然后截断 WAL |
+| `catalog.persist` | 30 s | 持久化指标目录，并同步身份信息 |
+| `retention.gc` | 300 s | 删除完全早于保留期限的数据段 |
+
+通过 HTTP 查看或触发任务：
+
+```bash
+curl localhost:8080/v1/jobs
+curl -X POST localhost:8080/v1/jobs/metrics.flush/run
+```
+
+---
+
+## 配置
+
+命令行标志优先级高于环境变量，环境变量优先级高于默认值。
+
+| 标志 | 环境变量 | 默认值 | 含义 |
+|------|---------|--------|------|
+| `--data-dir` | `NC_DATA_DIR` | `./netchronicle-data` | 数据目录 |
+| `--bind` | `NC_BIND` | `127.0.0.1:8080` | 监听地址 |
+| `--anchor-stride` | `NC_ANCHOR_STRIDE` | `8` | 同一版本链中两个完整快照之间的版本数 |
+| `--sync-wal` | `NC_WAL_SYNC=always` | `deferred` | 每次提交都执行 fsync |
+| `--no-workers` | `NC_WORKERS=false` | 已启用 | 不运行后台运行时 |
+| | `NC_RETENTION_DAYS` | `7` | 指标保留期限（天） |
+| | `NC_METRICS_FLUSH_SECS` | `10` | 刷新周期（秒） |
+| | `NC_CHECKPOINT_SECS` | `60` | 检查点周期（秒） |
+| | `NC_LOG` | `info` | tracing 过滤器 |
+
+---
+
+## 项目结构
+
+```text
+crates/
+  nc-core/     存储引擎：版本链、WAL、快照、指标数据段、查询引擎
+  nc-meta/     SQLite 元数据与基于租约的任务调度器
+  nc-server/   HTTP API（axum）、后台运行时、CLI
+docs/
+  api.md, architecture.md
+  research/    本引擎设计所依据的研究资料
+```
+
+```bash
+cargo test          # 84 个测试：单元、引擎集成、调度器、HTTP
+cargo clippy --all-targets -- -D warnings
+```
+
+---
+
+## 当前状态与限制
+
+这是一个明确说明自身边界的 MVP：
+
+* `AS OF` / `DURING` 会扫描每条版本链；对于数万个实体尚可，规模更大时需要按实体建立区间索引。
+* 尚无压缩整理（compaction）；数据保留以数据段为粒度执行。
+* p99 是精确计算的，因此需要从原始数据点解码；目前没有使用近似草图。
+* 没有身份验证。请绑定到回环地址，或将服务置于网关之后。
+* 不支持多写入者；调度器租约仅作参考，并不提供强制互斥。
+
+内部实现和设计理由见 [docs/architecture.md](docs/architecture.md)；设计决策及其与 AeonG、AletheiaDB 和 VMware 时态图的关联见 [docs/research/00-synthesis.md](docs/research/00-synthesis.md)。
+
+## 许可证
+
+Apache-2.0。

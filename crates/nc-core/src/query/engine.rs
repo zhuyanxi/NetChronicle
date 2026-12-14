@@ -1,0 +1,939 @@
+//! The five temporal query shapes: AS OF, DURING, DIFF, TRAVERSE, PATH.
+//!
+//! Every query takes a [`TimeContext`]: an optional valid-time instant (point
+//! read), an optional valid-time window (range read) and an optional transaction
+//! time (what did we believe). That is the whole temporal surface - there is no
+//! second query language to keep in sync.
+//!
+//! # Metric-aware traversal
+//!
+//! [`MetricPredicate`] is what makes this a *temporal property graph for
+//! observability* rather than a temporal graph: a hop is only allowed if the
+//! edge existed at the queried instant **and** its aggregated metric over the
+//! window satisfied the predicate. This is the join the plan calls out as the
+//! thing general graph databases plus a TSDB force onto the application layer.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+
+use crate::error::{NcError, NcResult};
+use crate::graph::store::{Direction, GraphInner, RelationRecord};
+use crate::graph::GraphStore;
+use crate::metrics::store::{AggKind, MetricStore, Owner};
+use crate::model::{PropValue, Props, Tick};
+
+/// Temporal coordinates shared by every query.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TimeContext {
+    /// Valid-time instant. Mutually exclusive with `window` in point reads.
+    pub at: Option<Tick>,
+    /// Valid-time window `[from, to)`.
+    pub window: Option<(Tick, Tick)>,
+    /// Transaction-time belief; None means "now".
+    pub tx: Option<u64>,
+}
+
+impl TimeContext {
+    /// A point-in-time read.
+    pub fn at(t: Tick) -> Self {
+        TimeContext {
+            at: Some(t),
+            window: None,
+            tx: None,
+        }
+    }
+
+    /// A windowed read.
+    pub fn during(from: Tick, to: Tick) -> Self {
+        TimeContext {
+            at: None,
+            window: Some((from, to)),
+            tx: None,
+        }
+    }
+}
+
+/// A comparison operator in a metric predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    /// Greater than.
+    Gt,
+    /// Greater or equal.
+    Gte,
+    /// Less than.
+    Lt,
+    /// Less or equal.
+    Lte,
+}
+
+impl CmpOp {
+    /// Evaluates the operator.
+    pub fn test(self, lhs: f64, rhs: f64) -> bool {
+        match self {
+            CmpOp::Gt => lhs > rhs,
+            CmpOp::Gte => lhs >= rhs,
+            CmpOp::Lt => lhs < rhs,
+            CmpOp::Lte => lhs <= rhs,
+        }
+    }
+
+    /// Parses the wire name.
+    pub fn parse(s: &str) -> Option<CmpOp> {
+        Some(match s {
+            ">" | "gt" => CmpOp::Gt,
+            ">=" | "gte" | "ge" => CmpOp::Gte,
+            "<" | "lt" => CmpOp::Lt,
+            "<=" | "lte" | "le" => CmpOp::Lte,
+            _ => return None,
+        })
+    }
+}
+
+/// A filter applied to an edge's metric series.
+#[derive(Debug, Clone)]
+pub struct MetricPredicate {
+    /// Metric name, e.g. "rps".
+    pub metric: String,
+    /// Which aggregate to test.
+    pub agg: AggKind,
+    /// Comparison to apply.
+    pub op: CmpOp,
+    /// Threshold.
+    pub value: f64,
+}
+
+/// A vertex row in a result set.
+#[derive(Debug, Clone)]
+pub struct NodeRow {
+    /// Dense id.
+    pub id: u64,
+    /// Kind.
+    pub kind: String,
+    /// Business key.
+    pub key: String,
+    /// Interval start.
+    pub vt_from: Tick,
+    /// Interval end.
+    pub vt_to: Option<Tick>,
+    /// Properties at the queried time.
+    pub props: Props,
+}
+
+/// An edge row in a result set.
+#[derive(Debug, Clone)]
+pub struct EdgeRow {
+    /// Dense id.
+    pub id: u64,
+    /// Source vertex id.
+    pub src: u64,
+    /// Destination vertex id.
+    pub dst: u64,
+    /// Relation type.
+    pub rel_type: String,
+    /// Interval start.
+    pub vt_from: Tick,
+    /// Interval end.
+    pub vt_to: Option<Tick>,
+    /// Properties at the queried time.
+    pub props: Props,
+    /// Aggregated metrics over the query window, when requested.
+    pub metrics: Option<HashMap<String, f64>>,
+}
+
+/// A materialised subgraph.
+#[derive(Debug, Clone, Default)]
+pub struct Subgraph {
+    /// Vertices.
+    pub nodes: Vec<NodeRow>,
+    /// Edges.
+    pub edges: Vec<EdgeRow>,
+    /// True when a limit cut the result short.
+    pub truncated: bool,
+    /// Resolved valid time the read used.
+    pub resolved_at: Tick,
+}
+
+/// A changed property.
+#[derive(Debug, Clone)]
+pub struct PropChange {
+    /// Key.
+    pub key: String,
+    /// Value at t1 (None when absent).
+    pub before: Option<PropValue>,
+    /// Value at t2 (None when absent).
+    pub after: Option<PropValue>,
+}
+
+/// One vertex that differs between two instants.
+#[derive(Debug, Clone)]
+pub struct NodeDelta {
+    /// Dense id.
+    pub id: u64,
+    /// Kind.
+    pub kind: String,
+    /// Business key.
+    pub key: String,
+    /// Presence at t1.
+    pub present_before: bool,
+    /// Presence at t2.
+    pub present_after: bool,
+    /// Property level differences.
+    pub changes: Vec<PropChange>,
+}
+
+/// One edge that differs between two instants.
+#[derive(Debug, Clone)]
+pub struct EdgeDelta {
+    /// Dense id.
+    pub id: u64,
+    /// Source vertex.
+    pub src: u64,
+    /// Destination vertex.
+    pub dst: u64,
+    /// Relation type.
+    pub rel_type: String,
+    /// Presence at t1.
+    pub present_before: bool,
+    /// Presence at t2.
+    pub present_after: bool,
+    /// Property level differences.
+    pub changes: Vec<PropChange>,
+}
+
+/// Result of DIFF.
+#[derive(Debug, Clone, Default)]
+pub struct DiffResult {
+    /// Vertices added, removed or changed.
+    pub nodes: Vec<NodeDelta>,
+    /// Edges added, removed or changed.
+    pub edges: Vec<EdgeDelta>,
+    /// Count of vertices only present at t2.
+    pub nodes_added: usize,
+    /// Count of vertices only present at t1.
+    pub nodes_removed: usize,
+    /// Count of vertices present at both with different properties.
+    pub nodes_changed: usize,
+    /// Count of edges only present at t2.
+    pub edges_added: usize,
+    /// Count of edges only present at t1.
+    pub edges_removed: usize,
+    /// Count of edges present at both with different properties.
+    pub edges_changed: usize,
+}
+
+/// One reached vertex.
+#[derive(Debug, Clone)]
+pub struct VisitedNode {
+    /// Dense id.
+    pub id: u64,
+    /// Hops from the nearest start vertex.
+    pub depth: u8,
+    /// Edge used to reach it (None for start vertices).
+    pub via: Option<u64>,
+    /// Vertex ids along the path.
+    pub path: Vec<u64>,
+}
+
+/// Result of TRAVERSE.
+#[derive(Debug, Clone, Default)]
+pub struct TraversalResult {
+    /// Reached vertices in BFS order.
+    pub nodes: Vec<VisitedNode>,
+    /// Edges traversed.
+    pub edges: Vec<u64>,
+    /// Number of adjacency entries examined.
+    pub examined: usize,
+    /// True when a bound cut the walk short.
+    pub truncated: bool,
+}
+
+/// What PATH minimises.
+#[derive(Debug, Clone)]
+pub enum PathWeight {
+    /// Fewest hops.
+    Hops,
+    /// Lowest sum of an aggregated metric across the path.
+    Metric {
+        /// Metric name.
+        metric: String,
+        /// Aggregation applied per edge.
+        agg: AggKind,
+    },
+}
+
+/// Result of PATH.
+#[derive(Debug, Clone, Default)]
+pub struct PathResult {
+    /// True when a path exists.
+    pub found: bool,
+    /// Number of edges on the path.
+    pub hops: usize,
+    /// Total cost under the chosen weight.
+    pub cost: f64,
+    /// Vertex ids from source to destination.
+    pub nodes: Vec<u64>,
+    /// Edge ids along the path.
+    pub edges: Vec<u64>,
+}
+
+/// Read-only query engine over a graph store and a metric store.
+pub struct QueryEngine<'a> {
+    /// Topology plane.
+    pub graph: &'a GraphStore,
+    /// Metric plane.
+    pub metrics: &'a MetricStore,
+}
+
+impl<'a> QueryEngine<'a> {
+    /// Builds an engine over a graph and metric store.
+    pub fn new(graph: &'a GraphStore, metrics: &'a MetricStore) -> Self {
+        QueryEngine { graph, metrics }
+    }
+
+    /// Materialises the subgraph visible at a single valid-time instant.
+    pub fn as_of(
+        &self,
+        ctx: TimeContext,
+        kinds: &[String],
+        rel_types: &[String],
+        limit: usize,
+        with_metrics: bool,
+    ) -> NcResult<Subgraph> {
+        let at = ctx
+            .at
+            .or_else(|| ctx.window.map(|(_, to)| to))
+            .ok_or_else(|| NcError::Invalid("as_of requires a timestamp".into()))?;
+        let tx = ctx.tx;
+        let mut out = Subgraph {
+            resolved_at: at,
+            ..Default::default()
+        };
+
+        self.graph.read(|g| {
+            let kind_set: Option<HashSet<u32>> = if kinds.is_empty() {
+                None
+            } else {
+                Some(
+                    g.interner
+                        .iter()
+                        .filter(|(_, n)| kinds.iter().any(|k| k == n))
+                        .map(|(i, _)| i)
+                        .collect(),
+                )
+            };
+            let rel_set: Option<HashSet<u32>> = if rel_types.is_empty() {
+                None
+            } else {
+                Some(
+                    g.interner
+                        .iter()
+                        .filter(|(_, n)| rel_types.iter().any(|k| k == n))
+                        .map(|(i, _)| i)
+                        .collect(),
+                )
+            };
+            for (id, rec) in g.entities.iter() {
+                if let Some(set) = &kind_set {
+                    if !set.contains(&rec.kind.0) {
+                        continue;
+                    }
+                }
+                if let Some(view) = rec.chain.as_of(at, tx) {
+                    out.nodes.push(NodeRow {
+                        id: id.0,
+                        kind: g.name_of(rec.kind.0).to_string(),
+                        key: rec.key.clone(),
+                        vt_from: view.vt_from,
+                        vt_to: view.vt_to,
+                        props: view.props,
+                    });
+                    if out.nodes.len() >= limit {
+                        out.truncated = true;
+                        break;
+                    }
+                }
+            }
+            for (id, rec) in g.relations.iter() {
+                if let Some(set) = &rel_set {
+                    if !set.contains(&rec.rel_type.0) {
+                        continue;
+                    }
+                }
+                if let Some(view) = rec.chain.as_of(at, tx) {
+                    if !endpoints_present(g, rec, at, tx) {
+                        continue;
+                    }
+                    out.edges.push(EdgeRow {
+                        id: id.0,
+                        src: rec.src.0,
+                        dst: rec.dst.0,
+                        rel_type: g.name_of(rec.rel_type.0).to_string(),
+                        vt_from: view.vt_from,
+                        vt_to: view.vt_to,
+                        props: view.props,
+                        metrics: None,
+                    });
+                    if out.edges.len() >= limit {
+                        out.truncated = true;
+                        break;
+                    }
+                }
+            }
+        });
+
+        if with_metrics {
+            if let Some((from, to)) = ctx.window {
+                for e in out.edges.iter_mut() {
+                    e.metrics = Some(self.metric_snapshot(e.id, from, to));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn metric_snapshot(&self, relation: u64, from: Tick, to: Tick) -> HashMap<String, f64> {
+        let mut out = HashMap::new();
+        let owner = Owner::Relation(crate::model::RelationId(relation));
+        for (name, sid) in self.metrics.series_of(owner) {
+            if let Ok(Some(agg)) = self.metrics.aggregate(sid, from, to) {
+                out.insert(format!("{name}.avg"), agg.avg);
+                out.insert(format!("{name}.max"), agg.max);
+                out.insert(format!("{name}.p99"), agg.p99);
+            }
+        }
+        out
+    }
+
+    /// Every vertex/edge that existed at any point inside a window.
+    pub fn during(
+        &self,
+        from: Tick,
+        to: Tick,
+        kinds: &[String],
+        rel_types: &[String],
+        limit: usize,
+    ) -> NcResult<Subgraph> {
+        if from >= to {
+            return Err(NcError::Invalid("window must be non-empty".into()));
+        }
+        let mut out = Subgraph {
+            resolved_at: from,
+            ..Default::default()
+        };
+        self.graph.read(|g| {
+            for (id, rec) in g.entities.iter() {
+                if !kinds.is_empty() && !kinds.iter().any(|k| k == g.name_of(rec.kind.0)) {
+                    continue;
+                }
+                if rec.chain.intersects(from, to) {
+                    if let Some(view) = rec
+                        .chain
+                        .intervals_in(from, to, None)
+                        .into_iter()
+                        .find(|v| v.present)
+                    {
+                        out.nodes.push(NodeRow {
+                            id: id.0,
+                            kind: g.name_of(rec.kind.0).to_string(),
+                            key: rec.key.clone(),
+                            vt_from: view.vt_from,
+                            vt_to: view.vt_to,
+                            props: view.props,
+                        });
+                        if out.nodes.len() >= limit {
+                            out.truncated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            for (id, rec) in g.relations.iter() {
+                if !rel_types.is_empty()
+                    && !rel_types.iter().any(|k| k == g.name_of(rec.rel_type.0))
+                {
+                    continue;
+                }
+                if rec.chain.intersects(from, to) {
+                    if let Some(view) = rec
+                        .chain
+                        .intervals_in(from, to, None)
+                        .into_iter()
+                        .find(|v| v.present)
+                    {
+                        if !endpoints_present(g, rec, view.vt_from, None) {
+                            continue;
+                        }
+                        out.edges.push(EdgeRow {
+                            id: id.0,
+                            src: rec.src.0,
+                            dst: rec.dst.0,
+                            rel_type: g.name_of(rec.rel_type.0).to_string(),
+                            vt_from: view.vt_from,
+                            vt_to: view.vt_to,
+                            props: view.props,
+                            metrics: None,
+                        });
+                        if out.edges.len() >= limit {
+                            out.truncated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(out)
+    }
+
+    /// Structural and property differences between two instants.
+    pub fn diff(
+        &self,
+        t1: Tick,
+        t2: Tick,
+        kinds: &[String],
+        rel_types: &[String],
+    ) -> NcResult<DiffResult> {
+        if t1 == t2 {
+            return Err(NcError::Invalid(
+                "diff requires two distinct instants".into(),
+            ));
+        }
+        let mut out = DiffResult::default();
+        self.graph.read(|g| {
+            for (id, rec) in g.entities.iter() {
+                if !kinds.is_empty() && !kinds.iter().any(|k| k == g.name_of(rec.kind.0)) {
+                    continue;
+                }
+                let a = rec.chain.as_of(t1, None);
+                let b = rec.chain.as_of(t2, None);
+                match (a, b) {
+                    (None, None) => {}
+                    (None, Some(_)) => {
+                        out.nodes_added += 1;
+                        out.nodes.push(NodeDelta {
+                            id: id.0,
+                            kind: g.name_of(rec.kind.0).to_string(),
+                            key: rec.key.clone(),
+                            present_before: false,
+                            present_after: true,
+                            changes: Vec::new(),
+                        });
+                    }
+                    (Some(_), None) => {
+                        out.nodes_removed += 1;
+                        out.nodes.push(NodeDelta {
+                            id: id.0,
+                            kind: g.name_of(rec.kind.0).to_string(),
+                            key: rec.key.clone(),
+                            present_before: true,
+                            present_after: false,
+                            changes: Vec::new(),
+                        });
+                    }
+                    (Some(a), Some(b)) => {
+                        let changes = diff_props(&a.props, &b.props);
+                        if !changes.is_empty() {
+                            out.nodes_changed += 1;
+                            out.nodes.push(NodeDelta {
+                                id: id.0,
+                                kind: g.name_of(rec.kind.0).to_string(),
+                                key: rec.key.clone(),
+                                present_before: true,
+                                present_after: true,
+                                changes,
+                            });
+                        }
+                    }
+                }
+            }
+            for (id, rec) in g.relations.iter() {
+                if !rel_types.is_empty()
+                    && !rel_types.iter().any(|k| k == g.name_of(rec.rel_type.0))
+                {
+                    continue;
+                }
+                let a = rec
+                    .chain
+                    .as_of(t1, None)
+                    .filter(|_| endpoints_present(g, rec, t1, None));
+                let b = rec
+                    .chain
+                    .as_of(t2, None)
+                    .filter(|_| endpoints_present(g, rec, t2, None));
+                let base = |present_before, present_after, changes| EdgeDelta {
+                    id: id.0,
+                    src: rec.src.0,
+                    dst: rec.dst.0,
+                    rel_type: g.name_of(rec.rel_type.0).to_string(),
+                    present_before,
+                    present_after,
+                    changes,
+                };
+                match (a, b) {
+                    (None, None) => {}
+                    (None, Some(_)) => {
+                        out.edges_added += 1;
+                        out.edges.push(base(false, true, Vec::new()));
+                    }
+                    (Some(_), None) => {
+                        out.edges_removed += 1;
+                        out.edges.push(base(true, false, Vec::new()));
+                    }
+                    (Some(a), Some(b)) => {
+                        let changes = diff_props(&a.props, &b.props);
+                        if !changes.is_empty() {
+                            out.edges_changed += 1;
+                            out.edges.push(base(true, true, changes));
+                        }
+                    }
+                }
+            }
+        });
+        Ok(out)
+    }
+
+    /// Breadth-first walk restricted to a temporal instant and optional metric
+    /// predicate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn traverse(
+        &self,
+        starts: &[u64],
+        ctx: TimeContext,
+        max_depth: u8,
+        direction: Direction,
+        rel_types: &[String],
+        metric_filter: Option<&MetricPredicate>,
+        max_nodes: usize,
+    ) -> NcResult<TraversalResult> {
+        let at = ctx
+            .at
+            .or_else(|| ctx.window.map(|(_, to)| to))
+            .ok_or_else(|| NcError::Invalid("traverse requires a timestamp".into()))?;
+        let window = ctx.window.unwrap_or((at, at));
+        let mut out = TraversalResult::default();
+        let mut metric_cache: HashMap<u64, Option<f64>> = HashMap::new();
+
+        self.graph.read(|g| {
+            let rel_ids: Option<HashSet<u32>> = if rel_types.is_empty() {
+                None
+            } else {
+                Some(
+                    g.interner
+                        .iter()
+                        .filter(|(_, n)| rel_types.iter().any(|k| k == n))
+                        .map(|(i, _)| i)
+                        .collect(),
+                )
+            };
+            let mut seen: HashSet<u64> = HashSet::new();
+            let mut queue: VecDeque<(u64, u8, Vec<u64>)> = VecDeque::new();
+            for s in starts {
+                if seen.insert(*s) {
+                    queue.push_back((*s, 0, vec![*s]));
+                    out.nodes.push(VisitedNode {
+                        id: *s,
+                        depth: 0,
+                        via: None,
+                        path: vec![*s],
+                    });
+                }
+            }
+            while let Some((cur, depth, path)) = queue.pop_front() {
+                if depth >= max_depth {
+                    continue;
+                }
+                if out.nodes.len() >= max_nodes {
+                    out.truncated = true;
+                    break;
+                }
+                for (rel_id, rel_type) in adjacency(g, cur, direction, rel_ids.as_ref()) {
+                    out.examined += 1;
+                    let rec = match g.relations.get(&crate::model::RelationId(rel_id)) {
+                        Some(r) => r,
+                        None => continue,
+                    };
+                    if rec.chain.as_of(at, ctx.tx).is_none()
+                        || !endpoints_present(g, rec, at, ctx.tx)
+                    {
+                        continue;
+                    }
+                    if let Some(pred) = metric_filter {
+                        let value = match metric_cache.get(&rel_id) {
+                            Some(v) => *v,
+                            None => {
+                                let v = self.metric_value(rel_id, pred, window);
+                                metric_cache.insert(rel_id, v);
+                                v
+                            }
+                        };
+                        match value {
+                            Some(v) if pred.op.test(v, pred.value) => {}
+                            _ => continue,
+                        }
+                    }
+                    let next = if rec.src.0 == cur {
+                        rec.dst.0
+                    } else {
+                        rec.src.0
+                    };
+                    if !seen.insert(next) {
+                        continue;
+                    }
+                    let mut new_path = path.clone();
+                    new_path.push(next);
+                    out.nodes.push(VisitedNode {
+                        id: next,
+                        depth: depth + 1,
+                        via: Some(rel_id),
+                        path: new_path.clone(),
+                    });
+                    out.edges.push(rel_id);
+                    queue.push_back((next, depth + 1, new_path));
+                    let _ = rel_type;
+                    if out.nodes.len() >= max_nodes {
+                        out.truncated = true;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(out)
+    }
+
+    fn metric_value(
+        &self,
+        relation: u64,
+        pred: &MetricPredicate,
+        window: (Tick, Tick),
+    ) -> Option<f64> {
+        let owner = Owner::Relation(crate::model::RelationId(relation));
+        let sid = self.metrics.find_series(owner, &pred.metric)?;
+        let agg = self.metrics.aggregate(sid, window.0, window.1).ok()??;
+        Some(pred.agg.apply(&agg))
+    }
+
+    /// Shortest path between two vertices under a temporal context.
+    #[allow(clippy::too_many_arguments)]
+    pub fn path(
+        &self,
+        src: u64,
+        dst: u64,
+        ctx: TimeContext,
+        max_depth: u8,
+        direction: Direction,
+        rel_types: &[String],
+        weight: &PathWeight,
+    ) -> NcResult<PathResult> {
+        let at = ctx
+            .at
+            .or_else(|| ctx.window.map(|(_, to)| to))
+            .ok_or_else(|| NcError::Invalid("path requires a timestamp".into()))?;
+        let window = ctx.window.unwrap_or((at, at));
+        let mut result = PathResult::default();
+        let mut metric_cache: HashMap<u64, Option<f64>> = HashMap::new();
+
+        self.graph.read(|g| {
+            let rel_ids: Option<HashSet<u32>> = if rel_types.is_empty() {
+                None
+            } else {
+                Some(
+                    g.interner
+                        .iter()
+                        .filter(|(_, n)| rel_types.iter().any(|k| k == n))
+                        .map(|(i, _)| i)
+                        .collect(),
+                )
+            };
+
+            #[derive(PartialEq)]
+            struct Entry {
+                cost: f64,
+                node: u64,
+                hops: u8,
+            }
+            impl Eq for Entry {}
+            impl Ord for Entry {
+                fn cmp(&self, other: &Self) -> Ordering {
+                    other
+                        .cost
+                        .partial_cmp(&self.cost)
+                        .unwrap_or(Ordering::Equal)
+                        .then(other.hops.cmp(&self.hops))
+                        .then(other.node.cmp(&self.node))
+                }
+            }
+            impl PartialOrd for Entry {
+                fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                    Some(self.cmp(other))
+                }
+            }
+
+            type Link = Option<(u64, u64)>;
+            let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
+            let mut best: HashMap<u64, (f64, u8, Link)> = HashMap::new();
+            heap.push(Entry {
+                cost: 0.0,
+                node: src,
+                hops: 0,
+            });
+            best.insert(src, (0.0, 0, None));
+
+            while let Some(Entry { cost, node, hops }) = heap.pop() {
+                if node == dst {
+                    result.found = true;
+                    result.cost = cost;
+                    result.hops = hops as usize;
+                    let mut nodes = vec![dst];
+                    let mut edges: Vec<u64> = Vec::new();
+                    let mut cur = dst;
+                    while let Some((_, _, Some((prev, edge)))) = best.get(&cur).copied() {
+                        edges.push(edge);
+                        nodes.push(prev);
+                        cur = prev;
+                    }
+                    nodes.reverse();
+                    edges.reverse();
+                    result.nodes = nodes;
+                    result.edges = edges;
+                    break;
+                }
+                if hops >= max_depth {
+                    continue;
+                }
+                for (rel_id, _rel_type) in adjacency(g, node, direction, rel_ids.as_ref()) {
+                    let rec = match g.relations.get(&crate::model::RelationId(rel_id)) {
+                        Some(r) => r,
+                        None => continue,
+                    };
+                    if rec.chain.as_of(at, ctx.tx).is_none()
+                        || !endpoints_present(g, rec, at, ctx.tx)
+                    {
+                        continue;
+                    }
+                    let step = match weight {
+                        PathWeight::Hops => 1.0,
+                        PathWeight::Metric { metric, agg } => match metric_cache.get(&rel_id) {
+                            Some(Some(v)) => *v,
+                            Some(None) => 1.0,
+                            None => {
+                                let owner = Owner::Relation(crate::model::RelationId(rel_id));
+                                let v = self
+                                    .metrics
+                                    .find_series(owner, metric)
+                                    .and_then(|sid| {
+                                        self.metrics
+                                            .aggregate(sid, window.0, window.1)
+                                            .ok()
+                                            .flatten()
+                                    })
+                                    .map(|a| agg.apply(&a))
+                                    .map(|v| v.max(0.0));
+                                metric_cache.insert(rel_id, v);
+                                v.unwrap_or(1.0)
+                            }
+                        },
+                    };
+                    let next = if rec.src.0 == node {
+                        rec.dst.0
+                    } else {
+                        rec.src.0
+                    };
+                    let new_cost = cost + step;
+                    let better = match best.get(&next) {
+                        Some((c, h, _)) => new_cost < *c || (new_cost == *c && hops + 1 < *h),
+                        None => true,
+                    };
+                    if better {
+                        best.insert(next, (new_cost, hops + 1, Some((node, rel_id))));
+                        heap.push(Entry {
+                            cost: new_cost,
+                            node: next,
+                            hops: hops + 1,
+                        });
+                    }
+                }
+            }
+        });
+        Ok(result)
+    }
+}
+
+/// True when both endpoints of an edge exist at the queried instant.
+///
+/// An edge is a channel between two live things. The write path closes incident
+/// edges when a vertex disappears, but a collector can still deliver an edge
+/// *after* it reported the vertex gone (out of order batches, replays, clock
+/// skew). Enforcing the invariant on read as well means such a batch can never
+/// resurrect a channel between a live vertex and a dead one.
+pub(crate) fn endpoints_present(
+    g: &GraphInner,
+    rec: &RelationRecord,
+    at: Tick,
+    tx: Option<u64>,
+) -> bool {
+    let src_ok = g
+        .entities
+        .get(&rec.src)
+        .and_then(|e| e.chain.as_of(at, tx))
+        .is_some();
+    let dst_ok = g
+        .entities
+        .get(&rec.dst)
+        .and_then(|e| e.chain.as_of(at, tx))
+        .is_some();
+    src_ok && dst_ok
+}
+
+/// Adjacency filtered by relation type, shared by traverse and path.
+fn adjacency(
+    g: &GraphInner,
+    node: u64,
+    dir: Direction,
+    rel_ids: Option<&HashSet<u32>>,
+) -> Vec<(u64, u32)> {
+    let mut out = Vec::new();
+    if matches!(dir, Direction::Out | Direction::Both) {
+        for (k, v) in g.out_adj.iter() {
+            if k.0 == node && rel_ids.is_none_or(|s| s.contains(&k.1)) {
+                out.extend(v.iter().map(|r| (r.0, k.1)));
+            }
+        }
+    }
+    if matches!(dir, Direction::In | Direction::Both) {
+        for (k, v) in g.in_adj.iter() {
+            if k.0 == node && rel_ids.is_none_or(|s| s.contains(&k.1)) {
+                out.extend(v.iter().map(|r| (r.0, k.1)));
+            }
+        }
+    }
+    out
+}
+
+/// Property level differences between two maps.
+pub fn diff_props(a: &Props, b: &Props) -> Vec<PropChange> {
+    let mut out = Vec::new();
+    for (k, v) in b {
+        match a.get(k) {
+            Some(prev) if prev == v => {}
+            Some(prev) => out.push(PropChange {
+                key: k.clone(),
+                before: Some(prev.clone()),
+                after: Some(v.clone()),
+            }),
+            None => out.push(PropChange {
+                key: k.clone(),
+                before: None,
+                after: Some(v.clone()),
+            }),
+        }
+    }
+    for (k, v) in a {
+        if !b.contains_key(k) {
+            out.push(PropChange {
+                key: k.clone(),
+                before: Some(v.clone()),
+                after: None,
+            });
+        }
+    }
+    out
+}

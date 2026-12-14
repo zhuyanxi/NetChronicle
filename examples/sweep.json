@@ -1,0 +1,269 @@
+{
+  "_comment": "One 30 second observation sweep. POST the three sections to their endpoints in this order.",
+  "entities": [
+    {
+      "kind": "container",
+      "key": "docker://api-7d9",
+      "valid_from": 1700000000000000,
+      "props": {
+        "pod": "api-7d9f",
+        "namespace": "prod",
+        "node": "k8s-03",
+        "image": "registry/api:1.4.2"
+      }
+    },
+    {
+      "kind": "container",
+      "key": "docker://api-8c1",
+      "valid_from": 1700000000000000,
+      "props": {
+        "pod": "api-8c1a",
+        "namespace": "prod",
+        "node": "k8s-04",
+        "image": "registry/api:1.4.2"
+      }
+    },
+    {
+      "kind": "container",
+      "key": "docker://db-1",
+      "valid_from": 1700000000000000,
+      "props": {
+        "pod": "db-1",
+        "namespace": "prod",
+        "node": "k8s-07",
+        "image": "registry/api:1.4.2"
+      }
+    },
+    {
+      "kind": "container",
+      "key": "docker://cache-1",
+      "valid_from": 1700000000000000,
+      "props": {
+        "pod": "cache-1",
+        "namespace": "prod",
+        "node": "k8s-02",
+        "image": "registry/api:1.4.2"
+      }
+    }
+  ],
+  "relations": [
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-7d9"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://db-1"
+      },
+      "type": "calls",
+      "valid_from": 1700000000000000,
+      "props": {
+        "protocol": "TCP"
+      }
+    },
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-7d9"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://cache-1"
+      },
+      "type": "calls",
+      "valid_from": 1700000000000000,
+      "props": {
+        "protocol": "TCP"
+      }
+    },
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-8c1"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://db-1"
+      },
+      "type": "calls",
+      "valid_from": 1700000000000000,
+      "props": {
+        "protocol": "TCP"
+      }
+    },
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-8c1"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://cache-1"
+      },
+      "type": "calls",
+      "valid_from": 1700000000000000,
+      "props": {
+        "protocol": "TCP"
+      }
+    }
+  ],
+  "series": [
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-7d9"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://db-1"
+      },
+      "type": "calls",
+      "start": 1700000000000000,
+      "step_us": 30000000,
+      "metrics": {
+        "rps": [
+          120,
+          118,
+          131,
+          144
+        ],
+        "latency_p99": [
+          8.2,
+          7.9,
+          9.4,
+          11.1
+        ],
+        "error_count": [
+          0,
+          0,
+          1,
+          3
+        ],
+        "request_count": [
+          3615,
+          3542,
+          3930,
+          4341
+        ]
+      }
+    },
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-7d9"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://cache-1"
+      },
+      "type": "calls",
+      "start": 1700000000000000,
+      "step_us": 30000000,
+      "metrics": {
+        "rps": [
+          130,
+          128,
+          141,
+          154
+        ],
+        "latency_p99": [
+          9.2,
+          8.9,
+          10.4,
+          12.1
+        ],
+        "error_count": [
+          0,
+          0,
+          1,
+          3
+        ],
+        "request_count": [
+          3615,
+          3542,
+          3930,
+          4341
+        ]
+      }
+    },
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-8c1"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://db-1"
+      },
+      "type": "calls",
+      "start": 1700000000000000,
+      "step_us": 30000000,
+      "metrics": {
+        "rps": [
+          140,
+          138,
+          151,
+          164
+        ],
+        "latency_p99": [
+          10.2,
+          9.9,
+          11.4,
+          13.1
+        ],
+        "error_count": [
+          0,
+          0,
+          1,
+          3
+        ],
+        "request_count": [
+          3615,
+          3542,
+          3930,
+          4341
+        ]
+      }
+    },
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-8c1"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://cache-1"
+      },
+      "type": "calls",
+      "start": 1700000000000000,
+      "step_us": 30000000,
+      "metrics": {
+        "rps": [
+          150,
+          148,
+          161,
+          174
+        ],
+        "latency_p99": [
+          11.2,
+          10.9,
+          12.4,
+          14.1
+        ],
+        "error_count": [
+          0,
+          0,
+          1,
+          3
+        ],
+        "request_count": [
+          3615,
+          3542,
+          3930,
+          4341
+        ]
+      }
+    }
+  ]
+}

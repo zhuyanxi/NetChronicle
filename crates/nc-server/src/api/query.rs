@@ -1,0 +1,613 @@
+//! Read endpoints: AS OF, DURING, DIFF, TRAVERSE, PATH, history and metrics.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::Json;
+use nc_core::graph::store::Direction;
+use nc_core::metrics::store::{AggKind, Owner};
+use nc_core::model::EntityRef;
+use nc_core::query::{MetricPredicate, PathWeight, TimeContext};
+use serde_json::{json, Value};
+
+use crate::api::dto::{
+    split_list, AsOfParams, ChangeParams, DiffParams, DuringParams, EntitySelector, HistoryParams,
+    MetricParams, PathRequest, TraverseRequest,
+};
+use crate::api::error::ApiError;
+use crate::state::AppState;
+
+fn direction(name: &Option<String>) -> Result<Direction, ApiError> {
+    Ok(match name.as_deref().unwrap_or("out") {
+        "out" | "outgoing" => Direction::Out,
+        "in" | "incoming" => Direction::In,
+        "both" | "either" => Direction::Both,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unknown direction '{other}'"
+            )))
+        }
+    })
+}
+
+fn agg(name: &Option<String>, default: AggKind) -> Result<AggKind, ApiError> {
+    match name {
+        None => Ok(default),
+        Some(n) => AggKind::parse(n)
+            .ok_or_else(|| ApiError::bad_request(format!("unknown aggregation '{n}'"))),
+    }
+}
+
+fn render_node(n: &nc_core::query::NodeRow) -> Value {
+    json!({
+        "id": n.id,
+        "kind": n.kind,
+        "key": n.key,
+        "valid_from": n.vt_from,
+        "valid_to": n.vt_to,
+        "props": n.props,
+    })
+}
+
+fn render_edge(e: &nc_core::query::EdgeRow) -> Value {
+    json!({
+        "id": e.id,
+        "src": e.src,
+        "dst": e.dst,
+        "type": e.rel_type,
+        "valid_from": e.vt_from,
+        "valid_to": e.vt_to,
+        "props": e.props,
+        "metrics": e.metrics,
+    })
+}
+
+/// GET /v1/graph/as-of
+#[utoipa::path(
+    get,
+    path = "/v1/graph/as-of",
+    tag = "Graph",
+    summary = "Read the graph at one valid-time instant",
+    params(
+        ("t" = Option<String>, Query, description = "Valid time: RFC 3339, epoch microseconds, or now", example = json!("2024-01-15T10:35:00Z")),
+        ("tx" = Option<u64>, Query, description = "Transaction sequence to read as believed then"),
+        ("kind" = Option<String>, Query, description = "Comma-separated entity kinds"),
+        ("rel" = Option<String>, Query, description = "Comma-separated relation types"),
+        ("limit" = Option<usize>, Query, description = "Maximum result count"),
+        ("metrics" = Option<bool>, Query, description = "Attach aggregated edge metrics"),
+        ("from" = Option<String>, Query, description = "Metric window start"),
+        ("to" = Option<String>, Query, description = "Metric window end")
+    ),
+    responses((status = 200, description = "Graph snapshot", body = Value))
+)]
+pub async fn get_as_of(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<AsOfParams>,
+) -> Result<Json<Value>, ApiError> {
+    let now = st.now_micros();
+    let at = crate::api::dto::resolve_opt(&p.t, now)?;
+    let kinds = split_list(&p.kind);
+    let rels = split_list(&p.rel);
+    let limit = st.limit(p.limit);
+    let window = match (&p.from, &p.to) {
+        (Some(f), Some(t)) => Some((f.resolve(now)?, t.resolve(now)?)),
+        _ => None,
+    };
+    let with_metrics = p.metrics.unwrap_or(false);
+
+    let db = st.db.clone();
+    let g = tokio::task::spawn_blocking(move || {
+        let engine = db.query();
+        engine.as_of(
+            TimeContext {
+                at: Some(at),
+                window,
+                tx: p.tx,
+            },
+            &kinds,
+            &rels,
+            limit,
+            with_metrics,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(json!({
+        "as_of": g.resolved_at,
+        "tx": p.tx,
+        "truncated": g.truncated,
+        "node_count": g.nodes.len(),
+        "edge_count": g.edges.len(),
+        "nodes": g.nodes.iter().map(render_node).collect::<Vec<_>>(),
+        "edges": g.edges.iter().map(render_edge).collect::<Vec<_>>(),
+    })))
+}
+
+/// GET /v1/graph/during
+#[utoipa::path(
+    get,
+    path = "/v1/graph/during",
+    tag = "Graph",
+    summary = "Read graph elements present during a window",
+    params(
+        ("from" = String, Query, description = "Window start, inclusive", example = json!("2024-01-15T10:30:00Z")),
+        ("to" = String, Query, description = "Window end, exclusive", example = json!("2024-01-15T10:45:00Z")),
+        ("kind" = Option<String>, Query, description = "Comma-separated entity kinds"),
+        ("rel" = Option<String>, Query, description = "Comma-separated relation types"),
+        ("limit" = Option<usize>, Query, description = "Maximum result count")
+    ),
+    responses(
+        (status = 200, description = "Graph elements that overlap the window", body = Value),
+        (status = 400, description = "Invalid time window", body = Value)
+    )
+)]
+pub async fn get_during(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<DuringParams>,
+) -> Result<Json<Value>, ApiError> {
+    let now = st.now_micros();
+    let from = p.from.resolve(now)?;
+    let to = p.to.resolve(now)?;
+    if from >= to {
+        return Err(ApiError::bad_request("window must be non-empty: from < to"));
+    }
+    let kinds = split_list(&p.kind);
+    let rels = split_list(&p.rel);
+    let limit = st.limit(p.limit);
+
+    let db = st.db.clone();
+    let g = tokio::task::spawn_blocking(move || db.query().during(from, to, &kinds, &rels, limit))
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(json!({
+        "window": { "from": from, "to": to },
+        "truncated": g.truncated,
+        "node_count": g.nodes.len(),
+        "edge_count": g.edges.len(),
+        "nodes": g.nodes.iter().map(render_node).collect::<Vec<_>>(),
+        "edges": g.edges.iter().map(render_edge).collect::<Vec<_>>(),
+    })))
+}
+
+/// GET /v1/graph/diff
+#[utoipa::path(
+    get,
+    path = "/v1/graph/diff",
+    tag = "Graph",
+    summary = "Compare graph state at two instants",
+    params(
+        ("t1" = String, Query, description = "First valid-time instant", example = json!("2024-01-15T10:30:00Z")),
+        ("t2" = String, Query, description = "Second valid-time instant", example = json!("2024-01-15T11:00:00Z")),
+        ("kind" = Option<String>, Query, description = "Comma-separated entity kinds"),
+        ("rel" = Option<String>, Query, description = "Comma-separated relation types")
+    ),
+    responses(
+        (status = 200, description = "Structural and property differences", body = Value),
+        (status = 400, description = "Invalid or identical instants", body = Value)
+    )
+)]
+pub async fn get_diff(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<DiffParams>,
+) -> Result<Json<Value>, ApiError> {
+    let now = st.now_micros();
+    let t1 = p.t1.resolve(now)?;
+    let t2 = p.t2.resolve(now)?;
+    let kinds = split_list(&p.kind);
+    let rels = split_list(&p.rel);
+
+    let db = st.db.clone();
+    let d = tokio::task::spawn_blocking(move || db.query().diff(t1, t2, &kinds, &rels))
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(json!({
+        "t1": t1,
+        "t2": t2,
+        "summary": {
+            "nodes_added": d.nodes_added,
+            "nodes_removed": d.nodes_removed,
+            "nodes_changed": d.nodes_changed,
+            "edges_added": d.edges_added,
+            "edges_removed": d.edges_removed,
+            "edges_changed": d.edges_changed,
+        },
+        "nodes": d.nodes.iter().map(|n| json!({
+            "id": n.id,
+            "kind": n.kind,
+            "key": n.key,
+            "present_before": n.present_before,
+            "present_after": n.present_after,
+            "changes": n.changes.iter().map(|c| json!({
+                "key": c.key, "before": c.before, "after": c.after,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "edges": d.edges.iter().map(|e| json!({
+            "id": e.id,
+            "src": e.src,
+            "dst": e.dst,
+            "type": e.rel_type,
+            "present_before": e.present_before,
+            "present_after": e.present_after,
+            "changes": e.changes.iter().map(|c| json!({
+                "key": c.key, "before": c.before, "after": c.after,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+fn resolve_selectors(
+    db: &nc_core::Database,
+    selectors: &[EntitySelector],
+) -> Result<Vec<u64>, ApiError> {
+    let mut out = Vec::with_capacity(selectors.len());
+    for s in selectors {
+        if let Some(id) = s.id {
+            out.push(id);
+            continue;
+        }
+        let (Some(kind), Some(key)) = (s.kind.as_ref(), s.key.as_ref()) else {
+            return Err(ApiError::bad_request(
+                "selector needs either id or kind+key",
+            ));
+        };
+        let id = db
+            .graph()
+            .entity_id(&EntityRef::new(kind.clone(), key.clone()))
+            .ok_or_else(|| ApiError::not_found(format!("entity {kind}:{key} not found")))?;
+        out.push(id.0);
+    }
+    Ok(out)
+}
+
+fn resolve_one(db: &nc_core::Database, s: &EntitySelector) -> Result<u64, ApiError> {
+    Ok(resolve_selectors(db, std::slice::from_ref(s))?[0])
+}
+
+/// POST /v1/query/traverse
+#[utoipa::path(
+    post,
+    path = "/v1/query/traverse",
+    tag = "Queries",
+    summary = "Traverse the graph as it existed at a given time",
+    description = "Breadth-first traversal supports direction, hop limits, relation filters and optional metric predicates.",
+    request_body(
+        content = Value,
+        content_type = "application/json",
+        description = "Traversal start points and temporal/query options",
+        example = json!({"start":[{"kind":"container","key":"docker://api-7d9"}],"at":"2024-01-15T10:35:00Z","window":{"from":"2024-01-15T10:30:00Z","to":"2024-01-15T10:40:00Z"},"max_depth":3,"direction":"out","rel_types":["calls"],"metric":{"name":"rps","agg":"avg","op":">=","value":100},"limit":1000})
+    ),
+    responses(
+        (status = 200, description = "Traversal result with paths and examined edges", body = Value),
+        (status = 400, description = "Invalid traversal options", body = Value),
+        (status = 404, description = "Start entity not found", body = Value)
+    )
+)]
+pub async fn post_traverse(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<TraverseRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if req.start.is_empty() {
+        return Err(ApiError::bad_request("start must not be empty"));
+    }
+    let now = st.now_micros();
+    let at = crate::api::dto::resolve_opt(&req.at, now)?;
+    let window = match &req.window {
+        Some(w) => Some((w.from.resolve(now)?, w.to.resolve(now)?)),
+        None => None,
+    };
+    let dir = direction(&req.direction)?;
+    let rel_types = req.rel_types.clone().unwrap_or_default();
+    let limit = st.limit(req.limit);
+    let max_depth = req.max_depth.unwrap_or(3);
+    let tx = req.tx;
+
+    let predicate = match &req.metric {
+        None => None,
+        Some(m) => Some(MetricPredicate {
+            metric: m.name.clone(),
+            agg: agg(&m.agg, AggKind::Avg)?,
+            op: nc_core::query::CmpOp::parse(m.op.as_deref().unwrap_or(">="))
+                .ok_or_else(|| ApiError::bad_request("unknown comparison operator"))?,
+            value: m.value,
+        }),
+    };
+
+    let db = st.db.clone();
+    let starts = resolve_selectors(&db, &req.start)?;
+    let out = tokio::task::spawn_blocking(move || {
+        db.query().traverse(
+            &starts,
+            TimeContext {
+                at: Some(at),
+                window,
+                tx,
+            },
+            max_depth,
+            dir,
+            &rel_types,
+            predicate.as_ref(),
+            limit,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(json!({
+        "as_of": at,
+        "tx": tx,
+        "truncated": out.truncated,
+        "examined": out.examined,
+        "nodes": out.nodes.iter().map(|n| json!({
+            "id": n.id, "depth": n.depth, "via": n.via, "path": n.path,
+        })).collect::<Vec<_>>(),
+        "edges": out.edges,
+    })))
+}
+
+/// POST /v1/query/path
+#[utoipa::path(
+    post,
+    path = "/v1/query/path",
+    tag = "Queries",
+    summary = "Find a least-cost path between two entities",
+    description = "Path weight can be hop count or an aggregate of a relation metric.",
+    request_body(
+        content = Value,
+        content_type = "application/json",
+        description = "Source, destination and path options",
+        example = json!({"src":{"kind":"container","key":"docker://api-7d9"},"dst":{"kind":"container","key":"docker://db-1"},"at":"2024-01-15T10:35:00Z","max_depth":8,"direction":"out","rel_types":["calls"],"weight":"metric","metric":"latency_p99","agg":"avg"})
+    ),
+    responses(
+        (status = 200, description = "Cheapest path or found=false", body = Value),
+        (status = 400, description = "Invalid path options", body = Value),
+        (status = 404, description = "Source or destination entity not found", body = Value)
+    )
+)]
+pub async fn post_path(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<PathRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let now = st.now_micros();
+    let at = crate::api::dto::resolve_opt(&req.at, now)?;
+    let window = match &req.window {
+        Some(w) => Some((w.from.resolve(now)?, w.to.resolve(now)?)),
+        None => None,
+    };
+    let dir = direction(&req.direction)?;
+    let rel_types = req.rel_types.clone().unwrap_or_default();
+    let max_depth = req.max_depth.unwrap_or(8);
+    let tx = req.tx;
+
+    let weight = match req.weight.as_deref().unwrap_or("hops") {
+        "hops" | "hop" => PathWeight::Hops,
+        "metric" => {
+            let metric = req
+                .metric
+                .clone()
+                .ok_or_else(|| ApiError::bad_request("weight=metric requires metric"))?;
+            PathWeight::Metric {
+                metric,
+                agg: agg(&req.agg, AggKind::Avg)?,
+            }
+        }
+        other => return Err(ApiError::bad_request(format!("unknown weight '{other}'"))),
+    };
+
+    let db = st.db.clone();
+    let src = resolve_one(&db, &req.src)?;
+    let dst = resolve_one(&db, &req.dst)?;
+    let out = tokio::task::spawn_blocking(move || {
+        db.query().path(
+            src,
+            dst,
+            TimeContext {
+                at: Some(at),
+                window,
+                tx,
+            },
+            max_depth,
+            dir,
+            &rel_types,
+            &weight,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(json!({
+        "as_of": at,
+        "tx": tx,
+        "found": out.found,
+        "hops": out.hops,
+        "cost": out.cost,
+        "nodes": out.nodes,
+        "edges": out.edges,
+    })))
+}
+
+/// GET /v1/entities/{kind}/{key}/history
+#[utoipa::path(
+    get,
+    path = "/v1/entities/{kind}/{key}/history",
+    tag = "Graph",
+    summary = "Read an entity's version history",
+    params(
+        ("kind" = String, Path, description = "Entity kind"),
+        ("key" = String, Path, description = "Entity business key"),
+        ("from" = Option<String>, Query, description = "History window start"),
+        ("to" = Option<String>, Query, description = "History window end"),
+        ("tx" = Option<u64>, Query, description = "Transaction-time belief")
+    ),
+    responses(
+        (status = 200, description = "Resolved entity versions", body = Value),
+        (status = 404, description = "Entity not found", body = Value)
+    )
+)]
+pub async fn get_entity_history(
+    State(st): State<Arc<AppState>>,
+    Path((kind, key)): Path<(String, String)>,
+    Query(p): Query<HistoryParams>,
+) -> Result<Json<Value>, ApiError> {
+    let now = st.now_micros();
+    let from = crate::api::dto::resolve_opt(&p.from, now - 3_600_000_000)?;
+    let to = crate::api::dto::resolve_opt(&p.to, now + 1)?;
+    let tx = p.tx;
+
+    let db = st.db.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let id = db
+            .graph()
+            .entity_id(&EntityRef::new(kind.clone(), key.clone()))
+            .ok_or_else(|| ApiError::not_found(format!("entity {kind}:{key} not found")))?;
+        let versions = db.graph().read(|g| {
+            g.entities
+                .get(&id)
+                .map(|rec| rec.chain.intervals_in(from, to, tx))
+                .unwrap_or_default()
+        });
+        Ok::<_, ApiError>((
+            kind,
+            key,
+            versions
+                .into_iter()
+                .map(|v| {
+                    json!({
+                        "index": v.index,
+                        "valid_from": v.vt_from,
+                        "valid_to": v.vt_to,
+                        "commit_seq": v.commit_seq,
+                        "ingested_at": v.ingest_ts,
+                        "present": v.present,
+                        "props": v.props,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        ))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(json!({
+        "kind": out.0,
+        "key": out.1,
+        "window": { "from": from, "to": to },
+        "tx": tx,
+        "version_count": out.2.len(),
+        "versions": out.2,
+    })))
+}
+
+/// GET /v1/relations/{id}/metrics
+#[utoipa::path(
+    get,
+    path = "/v1/relations/{rel_id}/metrics",
+    tag = "Graph",
+    summary = "Read and aggregate a relation metric series",
+    params(
+        ("rel_id" = u64, Path, description = "Dense relation id"),
+        ("name" = String, Query, description = "Metric name", example = json!("rps")),
+        ("from" = String, Query, description = "Window start", example = json!("2024-01-15T10:30:00Z")),
+        ("to" = String, Query, description = "Window end", example = json!("2024-01-15T11:00:00Z")),
+        ("step" = Option<i64>, Query, description = "Bucket width in microseconds; omit for raw points")
+    ),
+    responses(
+        (status = 200, description = "Metric summary and points or downsampled buckets", body = Value),
+        (status = 400, description = "Invalid metric window", body = Value),
+        (status = 404, description = "Metric series not found", body = Value)
+    )
+)]
+pub async fn get_relation_metrics(
+    State(st): State<Arc<AppState>>,
+    Path(rel_id): Path<u64>,
+    Query(p): Query<MetricParams>,
+) -> Result<Json<Value>, ApiError> {
+    let now = st.now_micros();
+    let from = p.from.resolve(now)?;
+    let to = p.to.resolve(now)?;
+    if from >= to {
+        return Err(ApiError::bad_request("window must be non-empty: from < to"));
+    }
+    let step = p.step.unwrap_or(0);
+
+    let db = st.db.clone();
+    let name = p.name.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let owner = Owner::Relation(nc_core::RelationId(rel_id));
+        let sid = db
+            .metrics()
+            .find_series(owner, &name)
+            .ok_or_else(|| ApiError::not_found(format!("series {name} on relation {rel_id}")))?;
+        let agg = db.metrics().aggregate(sid, from, to)?;
+        if step > 0 {
+            let buckets = db.metrics().downsample(sid, from, to, step)?;
+            Ok::<_, ApiError>((json!({
+                "resolution": "step",
+                "step_us": step,
+                "points": buckets.iter().map(|b| json!({
+                    "ts": b.ts, "count": b.count, "avg": b.avg, "min": b.min, "max": b.max,
+                })).collect::<Vec<_>>(),
+            }), agg))
+        } else {
+            let points = db.metrics().range(sid, from, to)?;
+            Ok::<_, ApiError>((json!({
+                "resolution": "raw",
+                "points": points.iter().map(|pt| json!({ "ts": pt.ts, "value": pt.value })).collect::<Vec<_>>(),
+            }), agg))
+        }
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(json!({
+        "relation_id": rel_id,
+        "metric": p.name,
+        "window": { "from": from, "to": to },
+        "summary": out.1.map(|a| json!({
+            "count": a.count, "sum": a.sum, "avg": a.avg,
+            "min": a.min, "max": a.max, "p50": a.p50, "p99": a.p99,
+        })),
+        "series": out.0,
+    })))
+}
+
+/// GET /v1/changes
+#[utoipa::path(
+    get,
+    path = "/v1/changes",
+    tag = "Graph",
+    summary = "Read the incremental change feed",
+    params(
+        ("since" = Option<u64>, Query, description = "Return changes with commit_seq greater than this value"),
+        ("limit" = Option<usize>, Query, description = "Maximum number of changes")
+    ),
+    responses((status = 200, description = "Changes and next cursor", body = Value))
+)]
+pub async fn get_changes(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<ChangeParams>,
+) -> Result<Json<Value>, ApiError> {
+    let since = p.since.unwrap_or(0);
+    let limit = st.limit(p.limit);
+    let db = st.db.clone();
+    let changes = tokio::task::spawn_blocking(move || db.graph().changes_since(since, limit))
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))?;
+
+    let latest = changes.iter().map(|c| c.commit_seq).max().unwrap_or(since);
+    Ok(Json(json!({
+        "since": since,
+        "next_since": latest,
+        "count": changes.len(),
+        "changes": changes.iter().map(|c| json!({
+            "commit_seq": c.commit_seq,
+            "ingested_at": c.ingest_ts,
+            "kind": match c.kind { nc_core::graph::ChangeKind::Entity => "entity", nc_core::graph::ChangeKind::Relation => "relation" },
+            "id": c.id,
+            "valid_from": c.vt_from,
+            "absent": c.absent,
+        })).collect::<Vec<_>>(),
+    })))
+}

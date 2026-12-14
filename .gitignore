@@ -1,0 +1,57 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Coverage, profiling and benchmark output
+/coverage/
+/lcov.info
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+
+# Local NetChronicle data directories (README quick start / default data dir)
+/nc-data/
+/netchronicle-data/
+
+# SQLite runtime sidecars from local data directories
+*.db-shm
+*.db-wal
+*.db-journal
+
+# Runtime logs and temporary files
+/logs/
+*.log
+*.pid
+*.tmp
+
+# Operating system metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100/
+.Trashes/
+Thumbs.db
+Desktop.ini
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.code-workspace
+*.iml
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Local agent/workflow state
+.workbuddy/
+
+# Optional website tooling (the current site is plain static files)
+node_modules/

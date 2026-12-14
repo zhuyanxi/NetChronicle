@@ -1,0 +1,279 @@
+# NetChronicle
+
+[简体中文](README.zh-CN.md)
+
+**A temporal property graph database built for infrastructure observability.**
+
+NetChronicle stores three things that most systems keep apart — *when an entity existed*,
+*when a relationship existed*, and *what the relationship measured every 30 seconds* —
+in one engine, and answers questions that span all three:
+
+```
+AS OF    what did the network look like at 10:35:00?
+DURING   which relationships existed at any point in this window?
+DIFF     what changed between these two instants?
+TRAVERSE walk the graph *as it was*, optionally only across edges whose metrics pass a test
+PATH     find a route between two containers under a time constraint
+```
+
+Every answer is bitemporal: you can ask both *"what was true at time T"* (valid time) and
+*"what did we believe at commit N"* (transaction time), which is what makes late-arriving
+telemetry usable instead of merely tolerated.
+
+---
+
+## Why this is not "a graph DB plus a TSDB"
+
+| | generic graph DB | TSDB | NetChronicle |
+|---|---|---|---|
+| temporal topology (edge existed 10:30–10:45) | application layer | not modelled | native version chains |
+| per-edge metric history | property churn / emulation | native | native columnar segments |
+| "who called whom *and* stayed under 50ms" | two queries + a join in code | impossible alone | one `TRAVERSE` with a metric predicate |
+| deleted-edge traversal in the past | usually impossible | n/a | native (adjacency is append-only) |
+
+The design research behind these choices is in
+[docs/research/00-synthesis.md](docs/research/00-synthesis.md), with source-level studies of
+[AeonG](docs/research/01-aeong.md),
+[AletheiaDB](docs/research/02-aletheiadb.md) and
+[VMware's in-memory temporal graph](docs/research/03-vmware-temporal-graph.md).
+
+---
+
+## Quick start
+
+```bash
+cargo build --release
+./target/release/netchronicle serve --data-dir ./nc-data --bind 127.0.0.1:8080
+```
+
+Open `http://127.0.0.1:8080/swagger` for the interactive API reference and **Try it out**.
+
+Or see the whole engine work in one command (no server, no client):
+
+```bash
+cargo run --release -- demo
+```
+
+```text
+AS OF +5min : 5 nodes, 5 edges
+AS OF +12min: 4 nodes, 3 edges (api-1 gone, its edges closed)
+AS OF +16min: 5 nodes, 3 edges (api-1 back, old edges stay dead)
+DIFF +5 -> +16min: nodes +0/-0/~2  edges +0/-2/~0
+PATH api-1 -> db-1 at +5min: found=true hops=1 nodes=[1, 3]
+TRAVERSE api-1 at +8min where avg(rps) >= 180: 2 nodes
+TRAVERSE api-1 at +8min without a metric filter: 3 nodes
+storage: 33 versions (16 anchors = 48% full snapshots), 15 series, 1 segments, 300 points ingested
+```
+
+---
+
+## Writing data
+
+There is no client library on purpose: three REST endpoints are the whole write contract, and
+they accept batches so a collector can send one request per 30 second sweep.
+
+### 1. Entity lifecycle
+
+```bash
+curl -X POST localhost:8080/v1/entities -H 'content-type: application/json' -d '{
+  "entities": [
+    { "kind": "container", "key": "docker://api-7d9",
+      "valid_from": "2024-01-15T10:30:00Z",
+      "props": { "pod": "api-7d9f", "namespace": "prod", "node": "k8s-03" } }
+  ]
+}'
+```
+
+Entities are addressed by `(kind, key)`, never by a client-generated id, so re-sending the
+same observation appends a version instead of duplicating a vertex.
+
+### 2. Relationship lifecycle
+
+```bash
+curl -X POST localhost:8080/v1/relations -H 'content-type: application/json' -d '{
+  "relations": [
+    { "src": { "kind": "container", "key": "docker://api-7d9" },
+      "dst": { "kind": "container", "key": "docker://db-1" },
+      "type": "calls",
+      "valid_from": "2024-01-15T10:30:00Z",
+      "props": { "protocol": "TCP" } }
+  ]
+}'
+```
+
+### 3. Edge metrics, columnar (the hot path)
+
+```bash
+curl -X POST localhost:8080/v1/metrics -H 'content-type: application/json' -d '{
+  "series": [
+    { "src": { "kind": "container", "key": "docker://api-7d9" },
+      "dst": { "kind": "container", "key": "docker://db-1" },
+      "type": "calls",
+      "start": "2024-01-15T10:30:00Z",
+      "step_us": 30000000,
+      "metrics": {
+        "rps":         [120.5, 118.2, 131.0, 144.7],
+        "latency_p99": [8.2, 7.9, 9.4, 11.1],
+        "error_count": [0, 0, 1, 3]
+      } }
+  ]
+}'
+```
+
+The point form (`{"samples":[{"ts":...,"metrics":{...}}]}`) is accepted too; both forms can be
+mixed in one request. Samples whose relation is unknown are **counted and reported**, never
+silently dropped — see `skipped_unknown_relations` in the response.
+
+---
+
+## Reading data
+
+```bash
+# AS OF
+curl 'localhost:8080/v1/graph/as-of?t=2024-01-15T10:35:00Z'
+
+# DURING
+curl 'localhost:8080/v1/graph/during?from=2024-01-15T10:30:00Z&to=2024-01-15T10:45:00Z'
+
+# DIFF
+curl 'localhost:8080/v1/graph/diff?t1=2024-01-15T10:30:00Z&t2=2024-01-15T11:00:00Z'
+
+# TRAVERSE, only across edges whose average rps exceeded 100 in the window
+curl -X POST localhost:8080/v1/query/traverse -H 'content-type: application/json' -d '{
+  "start": [{ "kind": "container", "key": "docker://api-7d9" }],
+  "at": "2024-01-15T10:35:00Z",
+  "window": { "from": "2024-01-15T10:30:00Z", "to": "2024-01-15T10:40:00Z" },
+  "max_depth": 3,
+  "metric": { "name": "rps", "agg": "avg", "op": ">=", "value": 100 }
+}'
+
+# PATH, weighted by measured latency instead of hop count
+curl -X POST localhost:8080/v1/query/path -H 'content-type: application/json' -d '{
+  "src": { "kind": "container", "key": "docker://api-7d9" },
+  "dst": { "kind": "container", "key": "docker://db-1" },
+  "at": "2024-01-15T10:35:00Z",
+  "weight": "metric", "metric": "latency_p99", "agg": "avg"
+}'
+
+# A series, downsampled to 60s buckets
+curl 'localhost:8080/v1/relations/7/metrics?name=rps&from=0&to=1800000000000000&step=60000000'
+```
+
+All timestamps are **microseconds since the Unix epoch**; RFC 3339 strings and `now` are
+accepted everywhere for convenience. Full reference: [docs/api.md](docs/api.md).
+
+---
+
+## Data model in one page
+
+```text
+Entity    (kind, key)  ──► dense EntityId ──► version chain [valid_from, valid_to)
+Relation  (src, dst, type) ──► dense RelationId ──► version chain + metric series
+Series    (owner, metric name) ──► append-only points, sealed into immutable segments
+```
+
+* **Valid time** = when the fact was true in the world.
+* **Transaction time** = the commit at which the engine recorded it.
+* **Intervals are half-open** `[from, to)`; `null` means "still open".
+* **Deleting a vertex closes its edges in the same commit.** An edge is a channel between two
+  live things; a dead container cannot keep receiving traffic. A restarted container under the
+  same key does **not** inherit its old edges.
+* **Late data is a normal case.** An event recorded for the past is inserted at its valid-time
+  position, and readers at an older transaction time still see the old belief.
+
+---
+
+## Storage layout
+
+```text
+nc-data/
+  engine/
+    graph/
+      snapshot.ncs          atomically replaced graph snapshot (crc32 protected)
+      graph.wal             append-only commit log since the snapshot
+    metrics/
+      seg-0000000001.ncm    immutable columnar segment (delta-of-delta + XOR + zstd)
+  meta.db                   SQLite: id watermarks, identity registry, metric catalog,
+                            segment catalog, job schedule, leases
+```
+
+Graph data and metric data never enter SQLite; SQLite only holds *metadata about* them.
+An id, once handed out, is never reused — a crash can burn ids, never recycle them.
+
+---
+
+## Background workers
+
+Four periodic jobs, each a row in SQLite with a lease and an execution history:
+
+| job | default | what it does |
+|-----|---------|--------------|
+| `metrics.flush` | 10 s | seals buffered points into an immutable segment |
+| `graph.checkpoint` | 60 s | writes a snapshot, then truncates the WAL |
+| `catalog.persist` | 30 s | persists the metric catalog and mirrors identities |
+| `retention.gc` | 300 s | drops segments entirely older than the retention horizon |
+
+Inspect or trigger them over HTTP:
+
+```bash
+curl localhost:8080/v1/jobs
+curl -X POST localhost:8080/v1/jobs/metrics.flush/run
+```
+
+---
+
+## Configuration
+
+Flags take precedence over environment variables, which take precedence over defaults.
+
+| flag | env | default | meaning |
+|------|-----|---------|---------|
+| `--data-dir` | `NC_DATA_DIR` | `./netchronicle-data` | data directory |
+| `--bind` | `NC_BIND` | `127.0.0.1:8080` | listen address |
+| `--anchor-stride` | `NC_ANCHOR_STRIDE` | `8` | versions between two full snapshots in a chain |
+| `--sync-wal` | `NC_WAL_SYNC=always` | `deferred` | fsync every commit |
+| `--no-workers` | `NC_WORKERS=false` | enabled | run without the background runtime |
+| | `NC_RETENTION_DAYS` | `7` | metric retention horizon |
+| | `NC_METRICS_FLUSH_SECS` | `10` | flush period |
+| | `NC_CHECKPOINT_SECS` | `60` | checkpoint period |
+| | `NC_LOG` | `info` | tracing filter |
+
+---
+
+## Project layout
+
+```text
+crates/
+  nc-core/     storage engine: version chains, WAL, snapshots, metric segments, query engine
+  nc-meta/     SQLite metadata + lease-based job scheduler
+  nc-server/   HTTP API (axum), worker runtime, CLI
+docs/
+  api.md, architecture.md
+  research/    the design research this engine is based on
+```
+
+```bash
+cargo test          # 84 tests: unit, engine integration, scheduler, HTTP
+cargo clippy --all-targets -- -D warnings
+```
+
+---
+
+## Status and limitations
+
+This is an MVP that is honest about its edges:
+
+* `AS OF`/`DURING` scan every version chain — fine for tens of thousands of entities,
+  needs a per-entity interval index beyond that.
+* No compaction yet; retention operates at segment granularity.
+* p99 is exact and therefore decoded from raw points; no sketches.
+* No authentication. Bind to loopback or put it behind a gateway.
+* Multi-writer is not supported; the scheduler lease is advisory.
+
+See [docs/architecture.md](docs/architecture.md) for the internals and the reasoning, and
+[docs/research/00-synthesis.md](docs/research/00-synthesis.md) for the design decisions traced
+back to AeonG, AletheiaDB and VMware's temporal graph.
+
+## License
+
+Apache-2.0.
