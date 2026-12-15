@@ -251,28 +251,43 @@ impl CommitLog for WalWriter {
         frame.extend_from_slice(&crc.to_le_bytes());
         frame.extend_from_slice(&payload);
 
-        state
-            .file
-            .write_all(&frame)
-            .map_err(|e| NcError::io(state.path.display().to_string(), e))?;
-        state.bytes += frame.len() as u64;
-        state.batches += 1;
-        if state.sync == SyncMode::Always {
-            state
-                .file
-                .sync_data()
-                .map_err(|e| NcError::io(state.path.display().to_string(), e))?;
+        let previous_bytes = state.bytes;
+        if let Err(err) = state.file.write_all(&frame) {
+            rollback_frame(&mut state, previous_bytes);
+            return Err(NcError::io(state.path.display().to_string(), err));
         }
-        drop(state);
+        if state.sync == SyncMode::Always {
+            if let Err(err) = state.file.sync_data() {
+                rollback_frame(&mut state, previous_bytes);
+                return Err(NcError::io(state.path.display().to_string(), err));
+            }
+        }
         #[cfg(feature = "test-failpoints")]
-        crate::failpoints::hit(crate::failpoints::names::WAL_APPEND_AFTER).map_err(|msg| {
-            NcError::Wal {
+        if let Err(msg) = crate::failpoints::hit(crate::failpoints::names::WAL_APPEND_AFTER) {
+            rollback_frame(&mut state, previous_bytes);
+            return Err(NcError::Wal {
                 seq: ops[0].commit_seq(),
                 msg,
-            }
-        })?;
+            });
+        }
+        state.bytes = previous_bytes.saturating_add(frame.len() as u64);
+        state.batches += 1;
         Ok(())
     }
+}
+
+/// Best-effort removal of a frame that failed to append.
+fn rollback_frame(state: &mut WalState, previous_bytes: u64) {
+    if let Err(err) = state.file.set_len(previous_bytes) {
+        tracing::error!(
+            path = %state.path.display(),
+            bytes = previous_bytes,
+            error = %err,
+            "failed to roll back a partial write-ahead log frame"
+        );
+    }
+    let _ = state.file.sync_all();
+    state.bytes = previous_bytes;
 }
 
 /// Result of a full log scan.

@@ -519,6 +519,83 @@ async fn validation_errors_are_explicit() {
 }
 
 #[tokio::test]
+async fn invalid_interval_batch_is_atomic_over_http() {
+    let (_d, h) = harness();
+    let (s, v) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "ok", "valid_from": 100, "props": {} },
+            { "kind": "container", "key": "bad", "valid_from": 200, "valid_to": 100, "props": {} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("precedes"));
+
+    let (_, stats) = get(&h, "/v1/stats").await;
+    assert_eq!(stats["graph"]["entities"], 0);
+    assert_eq!(stats["graph"]["versions"], 0);
+    assert_eq!(stats["graph"]["commit_seq"], 0);
+    let (_, graph) = get(&h, "/v1/graph/as-of?t=150").await;
+    assert_eq!(graph["node_count"], 0);
+    let (_, changes) = get(&h, "/v1/changes?since=0").await;
+    assert_eq!(changes["count"], 0);
+
+    // Relation intervals are validated before auto-create can touch endpoints.
+    let (s, v) = post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([{
+            "src": {"kind": "container", "key": "a"},
+            "dst": {"kind": "container", "key": "b"},
+            "type": "calls",
+            "valid_from": 200,
+            "valid_to": 100
+        }])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("precedes"));
+    let (_, stats) = get(&h, "/v1/stats").await;
+    assert_eq!(stats["graph"]["entities"], 0);
+    assert_eq!(stats["graph"]["relations"], 0);
+
+    // The rejected batch must not leave an identity for a later relation.
+    let (s, v) = post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([{
+            "src": {"kind": "container", "key": "ok"},
+            "dst": {"kind": "container", "key": "b"},
+            "type": "calls",
+            "valid_from": 100,
+            "auto_create_entities": false
+        }])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["error"]["code"], "not_found");
+    let (_, stats) = get(&h, "/v1/stats").await;
+    assert_eq!(stats["graph"]["entities"], 0);
+    assert_eq!(stats["graph"]["relations"], 0);
+
+    // The same process remains usable for a valid batch afterwards.
+    let (s, v) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "ok", "valid_from": 100, "props": {} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, stats) = get(&h, "/v1/stats").await;
+    assert_eq!(stats["graph"]["entities"], 1);
+    assert_eq!(stats["graph"]["commit_seq"], 1);
+}
+
+#[tokio::test]
 async fn human_timestamps_are_accepted() {
     let (_d, h) = harness();
     post(

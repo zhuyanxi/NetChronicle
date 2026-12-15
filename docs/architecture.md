@@ -102,21 +102,38 @@ adjacency (research §2.2).
 
 ```text
 commit(entities, relations)
-  ├─ 1. resolve or allocate dense ids (one pass; endpoints declared in the batch bind first)
-  ├─ 2. commit_seq = current + 1                     ← the batch's transaction time
-  ├─ 3. cascade: every deleted vertex closes its open incident edges at the same vt_from
-  ├─ 4. apply_op for each op, in order               ← the ONLY mutation path
-  └─ 5. wal.append(ops + symbol table)               ← after apply, before ack
+  ├─ 0. validate the whole batch: intervals, endpoint policy, staged relations/cascades
+  ├─ 1. commit_seq = current + 1                     ← the batch's transaction time
+  ├─ 2. plan ops: resolve/allocate dense ids, intern symbols, stage same-batch relations
+  ├─ 3. apply_op for each op, recording undo state   ← the ONLY mutation path
+  ├─ 4. wal.append(ops + symbol table); rollback on failure
+  └─ 5. publish change events and acknowledge
 ```
 
-Step 4 and the replay path are the same function. A bug in `apply_op` cannot produce a live
+Step 3 and the replay path are the same function. A bug in `apply_op` cannot produce a live
 graph that differs from a recovered one.
 
-Step 5 persists both the ops and the current graph symbol table (kind / relation-type names),
+The batch is validated before any interner, id or graph mutation: invalid intervals and missing
+endpoints with `auto_create_entities = false` reject the entire batch before it starts. Duplicate
+identities and self-loops are valid and append versions to the same dense id; relation resolution
+tracks relations created earlier in the same batch. Cascade planning happens after explicit
+relation ops are staged, so a vertex deleted in the same batch closes edges created or updated
+there too when they are live at the deletion's `vt_from`, and an edge shared by two deletions
+is closed once.
+
+Apply is transactional: records touched by the batch are cloned first, change events are
+suppressed until commit succeeds, and a failed apply or WAL append restores the records, id
+counters, ceilings, interner, version count and commit sequence to the pre-commit baseline.
+`WalWriter` also truncates a failed or partial frame before returning an error, so a failed
+request leaves no frame in the WAL. ID reservations already persisted before a failure may
+remain burned; no graph/version/change state is exposed.
+
+Step 4 persists both the ops and the current graph symbol table (kind / relation-type names),
 because numeric op ids alone cannot rebuild labels after a WAL-only recovery or for symbols
-introduced after the last snapshot. Step 5 happens after step 4 but before the response, so a
-crash loses only unacknowledged batches. The alternative ordering (log then apply) would need a
-redo-only recovery mode; this engine deliberately has one recovery mode.
+introduced after the last snapshot. It happens before the response and before change events are
+published, so a crash loses only unacknowledged batches (or replays a fully written batch). The
+alternative ordering (log then apply) would need a redo-only recovery mode; this engine
+deliberately has one recovery mode.
 
 ### 2.5 Durability
 

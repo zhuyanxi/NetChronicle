@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use nc_core::db::Database;
 use nc_core::failpoints::{self, names, session};
-use nc_core::graph::store::{CommitLog, GraphOp};
+use nc_core::graph::store::{CommitLog, Direction, GraphOp};
 use nc_core::graph::wal::{SyncMode, WalWriter};
 use nc_core::metrics::store::Owner;
 use nc_core::model::{EntityRef, Props};
@@ -420,7 +420,6 @@ fn unresolved_symbols_abort_startup() {
 }
 
 #[test]
-#[ignore = "blocked by NC-004: batch validation happens after earlier ops were applied"]
 fn invalid_batch_leaves_no_partial_state() {
     let _session = session();
     let tmp = tempfile::tempdir().unwrap();
@@ -443,6 +442,9 @@ fn invalid_batch_leaves_no_partial_state() {
         stats.commit_seq, 0,
         "failed batch must not advance commit_seq"
     );
+    assert_eq!(stats.graph_symbols, 0);
+    assert_eq!(stats.anchors, 0);
+    assert_eq!(db.graph().stats().adjacency_entries, 0);
     let graph = db
         .query()
         .as_of(TimeContext::at(150), &[], &[], 10, false)
@@ -459,7 +461,6 @@ fn invalid_batch_leaves_no_partial_state() {
 }
 
 #[test]
-#[ignore = "blocked by NC-004: a ghost entity can be referenced by WAL and poison recovery"]
 fn failed_batch_does_not_poison_recovery() {
     let _session = session();
     let tmp = tempfile::tempdir().unwrap();
@@ -507,7 +508,6 @@ fn failed_batch_does_not_poison_recovery() {
 }
 
 #[test]
-#[ignore = "blocked by NC-004: apply happens before WAL append, so append failure leaves state"]
 fn wal_append_failure_does_not_apply_batch() {
     let _session = session();
     let tmp = tempfile::tempdir().unwrap();
@@ -523,6 +523,9 @@ fn wal_append_failure_does_not_apply_batch() {
     assert_eq!(stats.entities, 0, "append failure must not expose entities");
     assert_eq!(stats.versions, 0);
     assert_eq!(stats.commit_seq, 0);
+    assert_eq!(stats.graph_symbols, 0);
+    assert_eq!(stats.anchors, 0);
+    assert_eq!(db.graph().stats().adjacency_entries, 0);
     let graph = db
         .query()
         .as_of(TimeContext::at(150), &[], &[], 10, false)
@@ -593,4 +596,400 @@ fn wal_truncate_failure_reattaches_log() {
         2,
         "a commit after failed truncate must still be durable"
     );
+}
+
+#[test]
+fn missing_endpoint_batch_leaves_no_partial_state() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let wal_path = dir.join("graph").join("graph.wal");
+    let before = std::fs::metadata(&wal_path).unwrap().len();
+
+    // The first relation would auto-create A and B, but the second explicitly
+    // refuses auto-create for the still-missing C. The whole batch must fail.
+    let result = db.ingest_graph(
+        &[],
+        &[
+            relation("c", "A", "c", "B", "calls", 100),
+            relation_no_autocreate("c", "B", "c", "C", "calls", 100),
+        ],
+    );
+    assert!(result.is_err(), "missing endpoint must reject the batch");
+    let stats = db.stats();
+    assert_eq!(stats.entities, 0);
+    assert_eq!(stats.relations, 0);
+    assert_eq!(stats.versions, 0);
+    assert_eq!(stats.commit_seq, 0);
+    assert_eq!(stats.graph_symbols, 0);
+    assert_eq!(stats.anchors, 0);
+    assert_eq!(db.graph().stats().adjacency_entries, 0);
+    assert!(db.graph().changes_since(0, 10).is_empty());
+    assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), before);
+    assert_eq!(catalog.high_water(IdKind::Entity), 0);
+    assert_eq!(catalog.high_water(IdKind::Relation), 0);
+    assert!(db.graph().entity_id(&EntityRef::new("c", "A")).is_none());
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    assert_eq!(db.stats().entities, 0);
+}
+
+#[test]
+fn relation_validation_respects_earlier_auto_created_endpoints() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+
+    db.ingest_graph(
+        &[],
+        &[
+            relation("c", "A", "c", "B", "calls", 100),
+            relation_no_autocreate("c", "A", "c", "B", "calls", 100),
+        ],
+    )
+    .unwrap();
+    let stats = db.stats();
+    assert_eq!(stats.entities, 2);
+    assert_eq!(stats.relations, 1);
+    assert_eq!(stats.versions, 4);
+    let a = db.graph().entity_id(&EntityRef::new("c", "A")).unwrap();
+    let b = db.graph().entity_id(&EntityRef::new("c", "B")).unwrap();
+    let rel = db.graph().relation_id(a, b, "calls").unwrap();
+    let snapshot = db
+        .graph()
+        .relation_at(rel, 150, None)
+        .expect("relation exists");
+    assert_eq!(snapshot.rel_type, "calls");
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    assert_eq!(db.stats().entities, 2);
+    assert_eq!(db.stats().relations, 1);
+    let a = db.graph().entity_id(&EntityRef::new("c", "A")).unwrap();
+    let b = db.graph().entity_id(&EntityRef::new("c", "B")).unwrap();
+    let rel = db.graph().relation_id(a, b, "calls").unwrap();
+    assert!(db.graph().relation_at(rel, 150, None).is_some());
+}
+
+#[test]
+fn wal_append_after_failure_rolls_back_frame_and_state() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let wal_path = dir.join("graph").join("graph.wal");
+    let before = std::fs::metadata(&wal_path).unwrap().len();
+
+    failpoints::fail(names::WAL_APPEND_AFTER);
+    assert!(db.ingest_graph(&[entity("c", "A", 100, &[])], &[]).is_err());
+    let stats = db.stats();
+    assert_eq!(stats.entities, 0);
+    assert_eq!(stats.versions, 0);
+    assert_eq!(stats.commit_seq, 0);
+    assert_eq!(stats.graph_symbols, 0);
+    assert_eq!(stats.anchors, 0);
+    assert_eq!(db.graph().stats().adjacency_entries, 0);
+    assert!(db.graph().changes_since(0, 10).is_empty());
+    assert_eq!(
+        std::fs::metadata(&wal_path).unwrap().len(),
+        before,
+        "a failed append must remove its frame"
+    );
+
+    // The writer must still append cleanly after the rolled-back frame.
+    db.ingest_graph(&[entity("c", "B", 200, &[])], &[]).unwrap();
+    assert!(std::fs::metadata(&wal_path).unwrap().len() > before);
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    assert_eq!(db.stats().entities, 1);
+    assert_eq!(keys_at(&db, 300), vec!["B"]);
+}
+
+#[test]
+fn reserve_failure_mid_batch_leaves_no_graph_state() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let wal_path = dir.join("graph").join("graph.wal");
+    let before = std::fs::metadata(&wal_path).unwrap().len();
+
+    catalog.fail_next_reserve(IdKind::Relation);
+    let result = db.ingest_graph(
+        &[entity("c", "A", 100, &[]), entity("c", "B", 100, &[])],
+        &[relation("c", "A", "c", "B", "calls", 100)],
+    );
+    assert!(result.is_err());
+    let stats = db.stats();
+    assert_eq!(stats.entities, 0);
+    assert_eq!(stats.relations, 0);
+    assert_eq!(stats.versions, 0);
+    assert_eq!(stats.commit_seq, 0);
+    assert_eq!(stats.graph_symbols, 0);
+    assert_eq!(stats.anchors, 0);
+    assert_eq!(db.graph().stats().adjacency_entries, 0);
+    assert!(db.graph().changes_since(0, 10).is_empty());
+    assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), before);
+    assert_eq!(catalog.high_water(IdKind::Relation), 0);
+    assert!(db.graph().entity_id(&EntityRef::new("c", "A")).is_none());
+
+    // Retrying the same batch after reservations recover must commit cleanly.
+    db.ingest_graph(
+        &[entity("c", "A", 100, &[]), entity("c", "B", 100, &[])],
+        &[relation("c", "A", "c", "B", "calls", 100)],
+    )
+    .unwrap();
+    assert_eq!(db.stats().entities, 2);
+    assert_eq!(db.stats().relations, 1);
+}
+
+#[test]
+fn same_batch_delete_cascades_new_relation() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+
+    db.ingest_graph(
+        &[entity("c", "A", 1_000, &[]), entity("c", "B", 1_000, &[])],
+        &[],
+    )
+    .unwrap();
+    let mut delete_a = entity("c", "A", 2_000, &[]);
+    delete_a.props = None;
+    db.ingest_graph(&[delete_a], &[relation("c", "A", "c", "B", "calls", 1_500)])
+        .unwrap();
+
+    let a = db.graph().entity_id(&EntityRef::new("c", "A")).unwrap();
+    let b = db.graph().entity_id(&EntityRef::new("c", "B")).unwrap();
+    let rel = db.graph().relation_id(a, b, "calls").unwrap();
+    assert!(
+        db.graph().relation_at(rel, 1_500, None).is_some(),
+        "edge must exist before the endpoint deletion"
+    );
+    assert!(
+        db.graph().relation_at(rel, 2_500, None).is_none(),
+        "same-batch delete must cascade-close the new edge"
+    );
+    let graph = db
+        .query()
+        .as_of(TimeContext::at(2_500), &[], &[], 10, false)
+        .unwrap();
+    assert_eq!(graph.edges.len(), 0);
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    let a = db.graph().entity_id(&EntityRef::new("c", "A")).unwrap();
+    let b = db.graph().entity_id(&EntityRef::new("c", "B")).unwrap();
+    let rel = db.graph().relation_id(a, b, "calls").unwrap();
+    assert!(db.graph().relation_at(rel, 2_500, None).is_none());
+}
+
+#[test]
+fn cascade_dedup_for_both_endpoint_deletes() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+
+    db.ingest_graph(
+        &[entity("c", "A", 1_000, &[]), entity("c", "B", 1_000, &[])],
+        &[relation("c", "A", "c", "B", "calls", 1_000)],
+    )
+    .unwrap();
+    let a = db.graph().entity_id(&EntityRef::new("c", "A")).unwrap();
+    let b = db.graph().entity_id(&EntityRef::new("c", "B")).unwrap();
+    let rel = db.graph().relation_id(a, b, "calls").unwrap();
+
+    let mut delete_a = entity("c", "A", 2_000, &[]);
+    delete_a.props = None;
+    let mut delete_b = entity("c", "B", 2_000, &[]);
+    delete_b.props = None;
+    db.ingest_graph(&[delete_a, delete_b], &[]).unwrap();
+
+    assert!(db.graph().relation_at(rel, 1_500, None).is_some());
+    assert!(db.graph().relation_at(rel, 2_500, None).is_none());
+    assert_eq!(
+        db.stats().versions,
+        6,
+        "one cascade marker for a relation shared by two deletes"
+    );
+}
+
+#[test]
+fn duplicate_events_and_self_loops_commit_atomically() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+
+    let result = db
+        .ingest_graph(
+            &[
+                entity("c", "A", 100, &[("v", "1")]),
+                entity("c", "A", 200, &[("v", "2")]),
+                entity("c", "B", 100, &[]),
+            ],
+            &[
+                relation("c", "A", "c", "A", "loop", 100),
+                relation("c", "A", "c", "A", "loop", 100),
+            ],
+        )
+        .unwrap();
+    assert_eq!(result.new_entities, 2);
+    assert_eq!(result.new_relations, 1);
+    let stats = db.stats();
+    assert_eq!(stats.entities, 2);
+    assert_eq!(stats.relations, 1);
+    assert_eq!(stats.versions, 5);
+    let a = db.graph().entity_id(&EntityRef::new("c", "A")).unwrap();
+    let rel = db.graph().relation_id(a, a, "loop").unwrap();
+    assert!(db.graph().relation_at(rel, 300, None).is_some());
+    assert_eq!(
+        db.graph().entity_at(a, 150, None).unwrap().props["v"],
+        nc_core::PropValue::Str("1".into())
+    );
+    assert_eq!(
+        db.graph().entity_at(a, 250, None).unwrap().props["v"],
+        nc_core::PropValue::Str("2".into())
+    );
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    assert_eq!(db.stats().entities, 2);
+    assert_eq!(db.stats().relations, 1);
+    assert_eq!(db.stats().versions, 5);
+    let a = db.graph().entity_id(&EntityRef::new("c", "A")).unwrap();
+    let rel = db.graph().relation_id(a, a, "loop").unwrap();
+    assert!(db.graph().relation_at(rel, 300, None).is_some());
+}
+
+#[test]
+fn wal_append_failure_rolls_back_new_relation_and_cascade() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_graph(
+        &[entity("c", "A", 1_000, &[]), entity("c", "B", 1_000, &[])],
+        &[],
+    )
+    .unwrap();
+    let baseline = db.stats();
+    let baseline_adjacency = db.graph().stats().adjacency_entries;
+    let wal_path = dir.join("graph").join("graph.wal");
+    let before = std::fs::metadata(&wal_path).unwrap().len();
+
+    let mut delete_b = entity("c", "B", 2_000, &[]);
+    delete_b.props = None;
+    failpoints::fail(names::WAL_APPEND_BEFORE);
+    assert!(db
+        .ingest_graph(&[delete_b], &[relation("c", "A", "c", "B", "calls", 1_500)],)
+        .is_err());
+
+    let after = db.stats();
+    assert_eq!(after.entities, baseline.entities);
+    assert_eq!(after.relations, baseline.relations);
+    assert_eq!(after.versions, baseline.versions);
+    assert_eq!(after.anchors, baseline.anchors);
+    assert_eq!(after.commit_seq, baseline.commit_seq);
+    assert_eq!(after.graph_symbols, baseline.graph_symbols);
+    assert_eq!(db.graph().stats().adjacency_entries, baseline_adjacency);
+    assert!(db
+        .graph()
+        .changes_since(baseline.commit_seq, 100)
+        .is_empty());
+    assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), before);
+    let a = db.graph().entity_id(&EntityRef::new("c", "A")).unwrap();
+    let b = db.graph().entity_id(&EntityRef::new("c", "B")).unwrap();
+    assert!(db.graph().relation_id(a, b, "calls").is_none());
+    assert!(db.graph().adjacency(a, Direction::Out, None).is_empty());
+    assert!(
+        db.graph().entity_at(b, 2_500, None).is_some(),
+        "the rolled-back delete must leave B alive"
+    );
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    assert_eq!(db.stats().entities, 2);
+    assert_eq!(db.stats().relations, 0);
+    let b = db.graph().entity_id(&EntityRef::new("c", "B")).unwrap();
+    assert!(db.graph().entity_at(b, 2_500, None).is_some());
+}
+
+#[test]
+fn wal_append_after_failure_restores_existing_relation_chain() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_graph(
+        &[entity("c", "A", 1_000, &[]), entity("c", "B", 1_000, &[])],
+        &[relation("c", "A", "c", "B", "calls", 1_000)],
+    )
+    .unwrap();
+    let baseline = db.stats();
+    let baseline_adjacency = db.graph().stats().adjacency_entries;
+    let wal_path = dir.join("graph").join("graph.wal");
+    let before = std::fs::metadata(&wal_path).unwrap().len();
+    let a = db.graph().entity_id(&EntityRef::new("c", "A")).unwrap();
+    let b = db.graph().entity_id(&EntityRef::new("c", "B")).unwrap();
+    let rel = db.graph().relation_id(a, b, "calls").unwrap();
+
+    let mut update = relation("c", "A", "c", "B", "calls", 1_500);
+    let mut props = Props::new();
+    props.insert("v".into(), nc_core::PropValue::Str("2".into()));
+    update.props = Some(props);
+    let mut delete_b = entity("c", "B", 2_000, &[]);
+    delete_b.props = None;
+    failpoints::fail(names::WAL_APPEND_AFTER);
+    assert!(db.ingest_graph(&[delete_b], &[update]).is_err());
+
+    let after = db.stats();
+    assert_eq!(after.entities, baseline.entities);
+    assert_eq!(after.relations, baseline.relations);
+    assert_eq!(after.versions, baseline.versions);
+    assert_eq!(after.anchors, baseline.anchors);
+    assert_eq!(after.commit_seq, baseline.commit_seq);
+    assert_eq!(after.graph_symbols, baseline.graph_symbols);
+    assert_eq!(db.graph().stats().adjacency_entries, baseline_adjacency);
+    assert!(db
+        .graph()
+        .changes_since(baseline.commit_seq, 100)
+        .is_empty());
+    assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), before);
+    let snapshot = db
+        .graph()
+        .relation_at(rel, 2_500, None)
+        .expect("relation must still exist");
+    assert!(
+        snapshot.props.is_empty(),
+        "failed update must roll back props"
+    );
+    assert!(db.graph().entity_at(b, 2_500, None).is_some());
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    let a = db.graph().entity_id(&EntityRef::new("c", "A")).unwrap();
+    let b = db.graph().entity_id(&EntityRef::new("c", "B")).unwrap();
+    let rel = db.graph().relation_id(a, b, "calls").unwrap();
+    let snapshot = db
+        .graph()
+        .relation_at(rel, 2_500, None)
+        .expect("relation must survive recovery");
+    assert!(snapshot.props.is_empty());
+    assert!(db.graph().entity_at(b, 2_500, None).is_some());
 }

@@ -31,7 +31,7 @@
 | 1 | NC-001 | P0 | 崩溃/并发测试基座与缺陷复现用例 | — | M | 已完成（复现基线） |
 | 2 | NC-002 | P0 | 修复 WAL 打开定位、torn-tail 截断与追加语义 | NC-001 | S | 已完成 |
 | 3 | NC-003 | P0 | 恢复图符号表与全部 ID 高水位 | NC-001, NC-002 | M/L | 已完成 |
-| 4 | NC-004 | P0 | 提交路径原子化、全量预校验与 WAL 失败语义 | NC-001, NC-002 | M | 待办 |
+| 4 | NC-004 | P0 | 提交路径原子化、全量预校验与 WAL 失败语义 | NC-001, NC-002 | M | 已完成 |
 | 5 | NC-005 | P0 | checkpoint 原子协议、单飞互斥与失败重挂 | NC-001, NC-002, NC-004 | M | 待办 |
 | 6 | NC-006 | P1 | 指标 ACK/flush 可见性与失败恢复 | NC-001 | M | 待办 |
 | 7 | NC-007 | P1 | 指标 segment/SQLite catalog 一致性、启动对账与 GC 安全 | NC-001, NC-006 | L | 待办 |
@@ -187,7 +187,7 @@ flowchart TD
 - 新增 `test-failpoints` feature（`nc-core` / `nc-meta` / `nc-server`）与 `nc_core::failpoints` 模块，覆盖 WAL append/truncate、WAL detach/attach、snapshot save、segment write、metrics flush、GC remove、SQLite catalog 写入 hook；默认构建不编译 hook。
 - 新增测试支持：`crates/nc-core/tests/support/mod.rs`、`crates/nc-server/tests/support/mod.rs`（真实子进程、SIGKILL/SIGTERM、`/v1/health` 轮询、最小 HTTP 客户端、可重开 `MemCatalog`）。
 - 新增复现套件：`crates/nc-core/tests/durability.rs`（7 ignored + 1 通过基线）、`crates/nc-core/tests/concurrency.rs`（5 ignored）、`crates/nc-server/tests/crash_recovery.rs`（3 ignored + 1 通过基线）、`crates/nc-server/tests/regressions.rs`（4 ignored）。
-- 新增入口与说明：`./scripts/run-repro-tests.sh` 与 [testing.md](testing.md)；实现时 19 个 `#[ignore]` 复现用例全部稳定失败；NC-002、NC-003 完成后剩余 15 个，对应 NC-004–NC-007、NC-009–NC-011 的缺陷。
+- 新增入口与说明：`./scripts/run-repro-tests.sh` 与 [testing.md](testing.md)；实现时 19 个 `#[ignore]` 复现用例全部稳定失败；NC-002、NC-003、NC-004 完成后剩余 12 个，对应 NC-005–NC-007、NC-009–NC-011 的缺陷。
 
 ---
 
@@ -259,7 +259,7 @@ flowchart TD
 
 ### NC-004 — 提交路径原子化、全量预校验与 WAL 失败语义 `P0`
 
-- **规模**：M ｜ **状态**：待办
+- **规模**：M ｜ **状态**：已完成
 - **依赖**：NC-001, NC-002
 - **主要文件**：`crates/nc-core/src/graph/store.rs`、`crates/nc-core/src/graph/chain.rs`、`crates/nc-server/src/api/ingest.rs`、相关测试
 
@@ -278,6 +278,15 @@ flowchart TD
 - 任何失败请求都不产生可观察状态变化（AS OF/统计/变更 feed/重启恢复均一致）。
 - 实测“失败批次 → 建关系 → 重启”路径不再出现幽灵实体或启动失败。
 - 新增失败注入测试通过；`docs/api.md` 的 batch atomicity 承诺与实现一致。
+
+**实施记录（2026-12-14）**：
+
+- 预校验先行：`validate_batch` 在任何 interner/id/图写入之前检查全部实体与关系区间、端点解析与 `auto_create_entities` 语义（按批顺序模拟，允许前面关系自动创建的端点），并允许批内重复身份与自环。
+- 提交计划化：`build_commit_plan` 统一解析身份/关系与 ID；修复批内重复关系在规划阶段看不到同批新关系而重复分配 ID 的问题（`resolved_relations`）；级联规划移到显式关系之后，基于 staged chain 计算，覆盖同批创建/更新/删除的关系，并对两端删除去重。
+- 应用与回滚：`apply_op` 改为先构建/校验 chain 再发布 EntityRecord/lookup（或 relation/lookup/adjacency），失败不留下空链或半条边；`commit` 在应用前捕获被触碰记录，change 事件在 WAL 成功后才发布；planning/apply/WAL 失败时恢复记录、interner、next id/ceiling、`total_versions`、`commit_seq`。
+- WAL 失败语义：`WalWriter` 在 write/sync/after 失败时截断回上一帧边界并恢复 `bytes`，`commit` 再恢复内存基线，因此失败批次不出现 WAL 帧；已持久化的预留块可保留为已烧毁。
+- 取消 3 个 NC-004 复现的 `#[ignore]`；新增 9 个 durability 回归（缺失端点、批内自动创建顺序、WAL before/after 帧回滚、新关系/级联回滚、已有关系链与级联回滚、批中预留失败、同批删除级联、两端删除去重、重复事件与自环）、2 个 `apply_op` 单测与 HTTP 非法区间原子性测试；`docs/api.md`、`docs/architecture.md` 与 [testing.md](testing.md) 同步。
+- 验证：all-features **129 passed / 12 ignored / 0 failed**，默认 **99 passed / 4 ignored**，剩余 12 个复现仍按预期失败，fmt/clippy 通过。
 
 ---
 

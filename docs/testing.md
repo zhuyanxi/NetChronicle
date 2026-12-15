@@ -6,7 +6,7 @@
 
 | 层 | 位置 | 运行方式 | 说明 |
 |---|---|---|---|
-| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs` | `cargo test --workspace` | 当前 96 passed + 4 ignored；必须始终通过（WAL/恢复回归已计入） |
+| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs` | `cargo test --workspace` | 当前 99 passed + 4 ignored；必须始终通过（WAL/恢复/原子性回归已计入） |
 | 查询/API 缺陷复现 | `crates/nc-server/tests/regressions.rs` | `cargo test -p nc-server --test regressions -- --ignored` | 当前以 `#[ignore]` 标记，按 NC 编号等待修复 |
 | 崩溃/恢复复现 | `crates/nc-core/tests/durability.rs`、`crates/nc-server/tests/crash_recovery.rs` | 需要 `test-failpoints` feature，见下 | 写 WAL、快照、提交、目录与子进程崩溃 |
 | 并发/可见性复现 | `crates/nc-core/tests/concurrency.rs` | 需要 `test-failpoints` feature | checkpoint/flush/GC 并发与失败注入 |
@@ -40,13 +40,10 @@ cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 
 ## 3. 已知缺陷复现矩阵
 
-截至 2026-12-14，共 15 个 `#[ignore]` 复现用例，全部失败；已修复的 NC-002 / NC-003 回归用例见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **114 passed / 15 ignored / 0 failed**。
+截至 2026-12-14，共 12 个 `#[ignore]` 复现用例，全部失败；已修复的 NC-002 / NC-003 / NC-004 回归用例见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **129 passed / 12 ignored / 0 failed**。
 
 | 任务 | 复现用例 | 文件 | 当前症状 |
 |---|---|---|---|
-| NC-004 | `invalid_batch_leaves_no_partial_state` | `crates/nc-core/tests/durability.rs` | 非法批次返回 400 但留下实体/版本/commit_seq/change 事件 |
-| NC-004 | `failed_batch_does_not_poison_recovery` | `crates/nc-core/tests/durability.rs` | 幽灵实体被后续关系引用，重启报 `unknown source` |
-| NC-004 | `wal_append_failure_does_not_apply_batch` | `crates/nc-core/tests/durability.rs` | WAL append 失败后内存仍暴露已应用批次 |
 | NC-005 | `wal_truncate_failure_reattaches_log` | `crates/nc-core/tests/durability.rs` | truncate 失败后日志永久 detached，后续提交不落 WAL |
 | NC-005 | `commit_during_checkpoint_snapshot_save_is_not_lost` | `crates/nc-core/tests/concurrency.rs` | snapshot 写盘期间 ACK 的提交在重启后丢失 |
 | NC-005 | `commit_during_wal_truncate_is_not_lost` | `crates/nc-core/tests/concurrency.rs` | detach/truncate 窗口内 ACK 的提交在重启后丢失 |
@@ -62,7 +59,7 @@ cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 
 尚未预置复现用例的任务（NC-008、NC-012–NC-022）在实施时应按同样格式补充测试。
 
-### 3.1 已修复回归（NC-002 / NC-003）
+### 3.1 已修复回归（NC-002 / NC-003 / NC-004）
 
 以下用例已取消 `#[ignore]` 并进入常规 feature-gated 套件，验证 WAL 重开追加、torn-tail 截断与损坏策略：
 
@@ -88,6 +85,20 @@ NC-003 回归：
 - 至少 8 字节但 magic 错误：启动直接失败并保留原文件，不覆写、不当作空库启动。
 - WAL 帧尾部携带完整 symbol table；回放先按精确数值 id 恢复符号，再重放 op；id 冲突/乱序或恢复后存在未解析 kind/type 时中止启动。
 - 实体/关系 next id 取 snapshot 计数、回放 `max(id)+1`、SQLite 高水位三者的最大值，ceiling 同步为 next id；series 高水位在启动时加载并初始化 `next_series`/`series_ceiling`。
+
+NC-004 回归：
+
+- `invalid_batch_leaves_no_partial_state`、`failed_batch_does_not_poison_recovery`、`wal_append_failure_does_not_apply_batch`（`crates/nc-core/tests/durability.rs`）：取消 `#[ignore]`；非法区间、幽灵实体与 WAL append 失败均不再留下状态/毒化恢复。
+- 新增 durability 回归：`missing_endpoint_batch_leaves_no_partial_state`（`auto_create_entities=false` 缺失端点整批拒绝）、`relation_validation_respects_earlier_auto_created_endpoints`（批内顺序解析）、`wal_append_after_failure_rolls_back_frame_and_state`（WAL 帧回滚）、`wal_append_failure_rolls_back_new_relation_and_cascade` 与 `wal_append_after_failure_restores_existing_relation_chain`（新关系/级联与已有关系链的完整回滚）、`reserve_failure_mid_batch_leaves_no_graph_state`（批中预留失败）、`same_batch_delete_cascades_new_relation`、`cascade_dedup_for_both_endpoint_deletes`、`duplicate_events_and_self_loops_commit_atomically`。
+- 单测：`graph::store::tests::apply_op_rejects_invalid_interval_without_creating_entity`、`apply_op_rejects_bad_relation_without_lookup_or_adjacency`。
+- API：`invalid_interval_batch_is_atomic_over_http`（`crates/nc-server/tests/http.rs`）验证 400/404 后 AS OF/统计/变更 feed 不变，且后续有效批次仍可写入。
+
+当前提交原子性语义：
+
+- 预校验在任何 interner/id/图变更之前完成：区间、`auto_create_entities` 端点策略（按批内顺序）、批内重复身份与自环、同批关系与级联规划。
+- 重复身份在批内解析到同一 dense id；自环合法；删除顶点时会关闭同批创建/更新的边，两端同时删除时级联只写一次。
+- 变更事件仅在 WAL append 成功后发布；apply 或 WAL 失败时按 undo 恢复被触碰记录，并恢复 interner、next id/ceiling、总版本数与 `commit_seq`。`WalWriter` 失败时回滚自身帧（含 after 阶段失败），因此失败请求不留下 WAL 帧。
+- 失败时已持久化的 id 高水位可能保留为已烧毁（不回退），但失败批次未提交的 id 可在后续提交中重新使用；已提交历史 id 不复用，且不暴露任何图/版本/变更状态。
 
 ### 3.2 通过的基线用例
 

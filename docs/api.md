@@ -56,6 +56,20 @@ is more dangerous than an error.
 
 ## Write endpoints
 
+The graph write endpoints (`POST /v1/entities` and `POST /v1/relations`) validate an entire
+batch before mutating state. If any event fails validation — for example
+`valid_to < valid_from`, or a relation with
+`auto_create_entities: false` referencing a missing endpoint — the request returns 400/404 and
+none of the batch's nodes, edges, versions, `commit_seq`, change-feed entries or WAL frames are
+committed. A failed WAL append also rolls the batch back and returns 503. A failed attempt
+may leave the id high-water mark advanced (burning a reservation block), even though the
+batch leaves no committed state.
+
+Duplicate events in one batch append additional versions to the same identity; self-loops are
+allowed. Deleting a vertex closes incident edges that are live at the deletion's `valid_from`,
+including relations created or updated in the same batch; an edge incident to two deleted
+vertices is closed once.
+
 ### `POST /v1/entities`
 
 Batch vertex mutations, applied atomically under one commit sequence.
@@ -124,6 +138,10 @@ the same `key` does not inherit its old edges.
 | `props` | no | `{}` | property map |
 | `op` | no | `upsert` | `upsert` or `delete` |
 | `auto_create_entities` | no | `true` | create missing endpoints implicitly at `valid_from` |
+
+Relation resolution follows batch order. With `auto_create_entities: false`, an endpoint must
+already exist, be declared by an entity event in the same batch, or have been created by an
+earlier relation in the same batch that allows auto-create.
 
 Response:
 

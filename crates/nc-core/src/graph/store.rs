@@ -23,6 +23,7 @@
 //! topology under a fresh identity, which is exactly the class of bug that
 //! makes incident forensics unreliable.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -368,39 +369,33 @@ pub fn apply_op(
             props,
         } => {
             let id = EntityId(*id);
-            inner.next_entity = inner.next_entity.max(id.0.saturating_add(1));
             let existed = inner.entities.contains_key(&id);
-            if !existed {
+            if existed {
+                let rec = inner
+                    .entities
+                    .get_mut(&id)
+                    .ok_or_else(|| NcError::Unavailable("entity vanished during commit".into()))?;
+                rec.chain
+                    .insert(*vt_from, *vt_to, *commit_seq, *ingest_ts, props.clone())?;
+            } else {
+                // Validate/build the chain before publishing the record/lookup,
+                // so a rejected version cannot leave an empty-chain entity.
+                let mut chain = VersionChain::new(stride);
+                chain.insert(*vt_from, *vt_to, *commit_seq, *ingest_ts, props.clone())?;
                 inner.entity_lookup.insert((*kind, key.clone()), id);
                 inner.entities.insert(
                     id,
                     EntityRecord {
                         kind: KindId(*kind),
                         key: key.clone(),
-                        chain: VersionChain::new(stride),
+                        chain,
                     },
                 );
             }
-            let rec = inner
-                .entities
-                .get_mut(&id)
-                .ok_or_else(|| NcError::Unavailable("entity vanished during commit".into()))?;
-            rec.chain
-                .insert(*vt_from, *vt_to, *commit_seq, *ingest_ts, props.clone())?;
+            inner.next_entity = inner.next_entity.max(id.0.saturating_add(1));
             inner.total_versions += 1;
             inner.commit_seq = inner.commit_seq.max(*commit_seq);
-            push_change(
-                inner,
-                ChangeEvent {
-                    commit_seq: *commit_seq,
-                    ingest_ts: *ingest_ts,
-                    kind: ChangeKind::Entity,
-                    id: id.0,
-                    vt_from: *vt_from,
-                    absent: props.is_none(),
-                },
-                ring_cap,
-            );
+            push_op_change(inner, op, ring_cap);
             Ok(())
         }
         GraphOp::RelationVersion {
@@ -415,7 +410,6 @@ pub fn apply_op(
             props,
         } => {
             let id = RelationId(*id);
-            inner.next_relation = inner.next_relation.max(id.0.saturating_add(1));
             if !inner.entities.contains_key(&EntityId(*src)) {
                 return Err(NcError::Unavailable(format!(
                     "relation {} references unknown source {}",
@@ -429,7 +423,16 @@ pub fn apply_op(
                 )));
             }
             let existed = inner.relations.contains_key(&id);
-            if !existed {
+            if existed {
+                let rec = inner.relations.get_mut(&id).ok_or_else(|| {
+                    NcError::Unavailable("relation vanished during commit".into())
+                })?;
+                rec.chain
+                    .insert(*vt_from, *vt_to, *commit_seq, *ingest_ts, props.clone())?;
+            } else {
+                // Build the chain before adding the relation to lookup/adjacency.
+                let mut chain = VersionChain::new(stride);
+                chain.insert(*vt_from, *vt_to, *commit_seq, *ingest_ts, props.clone())?;
                 inner.relation_lookup.insert((*src, *dst, *rel_type), id);
                 inner.relations.insert(
                     id,
@@ -437,35 +440,55 @@ pub fn apply_op(
                         src: EntityId(*src),
                         dst: EntityId(*dst),
                         rel_type: RelTypeId(*rel_type),
-                        chain: VersionChain::new(stride),
+                        chain,
                     },
                 );
                 inner.out_adj.entry((*src, *rel_type)).or_default().push(id);
                 inner.in_adj.entry((*dst, *rel_type)).or_default().push(id);
             }
-            let rec = inner
-                .relations
-                .get_mut(&id)
-                .ok_or_else(|| NcError::Unavailable("relation vanished during commit".into()))?;
-            rec.chain
-                .insert(*vt_from, *vt_to, *commit_seq, *ingest_ts, props.clone())?;
+            inner.next_relation = inner.next_relation.max(id.0.saturating_add(1));
             inner.total_versions += 1;
             inner.commit_seq = inner.commit_seq.max(*commit_seq);
-            push_change(
-                inner,
-                ChangeEvent {
-                    commit_seq: *commit_seq,
-                    ingest_ts: *ingest_ts,
-                    kind: ChangeKind::Relation,
-                    id: id.0,
-                    vt_from: *vt_from,
-                    absent: props.is_none(),
-                },
-                ring_cap,
-            );
+            push_op_change(inner, op, ring_cap);
             Ok(())
         }
     }
+}
+
+fn push_op_change(inner: &mut GraphInner, op: &GraphOp, ring_cap: usize) {
+    let event = match op {
+        GraphOp::EntityVersion {
+            commit_seq,
+            ingest_ts,
+            id,
+            vt_from,
+            props,
+            ..
+        } => ChangeEvent {
+            commit_seq: *commit_seq,
+            ingest_ts: *ingest_ts,
+            kind: ChangeKind::Entity,
+            id: *id,
+            vt_from: *vt_from,
+            absent: props.is_none(),
+        },
+        GraphOp::RelationVersion {
+            commit_seq,
+            ingest_ts,
+            id,
+            vt_from,
+            props,
+            ..
+        } => ChangeEvent {
+            commit_seq: *commit_seq,
+            ingest_ts: *ingest_ts,
+            kind: ChangeKind::Relation,
+            id: *id,
+            vt_from: *vt_from,
+            absent: props.is_none(),
+        },
+    };
+    push_change(inner, event, ring_cap);
 }
 
 fn push_change(inner: &mut GraphInner, ev: ChangeEvent, ring_cap: usize) {
@@ -613,6 +636,317 @@ pub trait CommitLog: Send + Sync {
     fn append_with_symbols(&self, ops: &[GraphOp], _symbols: &[(u32, String)]) -> NcResult<()> {
         self.append(ops)
     }
+}
+
+struct CommitBaseline {
+    interner: Interner,
+    next_entity: u64,
+    entity_ceiling: u64,
+    next_relation: u64,
+    relation_ceiling: u64,
+    commit_seq: u64,
+    total_versions: u64,
+}
+
+impl CommitBaseline {
+    fn capture(g: &GraphInner) -> Self {
+        CommitBaseline {
+            interner: g.interner.clone(),
+            next_entity: g.next_entity,
+            entity_ceiling: g.entity_ceiling,
+            next_relation: g.next_relation,
+            relation_ceiling: g.relation_ceiling,
+            commit_seq: g.commit_seq,
+            total_versions: g.total_versions,
+        }
+    }
+
+    fn restore(&self, g: &mut GraphInner) {
+        g.interner = self.interner.clone();
+        g.next_entity = self.next_entity;
+        g.entity_ceiling = self.entity_ceiling;
+        g.next_relation = self.next_relation;
+        g.relation_ceiling = self.relation_ceiling;
+        g.commit_seq = self.commit_seq;
+        g.total_versions = self.total_versions;
+    }
+}
+
+struct CommitUndo {
+    entities: HashMap<u64, Option<EntityRecord>>,
+    relations: HashMap<u64, Option<RelationRecord>>,
+    new_entities: HashMap<u64, (u32, String)>,
+    new_relations: HashMap<u64, (u64, u64, u32)>,
+}
+
+impl CommitUndo {
+    fn capture(g: &GraphInner, ops: &[GraphOp]) -> Self {
+        let mut undo = CommitUndo {
+            entities: HashMap::new(),
+            relations: HashMap::new(),
+            new_entities: HashMap::new(),
+            new_relations: HashMap::new(),
+        };
+        for op in ops {
+            match op {
+                GraphOp::EntityVersion { id, kind, key, .. } => {
+                    if !undo.entities.contains_key(id) {
+                        let old = g.entities.get(&EntityId(*id)).cloned();
+                        if old.is_none() {
+                            undo.new_entities.insert(*id, (*kind, key.clone()));
+                        }
+                        undo.entities.insert(*id, old);
+                    }
+                }
+                GraphOp::RelationVersion {
+                    id,
+                    src,
+                    dst,
+                    rel_type,
+                    ..
+                } => {
+                    if !undo.relations.contains_key(id) {
+                        let old = g.relations.get(&RelationId(*id)).cloned();
+                        if old.is_none() {
+                            undo.new_relations.insert(*id, (*src, *dst, *rel_type));
+                        }
+                        undo.relations.insert(*id, old);
+                    }
+                }
+            }
+        }
+        undo
+    }
+
+    fn rollback(&self, g: &mut GraphInner) {
+        for (id, old) in &self.entities {
+            let eid = EntityId(*id);
+            match old {
+                Some(rec) => {
+                    g.entities.insert(eid, rec.clone());
+                }
+                None => {
+                    g.entities.remove(&eid);
+                    if let Some((kind, key)) = self.new_entities.get(id) {
+                        let lookup_key = (*kind, key.clone());
+                        if g.entity_lookup.get(&lookup_key) == Some(&eid) {
+                            g.entity_lookup.remove(&lookup_key);
+                        }
+                    }
+                }
+            }
+        }
+        for (id, old) in &self.relations {
+            let rid = RelationId(*id);
+            match old {
+                Some(rec) => {
+                    g.relations.insert(rid, rec.clone());
+                }
+                None => {
+                    g.relations.remove(&rid);
+                    if let Some((src, dst, rel_type)) = self.new_relations.get(id) {
+                        let lookup_key = (*src, *dst, *rel_type);
+                        if g.relation_lookup.get(&lookup_key) == Some(&rid) {
+                            g.relation_lookup.remove(&lookup_key);
+                        }
+                        let mut remove_out = None;
+                        if let Some(list) = g.out_adj.get_mut(&(*src, *rel_type)) {
+                            list.retain(|r| *r != rid);
+                            if list.is_empty() {
+                                remove_out = Some((*src, *rel_type));
+                            }
+                        }
+                        if let Some(key) = remove_out {
+                            g.out_adj.remove(&key);
+                        }
+                        let mut remove_in = None;
+                        if let Some(list) = g.in_adj.get_mut(&(*dst, *rel_type)) {
+                            list.retain(|r| *r != rid);
+                            if list.is_empty() {
+                                remove_in = Some((*dst, *rel_type));
+                            }
+                        }
+                        if let Some(key) = remove_in {
+                            g.in_adj.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct CommitPlan {
+    ops: Vec<GraphOp>,
+    result: CommitResult,
+}
+
+fn entity_exists(g: &GraphInner, r: &EntityRef) -> bool {
+    g.interner
+        .iter()
+        .find(|(_, name)| *name == r.kind.as_str())
+        .and_then(|(id, _)| g.find_entity(id, &r.key))
+        .is_some()
+}
+
+/// Validates every event before any interner/id/graph state is touched.
+///
+/// This covers intervals and endpoint resolution (including endpoints
+/// auto-created by earlier relations in the same batch). Duplicate identities
+/// and self-loops are valid: they append versions to the same dense id, which
+/// is also how WAL replay will see them.
+fn validate_batch(
+    g: &GraphInner,
+    entities: &[EntityEvent],
+    relations: &[RelationEvent],
+) -> NcResult<()> {
+    for ev in entities {
+        if let Some(to) = ev.vt_to {
+            if to < ev.vt_from {
+                return Err(NcError::Invalid(format!(
+                    "vt_to {to} precedes vt_from {}",
+                    ev.vt_from
+                )));
+            }
+        }
+    }
+    for ev in relations {
+        if let Some(to) = ev.vt_to {
+            if to < ev.vt_from {
+                return Err(NcError::Invalid(format!(
+                    "vt_to {to} precedes vt_from {}",
+                    ev.vt_from
+                )));
+            }
+        }
+    }
+
+    let mut available: HashSet<(String, String)> = entities
+        .iter()
+        .map(|ev| (ev.entity.kind.clone(), ev.entity.key.clone()))
+        .collect();
+    for ev in relations {
+        for endpoint in [&ev.src, &ev.dst] {
+            let key = (endpoint.kind.clone(), endpoint.key.clone());
+            if available.contains(&key) || entity_exists(g, endpoint) {
+                continue;
+            }
+            if ev.auto_create_entities {
+                available.insert(key);
+            } else {
+                return Err(NcError::NotFound {
+                    kind: "entity",
+                    id: endpoint.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Plans cascade-closing versions for deleted vertices, including relations
+/// created in the same batch.
+///
+/// Relations are staged per id so duplicate deletes, same-batch upserts/deletes
+/// and both-endpoint deletes all see a consistent chain and produce at most one
+/// closing marker per live relation.
+fn plan_cascades(
+    g: &GraphInner,
+    entities: &[EntityEvent],
+    resolved: &HashMap<(String, String), EntityId>,
+    explicit_ops: &[GraphOp],
+    commit_seq: u64,
+    stride: u32,
+) -> NcResult<Vec<GraphOp>> {
+    let mut relation_meta: HashMap<u64, (u64, u64, u32)> = g
+        .relations
+        .iter()
+        .map(|(id, rec)| (id.0, (rec.src.0, rec.dst.0, rec.rel_type.0)))
+        .collect();
+    let mut explicit_by_rel: HashMap<u64, Vec<&GraphOp>> = HashMap::new();
+    let mut batch_incident: HashMap<u64, Vec<u64>> = HashMap::new();
+    for op in explicit_ops {
+        if let GraphOp::RelationVersion {
+            id,
+            src,
+            dst,
+            rel_type,
+            ..
+        } = op
+        {
+            relation_meta.entry(*id).or_insert((*src, *dst, *rel_type));
+            explicit_by_rel.entry(*id).or_default().push(op);
+            batch_incident.entry(*src).or_default().push(*id);
+            if dst != src {
+                batch_incident.entry(*dst).or_default().push(*id);
+            }
+        }
+    }
+
+    let mut staged: HashMap<u64, VersionChain> = HashMap::new();
+    let mut cascades = Vec::new();
+    for ev in entities {
+        if ev.props.is_some() {
+            continue;
+        }
+        let key = (ev.entity.kind.clone(), ev.entity.key.clone());
+        let Some(entity_id) = resolved.get(&key).copied() else {
+            continue;
+        };
+        let mut candidates: HashSet<u64> = incident_relations(g, entity_id.0)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        if let Some(batch) = batch_incident.get(&entity_id.0) {
+            candidates.extend(batch.iter().copied());
+        }
+        let mut candidates: Vec<u64> = candidates.into_iter().collect();
+        candidates.sort_unstable();
+        for rel_id in candidates {
+            let Some(&(src, dst, rel_type)) = relation_meta.get(&rel_id) else {
+                continue;
+            };
+            if let Entry::Vacant(entry) = staged.entry(rel_id) {
+                let mut chain = g
+                    .relations
+                    .get(&RelationId(rel_id))
+                    .map(|rec| rec.chain.clone())
+                    .unwrap_or_else(|| VersionChain::new(stride));
+                if let Some(ops) = explicit_by_rel.get(&rel_id) {
+                    for op in ops {
+                        if let GraphOp::RelationVersion {
+                            vt_from,
+                            vt_to,
+                            commit_seq: seq,
+                            ingest_ts,
+                            props,
+                            ..
+                        } = op
+                        {
+                            chain.insert(*vt_from, *vt_to, *seq, *ingest_ts, props.clone())?;
+                        }
+                    }
+                }
+                entry.insert(chain);
+            }
+            let chain = staged.get_mut(&rel_id).expect("staged chain inserted");
+            if chain.as_of(ev.vt_from, None).is_some() {
+                chain.insert(ev.vt_from, None, commit_seq, ev.ingest_ts, None)?;
+                cascades.push(GraphOp::RelationVersion {
+                    id: rel_id,
+                    src,
+                    dst,
+                    rel_type,
+                    vt_from: ev.vt_from,
+                    vt_to: None,
+                    commit_seq,
+                    ingest_ts: ev.ingest_ts,
+                    props: None,
+                });
+            }
+        }
+    }
+    Ok(cascades)
 }
 
 /// The temporal graph store.
@@ -876,13 +1210,74 @@ impl GraphStore {
             return Err(NcError::Invalid("empty batch".into()));
         }
         let mut g = self.inner.write();
-        let commit_seq = g.commit_seq + 1;
+
+        // Phase 0: validate the whole batch before mutating interner, ids or
+        // graph state. Once this passes, planning/apply cannot fail because of
+        // caller input.
+        validate_batch(&g, entities, relations)?;
+
+        let baseline = CommitBaseline::capture(&g);
+        let commit_seq = g.commit_seq.saturating_add(1);
+        let plan = match self.build_commit_plan(&mut g, entities, relations, commit_seq) {
+            Ok(plan) => plan,
+            Err(err) => {
+                // Planning may have interned symbols or allocated ids before a
+                // reservation failed; graph data itself was not touched.
+                baseline.restore(&mut g);
+                return Err(err);
+            }
+        };
+
+        // Phase 1: apply with rollback information captured for every touched
+        // record. Change events stay suppressed until the WAL append succeeds.
+        let undo = CommitUndo::capture(&g, &plan.ops);
+        for op in &plan.ops {
+            if let Err(err) = apply_op(&mut g, op, 0, self.anchor_stride) {
+                undo.rollback(&mut g);
+                baseline.restore(&mut g);
+                return Err(err);
+            }
+        }
+
+        // Phase 2: persist the batch (and symbol table). A failed append rolls
+        // the in-memory graph and allocator back to the pre-commit baseline.
+        let symbols: Vec<(u32, String)> = g
+            .interner
+            .iter()
+            .map(|(id, name)| (id, name.to_string()))
+            .collect();
+        let append_result = if let Some(log) = self.log.read().as_ref() {
+            log.append_with_symbols(&plan.ops, &symbols)
+        } else {
+            Ok(())
+        };
+        if let Err(err) = append_result {
+            undo.rollback(&mut g);
+            baseline.restore(&mut g);
+            return Err(err);
+        }
+
+        // Phase 3: publish changes only after both apply and WAL succeeded.
+        for op in &plan.ops {
+            push_op_change(&mut g, op, self.ring_cap);
+        }
+        Ok(plan.result)
+    }
+
+    fn build_commit_plan(
+        &self,
+        g: &mut GraphInner,
+        entities: &[EntityEvent],
+        relations: &[RelationEvent],
+        commit_seq: u64,
+    ) -> NcResult<CommitPlan> {
         let mut result = CommitResult {
             commit_seq,
             ..Default::default()
         };
         let mut ops: Vec<GraphOp> = Vec::with_capacity(entities.len() + relations.len() * 2 + 8);
         let mut resolved: HashMap<(String, String), EntityId> = HashMap::new();
+        let mut resolved_relations: HashMap<(u64, u64, u32), RelationId> = HashMap::new();
 
         for ev in entities {
             let key = (ev.entity.kind.clone(), ev.entity.key.clone());
@@ -894,7 +1289,7 @@ impl GraphStore {
                     let id = match existing {
                         Some(id) => id,
                         None => {
-                            let gi: &mut GraphInner = &mut g;
+                            let gi: &mut GraphInner = &mut *g;
                             let start = alloc_range(
                                 &mut gi.next_entity,
                                 &mut gi.entity_ceiling,
@@ -923,42 +1318,9 @@ impl GraphStore {
             });
         }
 
-        // Removing a vertex removes its edges. In an infrastructure topology an
-        // edge is a *channel between two live things*: a container that stops
-        // cannot keep receiving traffic, so leaving its edges open would make
-        // AS OF answer a graph that never existed. The cascade is bounded by the
-        // vertex degree and is written into the same commit, so replay and live
-        // ingest agree without a second code path.
-        let mut cascades: Vec<(u64, u64, u64, u32, Tick, Tick)> = Vec::new();
-        for ev in entities {
-            if ev.props.is_some() {
-                continue;
-            }
-            let key = (ev.entity.kind.clone(), ev.entity.key.clone());
-            let Some(id) = resolved.get(&key).copied() else {
-                continue;
-            };
-            for (rel_id, rel_type) in incident_relations(&g, id.0) {
-                let Some(rec) = g.relations.get(&RelationId(rel_id)) else {
-                    continue;
-                };
-                if rec.chain.as_of(ev.vt_from, None).is_some() {
-                    cascades.push((
-                        rel_id,
-                        rec.src.0,
-                        rec.dst.0,
-                        rel_type,
-                        ev.vt_from,
-                        ev.ingest_ts,
-                    ));
-                }
-            }
-        }
-        let cascades = cascades;
-
         for ev in relations {
             let src = self.resolve_endpoint(
-                &mut g,
+                &mut *g,
                 &ev.src,
                 ev,
                 commit_seq,
@@ -967,7 +1329,7 @@ impl GraphStore {
                 &mut result,
             )?;
             let dst = self.resolve_endpoint(
-                &mut g,
+                &mut *g,
                 &ev.dst,
                 ev,
                 commit_seq,
@@ -976,10 +1338,15 @@ impl GraphStore {
                 &mut result,
             )?;
             let rel_type = g.intern_rel(&ev.rel_type).0;
-            let id = match g.find_relation(src.0, dst.0, rel_type) {
+            let relation_key = (src.0, dst.0, rel_type);
+            let id = match resolved_relations
+                .get(&relation_key)
+                .copied()
+                .or_else(|| g.find_relation(src.0, dst.0, rel_type))
+            {
                 Some(id) => id,
                 None => {
-                    let gi: &mut GraphInner = &mut g;
+                    let gi: &mut GraphInner = &mut *g;
                     let start = alloc_range(
                         &mut gi.next_relation,
                         &mut gi.relation_ceiling,
@@ -988,7 +1355,9 @@ impl GraphStore {
                         self.high_water.as_ref(),
                     )?;
                     result.new_relations += 1;
-                    RelationId(start)
+                    let id = RelationId(start);
+                    resolved_relations.insert(relation_key, id);
+                    id
                 }
             };
             result.relation_ids.push(id.0);
@@ -1005,45 +1374,24 @@ impl GraphStore {
             });
         }
 
-        let explicit: HashSet<u64> = result.relation_ids.iter().copied().collect();
-        for (rel_id, src, dst, rel_type, vt_from, ingest_ts) in cascades {
-            if explicit.contains(&rel_id) {
-                continue;
+        // Removing a vertex removes its edges. Cascade planning happens after
+        // explicit relation ops are known so edges created or updated in this
+        // same batch are staged consistently, and a relation shared by two
+        // deletions is closed only once.
+        let explicit_ids: HashSet<u64> = result.relation_ids.iter().copied().collect();
+        let cascades = plan_cascades(g, entities, &resolved, &ops, commit_seq, self.anchor_stride)?;
+        let mut cascade_seen = HashSet::new();
+        for op in cascades {
+            if let GraphOp::RelationVersion { id, .. } = &op {
+                if !explicit_ids.contains(id) && cascade_seen.insert(*id) {
+                    result.relation_ids.push(*id);
+                }
             }
-            ops.push(GraphOp::RelationVersion {
-                id: rel_id,
-                src,
-                dst,
-                rel_type,
-                vt_from,
-                vt_to: None,
-                commit_seq,
-                ingest_ts,
-                props: None,
-            });
-            result.relation_ids.push(rel_id);
-        }
-
-        // Apply, then log. Both happen before the caller is acknowledged, so a
-        // crash can only lose an unacknowledged batch.
-        for op in &ops {
-            apply_op(&mut g, op, self.ring_cap, self.anchor_stride)?;
+            ops.push(op);
         }
         result.entity_ops = result.entity_ids.len() as u64;
         result.relation_ops = result.relation_ids.len() as u64;
-
-        // Persist the symbol table alongside the batch: WAL-only recovery (and
-        // symbols introduced after the last snapshot) cannot reconstruct names
-        // from numeric op ids alone.
-        let symbols: Vec<(u32, String)> = g
-            .interner
-            .iter()
-            .map(|(id, name)| (id, name.to_string()))
-            .collect();
-        if let Some(log) = self.log.read().as_ref() {
-            log.append_with_symbols(&ops, &symbols)?;
-        }
-        Ok(result)
+        Ok(CommitPlan { ops, result })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1196,5 +1544,76 @@ mod tests {
         assert_eq!(inner.entity_ceiling, 8);
         assert_eq!(inner.next_relation, 10);
         assert_eq!(inner.relation_ceiling, 10);
+    }
+
+    #[test]
+    fn apply_op_rejects_invalid_interval_without_creating_entity() {
+        let mut inner = GraphInner::new();
+        let op = GraphOp::EntityVersion {
+            id: 1,
+            kind: 0,
+            key: "bad".into(),
+            vt_from: 200,
+            vt_to: Some(100),
+            commit_seq: 1,
+            ingest_ts: 200,
+            props: Some(Props::new()),
+        };
+        assert!(apply_op(&mut inner, &op, 16, 4).is_err());
+        assert!(inner.entities.is_empty());
+        assert!(inner.entity_lookup.is_empty());
+        assert_eq!(inner.total_versions, 0);
+        assert_eq!(inner.commit_seq, 0);
+    }
+
+    #[test]
+    fn apply_op_rejects_bad_relation_without_lookup_or_adjacency() {
+        let mut inner = GraphInner::new();
+        let entity = |id: u64| GraphOp::EntityVersion {
+            id,
+            kind: 0,
+            key: format!("e{id}"),
+            vt_from: 100,
+            vt_to: None,
+            commit_seq: 1,
+            ingest_ts: 100,
+            props: Some(Props::new()),
+        };
+        apply_op(&mut inner, &entity(1), 16, 4).unwrap();
+        apply_op(&mut inner, &entity(2), 16, 4).unwrap();
+
+        let invalid_interval = GraphOp::RelationVersion {
+            id: 1,
+            src: 1,
+            dst: 2,
+            rel_type: 0,
+            vt_from: 200,
+            vt_to: Some(100),
+            commit_seq: 2,
+            ingest_ts: 200,
+            props: Some(Props::new()),
+        };
+        assert!(apply_op(&mut inner, &invalid_interval, 16, 4).is_err());
+        assert!(inner.relations.is_empty());
+        assert!(inner.relation_lookup.is_empty());
+        assert!(inner.out_adj.is_empty());
+        assert!(inner.in_adj.is_empty());
+
+        let unknown_endpoint = GraphOp::RelationVersion {
+            id: 1,
+            src: 1,
+            dst: 99,
+            rel_type: 0,
+            vt_from: 200,
+            vt_to: None,
+            commit_seq: 2,
+            ingest_ts: 200,
+            props: Some(Props::new()),
+        };
+        assert!(apply_op(&mut inner, &unknown_endpoint, 16, 4).is_err());
+        assert!(inner.relations.is_empty());
+        assert!(inner.relation_lookup.is_empty());
+        assert!(inner.out_adj.is_empty());
+        assert!(inner.in_adj.is_empty());
     }
 }
