@@ -276,12 +276,39 @@ crates/
 docs/
   api.md, architecture.md
   research/    the design research this engine is based on
+frontend/      NetChronicle Console: Topcoat v0.12.1 SSR frontend (see frontend/README.md)
 ```
 
 ```bash
 cargo test          # 84 tests: unit, engine integration, scheduler, HTTP
 cargo clippy --all-targets -- -D warnings
 ```
+
+---
+
+## Web console (`frontend/`)
+
+A server-rendered **Topcoat v0.12.1** frontend lives in [frontend/](frontend/README.md). It covers the
+full API: AS OF / DURING / DIFF graph exploration, traverse, path, entity history, relation metrics,
+the change feed, write studio (including a one-click canonical demo seed), jobs and an API reference.
+Every page is a shareable URL; the browser talks only to the console, which proxies the backend
+server-side.
+
+```bash
+cd frontend
+./scripts/dev.sh        # build + seed + serve on free ports; Ctrl+C stops both
+# or: ./scripts/stack.sh up | status | down
+```
+
+The demo shortcuts are tuned to the deterministic 2024 canonical scenario used by the console and
+documented in [docs/frontend-api-inventory.md](docs/frontend-api-inventory.md). Run the engine with
+`NC_RETENTION_DAYS=0` when serving that fixed-date data with workers enabled, otherwise
+`retention.gc` removes the old metric segments. The older `netchronicle demo` command (2023 data)
+still runs, and the console can browse it too, but only the canonical topology triggers the
+shortcut links.
+
+Research behind the console: [docs/research/topcoat-core.md](docs/research/topcoat-core.md) and
+[docs/research/topcoat-runtime.md](docs/research/topcoat-runtime.md).
 
 ---
 

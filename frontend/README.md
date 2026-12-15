@@ -1,0 +1,323 @@
+# NetChronicle Console
+
+A server-rendered **Topcoat v0.12.1** frontend for the NetChronicle temporal property graph database.
+
+The console is a separate Rust application in this directory. It calls the NetChronicle HTTP API
+**server-side** (the backend sends no CORS headers) and renders every view as HTML; a small
+progressive-enhancement script adds graph pan/zoom, chart hover readouts, dialogs, validation
+feedback and copy buttons. All pages are plain URLs, so every view is shareable, reloadable and
+testable with HTTP.
+
+![Operations overview](docs/screenshots/home-light.png)
+
+## What it does
+
+| Page | Route | What you can do | Backend endpoints |
+|---|---|---|---|
+| **Overview** | `/` | Engine health, startup reconciliation, storage counters, demo-timeline shortcuts, job and change previews | `GET /v1/health`, `/v1/stats`, `/v1/jobs`, `/v1/changes`, `/v1/graph/as-of` |
+| **Graph explorer** | `/graph` | **AS OF** snapshot with optional belief `tx` and edge metric overlay; **DURING** window (what existed at any point?); **DIFF** with added/removed/changed nodes and edges; SVG graph + complete tables | `GET /v1/graph/as-of`, `/v1/graph/during`, `/v1/graph/diff` |
+| **Traverse** | `/traverse` | Breadth-first walk from a start entity with direction, depth, relation types and an optional metric predicate (`avg(rps) >= 180`) | `POST /v1/query/traverse`, `GET /v1/graph/as-of` |
+| **Path finder** | `/path` | Least-cost route by hops or by an aggregated edge metric under a time window; step table; NC-009 inconsistency warning | `POST /v1/query/path`, `GET /v1/graph/as-of` |
+| **Entity history** | `/history` | Resolved version intervals, present/absent markers, property diffs, zero-length version warning, entity picker | `GET /v1/entities/{kind}/{key}/history`, `GET /v1/graph/as-of` |
+| **Relation metrics** | `/metrics` | Series chart (raw points or step buckets), summary statistics, accessible data table, metric-name chips, relation picker | `GET /v1/relations/{id}/metrics`, `GET /v1/graph/as-of` |
+| **Change feed** | `/changes` | Cursor-based incremental feed, follow-mode URL state, NC-011 pagination warning, reset/in-memory-ring warning, snapshot/metrics links | `GET /v1/changes`, `GET /v1/health` |
+| **Write studio** | `/write` | JSON batch editors for entities, relations and metrics; error-preserving drafts; seed the canonical demo scenario | `POST /v1/entities`, `/v1/relations`, `/v1/metrics`, plus the seed batches |
+| **Jobs & workers** | `/jobs` | Four scheduled jobs, manual **Run now** with a five-second result wait, run history | `GET /v1/jobs`, `GET /v1/jobs/{name}`, `POST /v1/jobs/{name}/run`, `GET /v1/health` |
+| **API reference** | `/api` | Capabilities, all 17 JSON endpoints with console shortcuts, Swagger/OpenAPI links, design notes and known caveats | `GET /v1/capabilities`, `GET /v1/health` |
+
+A branded 404 renders inside the shell for unknown routes, and every page degrades to a designed
+error panel (with `Retry`) when the backend is unreachable or returns an error — the HTTP status is
+mirrored (502 for transport, 400/404/5xx from the engine) instead of hiding the failure in a 200 page.
+
+## Quick start
+
+Requirements: Rust **1.99+** (Topcoat 0.12.1 requires edition 2024 / rustc 1.99), Python 3 for the
+seed script, and a modern browser. Node.js + Playwright are only needed for the browser tests.
+
+### One command (debug build, seeded, random free ports)
+
+```bash
+cd frontend
+./scripts/dev.sh
+# Console : http://127.0.0.1:<port>
+# Backend : http://127.0.0.1:<port>
+# Ctrl+C stops both servers
+```
+
+`scripts/dev.sh` builds the backend if missing, builds the console and its asset bundle, starts the
+engine with a fresh data directory, seeds the canonical scenario and waits. Use
+`./scripts/stack.sh up|status|down` to manage the same stack without staying attached.
+
+### Manual start
+
+```bash
+# 1. Build the console and its Topcoat asset bundle (bundle goes next to the binary)
+cd frontend
+./scripts/bundle.sh
+
+# 2. Start NetChronicle. NC_RETENTION_DAYS=0 keeps the fixed 2024 demo metric
+#    segments alive; with the default 7-day retention the retention.gc job
+#    deletes them after a few minutes.
+cd ..
+NC_RETENTION_DAYS=0 ./target/release/netchronicle serve --data-dir ./nc-data --bind 127.0.0.1:8080 &
+
+# 3. Seed the canonical demo scenario (fresh data dir gives deterministic ids)
+python3 frontend/scripts/seed-canonical.py --base http://127.0.0.1:8080 --verify
+
+# 4. Run the console
+cd frontend
+NC_API_URL=http://127.0.0.1:8080 ./target/debug/netchronicle-console
+# open http://127.0.0.1:3000
+```
+
+You can also seed from the console itself: the **Seed canonical demo scenario** button on
+`/write` (or the empty-overview prompt) writes the same ten batches through the public HTTP API.
+
+### Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NC_API_URL` | `http://127.0.0.1:8080` | NetChronicle backend base URL (all calls are server-side) |
+| `HOST` / `PORT` | `127.0.0.1` / `3000` | Console bind address (Topcoat's `start`) |
+| `TOPCOAT_ASSET_DIR` | assets next to the executable | Override the Topcoat asset bundle directory |
+| `NC_RUN_DIR` | `/tmp/netchronicle-console-run` | `scripts/stack.sh` runtime directory (data, logs, PIDs) |
+| `NC_BACKEND_PORT` / `PORT` | free ports | `scripts/stack.sh` port overrides |
+| `NC_SKIP_SEED` / `NC_SKIP_BUILD` / `NC_KEEP_DATA` | unset | `scripts/stack.sh` shortcuts |
+
+Browser support: modern evergreen browsers (Chromium 123+, Firefox 120+, Safari 17.5+; native
+`<dialog>`, `:has()`, `:user-invalid`, `color-scheme`). No JS is required for navigation, forms,
+queries, the theme choice or table data.
+
+## The canonical demo scenario
+
+The console is designed around the deterministic scenario audited in
+[`docs/frontend-api-inventory.md`](../docs/frontend-api-inventory.md) (§5). Base valid time is
+`2024-01-15T10:30:00Z`; every step is 30 seconds.
+
+| Instant | What happened |
+|---|---|
+| `K(0) 10:30:00` | 5 entities (4 `docker://` containers + the `checkout` service), 7 relations (`calls`, `routes_to`, `queries`), 21 metric series begin |
+| `K(3) 10:31:30` | `api-8c1` reports `phase: Running, restarts: 1` |
+| `K(6) 10:33:00` | `api-8c1` reports `restarts: 2` |
+| `K(8) 10:34:00` | traverse instant with the `avg(rps) >= 180` predicate |
+| `K(10) 10:35:00` | `api-7d9` deleted; R1, R2 and R5 close in the same commit |
+| `K(12) 10:36:00` | while `api-7d9` is gone: 4 nodes, 3 edges |
+| `K(14) 10:37:00` | `api-7d9` recreated (`restarted: true`) |
+| `K(15) 10:37:30` | R1 reopened with `gen: 2` |
+| `K(16) 10:38:00` | failover route R7 `checkout → api-8c1` |
+| `K(18) 10:39:00` | after restart + failover: 5 nodes, 5 edges |
+| `K(20) 10:40:00` | metric window ends (372 points across 21 series) |
+
+Payloads live in [`seed/`](seed/) and are replayed by [`scripts/seed-canonical.py`](scripts/seed-canonical.py)
+or the Rust `seed::seed_demo` used by the Write studio. The overview detects this topology and shows
+timeline shortcuts (AS OF K5 / K12 / K18, DIFF K5→K17, traverse T2, metric-weighted path P2, failover
+route, history, metrics, change feed).
+
+## Architecture
+
+```text
+browser ──HTTP──▶ topcoat console (Rust, 127.0.0.1:3000)
+                   │  SSR pages, URL-driven queries, forms → 303 PRG
+                   │  reqwest client (server-side only)
+                   └──HTTP──▶ NetChronicle engine (127.0.0.1:8080)
+```
+
+* **Framework:** Topcoat 0.12.1 (`=0.12.1`). Module router (`module_router!()`), a root document
+  layout (`src/app.rs`), a console shell layout (`src/app/_console.rs`) with sidebar/topbar/footer,
+  `#[page]`/`#[page(POST)]` handlers, `#[query_params]`, `Form` extraction, `View`/`view!` templates,
+  `#[component]` building blocks, `asset!` hashed assets, `CookieLayer`, a pathless security-header
+  layer, and `not_found!()` + `error_boundary` for a branded 404 inside the shell.
+* **Routes:** `_console` is a route group (no URL segment). The overview page lives in
+  `_console.rs` (→ `/`); children are `graph`, `traverse`, `path`, `history`, `metrics`, `changes`,
+  `write`, `jobs`, `api`; `app/theme.rs` serves `POST /theme`.
+* **Backend access:** `src/client/` wraps all 17 JSON endpoints with typed models, timeouts,
+  structured errors (`ApiError` distinguishes transport / backend envelope / decode failures) and
+  RFC 3339/epoch/RFC 3339-offset tolerant inputs. Nothing in the browser calls the engine directly
+  (the engine has no CORS support and answers `OPTIONS` with 405).
+* **State:** URL query parameters are the source of truth. Forms are GET forms for reads and
+  POST → 303 → GET for writes, jobs and seeding, so every result is shareable and refresh-safe.
+  `src/util/parse.rs` validates numeric fields locally and names the offending field; time syntax is
+  normalized to RFC 3339 before calling the backend. Backend error envelopes render as an inline
+  error panel with the backend's code/message and a `Retry` link; HTTP status mirrors the failure.
+* **Graph rendering:** a deterministic Fruchterman–Reingold layout (`src/graph_layout.rs`) packs
+  connected components, relaxes them, then scales the cloud into the 960×580 viewBox. Nodes and
+  edges are emitted as inline SVG links (kind colour, diff tones, depth/route badges, metric edge
+  labels) with `<title>` and `aria-label`; tables below carry the complete data. `public/app.js`
+  adds pan/zoom via buttons, drag and Ctrl/⌘-scroll.
+* **Charts:** `src/chart.rs` computes nice y-ticks, time ticks, line/area paths and bucket
+  min/max whiskers; `src/components/chart.rs` emits an accessible SVG (`role="img"` + `<title>` +
+  `<desc>`) with hover hit bands and a readout; the same points are rendered in a semantic table.
+  Step-bucket mode shows count/avg/min/max columns.
+* **Styling:** one hand-written stylesheet (`public/app.css`, cascade layers + custom properties)
+  continuing the NetChronicle website palette: warm paper/forest/lime with coral/cyan/gold accents.
+  The theme is **system-first**: no cookie follows `prefers-color-scheme`; Light/Dark pin
+  `data-theme`; System removes the cookie. The choice is server-rendered, so there is no flash and
+  no JS dependency. Tokens are primitives mapped to semantic variables; dark overrides are applied
+  in both a `prefers-color-scheme` block and `[data-theme="dark"]`.
+* **Progressive JS (`public/app.js`, 1 file, delegated on `document`):** theme menu dismissal,
+  native `<dialog>` open/close with backdrop/Escape/return-focus, form validation ARIA bridge and
+  busy state, graph pan/zoom, chart readout, copy buttons, one polite status announcer. Without JS
+  the site remains fully usable: forms submit, graph nodes/edges are links, charts have tables.
+* **Assets:** `scripts/bundle.sh` builds the binary and runs the small `tools/bundle` helper
+  (`topcoat-asset`'s bundler) to write content-hashed CSS/JS/favicon + the Topcoat runtime bundle
+  next to the executable. The console links them as `/_topcoat/assets/...` with immutable cache
+  headers; dynamic pages send `Cache-Control: no-store`. The helper is a separate crate/workspace
+  so the console does not link ureq/TLS, and the Topcoat CLI is not required.
+* **Security headers:** `x-content-type-options: nosniff`, `x-frame-options: DENY`,
+  `referrer-policy: same-origin` on every response (including errors and 404s). Theme redirects only
+  accept local paths; no open redirects.
+
+### Decisions and trade-offs
+
+| Decision | Why |
+|---|---|
+| Custom CSS instead of Topcoat UI + Tailwind | Tailwind's build downloads a pinned standalone CLI and Topcoat UI vendors 34 components; hand-written tokens/CSS builds offline, avoids the download, and lets the console keep the project's own visual identity. Verified end-to-end with Topcoat's asset pipeline. |
+| Topcoat runtime **not** enabled | Signals/shards/procedures/`live!` were researched and verified in a probe (`docs/research/topcoat-runtime.md`). This app's state is URL-driven and its interactivity is graph/chart DOM behaviour, so full-page navigation plus one small delegated script is simpler, works with the no-JS fallback, and avoids shipping the 48 KB runtime and WebSocket/experimental surface. The SSR framework, layouts, components, forms, error boundaries and asset system are all used. |
+| Query-parameter routes, not path params for keys | Entity keys contain slashes (`docker://api-7d9`); query encoding is unambiguous and keeps pickers/shareable forms trivial. The API client still percent-encodes path segments for `/v1/entities/{kind}/{key}/history`. |
+| Read pages fetch client-side? No — server-side only | No CORS on the engine; the console is a BFF/proxy. The browser only talks to the console (cookies, forms, assets, optional JSON copy). |
+| Live change feed = cursor + follow URL state | The change feed is an in-memory ring that resets on restart and is not rebuilt from WAL; metrics are not in it. The page surfaces those limits, warns when the ring is empty while `commit_seq > 0`, warns about NC-011 when a page fills `limit`, and keeps "follow" as explicit URL state instead of promising background polling. |
+| No client-side table sorting | Read endpoints return unstable array order; the console sorts by id server-side for stable rendering and keeps tables semantically ordered (newest runs first, feed in apply order). No misleading clickable headers. |
+| Server-rendered SVG + small JS vs canvas library | No chart/graph dependency, first paint contains the picture, tests can inspect links/tables, and the accessibility story (names, descriptions, data tables) is straightforward. |
+| Canonical scenario from the API audit | A deterministic 2024 timeline with deleted/recreated entities, multiple edge types, metric churn and known defects exercises every page and gives exact test expectations; the CLI `netchronicle demo` (2023, 5 containers) still works with the console, but the demo shortcuts only appear for the canonical topology. |
+| Own asset-bundling helper crate | Reproduces `topcoat asset bundle` without installing the separately released Topcoat CLI. Pins `ureq`/`rustls` to cached ring-based versions, avoiding a large aws-lc-sys build. |
+
+### Backend caveats surfaced in the UI
+
+The audit found live defects and traps; the console handles them explicitly instead of hiding them:
+
+* **NC-009** — metric-weighted PATH with binding `max_depth` can report `hops`/`cost` that disagree
+  with the returned route edges. `/path` compares `hops` with `edges.len()` and shows a warning with
+  the step table as the rendered route.
+* **NC-010** — DURING can return an edge after endpoint death and stale props after a same-`valid_from`
+  correction; history can contain zero-length versions. `/graph` explains DURING's earliest-overlap
+  semantics and links to AS OF at the window end; `/history` flags zero-length versions (NC-010b).
+* **NC-011** — when `limit` cuts inside a commit, paging with `since=next_since` can drop commit
+  siblings. `/changes` warns when `count == limit` and offers a 100000-limit retry; entity links open
+  AS OF at `valid_from` because the feed has no key lookup.
+* **Retention trap** — with workers + default `NC_RETENTION_DAYS=7`, `retention.gc` deletes the fixed
+  2024 metric segments. Stack scripts run the backend with `NC_RETENTION_DAYS=0`; `/api`, `/jobs` and
+  the write notes say so.
+* **Other semantics** — `metrics=true` needs both window bounds; `kind` filters nodes only and `rel`
+  edges only; traverse/path metric predicates need a non-empty window (validated locally); job
+  timestamps are milliseconds while everything else is microseconds; graph writes are not idempotent
+  and upserts replace props; metrics ACK is buffered until flush; the change ring is in-memory.
+  These are called out next to the relevant form or table.
+
+## Testing
+
+```bash
+cd frontend
+./scripts/test.sh     # Rust unit + in-process integration tests (mock backend, fixtures)
+./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (139 checks)
+./scripts/e2e.sh      # Playwright browser suite against a fresh real stack
+```
+
+### Rust tests (`cargo test`)
+
+Rust total: **74 tests** (29 unit + 15 route + 30 page).
+
+* **Unit (29):** time parsing/formatting, query-value parsing, property formatting/diffing, graph
+  layout invariants (determinism, bounds, component separation), chart geometry (ticks, single point,
+  whiskers, ordering), theme parsing/redirect safety, canonical seed payload/timeline/link checks.
+* **In-process route tests (`tests/routes.rs`, 15):** drive the real Topcoat router with
+  `Router::handle` against a mock backend replaying fixtures captured from the canonical scenario.
+  Covers the shell/overview, hashed assets + immutable cache headers, security headers, 404 inside
+  the shell, backend-unreachable 502 and degraded health, theme cookie lifecycle (System/Light/Dark,
+  removal, open-redirect rejection), AS OF/DURING/DIFF rendering and query validation, backend 400/503
+  mirroring and empty results.
+* **Page tests (`tests/pages.rs`, 30):** traverse, path (including NC-009 detection), history,
+  metrics (raw, step, missing series, picker), changes (cursor, pagination caveat, empty ring),
+  write studio (all three batch types, invalid JSON, backend error preserving draft, seed action
+  batch order, PRG flashes), jobs (list, run-now wait + PRG, workers-disabled warning, missing
+  selection), API reference and its error state.
+* Test harness: `tests/support/mod.rs` starts an ephemeral mock HTTP server from captured fixtures
+  and synthesizes the Topcoat asset bundle (`AssetId::new(...)` + manifest), so tests need neither the
+  real backend nor the Topcoat CLI/asset bundle. Fixtures live in `tests/fixtures/`.
+
+### Smoke test (`scripts/smoke.sh`)
+
+Starts a fresh real backend + console via `scripts/stack.sh`, runs `scripts/smoke_check.py` (139
+assertions: every page, validation errors, hashed assets, theme POST, write → backend persistence,
+invalid JSON draft preservation, job run → flash, health/stats), then tears the stack down. Latest
+run: **139/139 passed**.
+
+### Browser E2E (`scripts/e2e.sh`)
+
+Playwright (`@playwright/test` 1.66, system Chrome via `channel: "chrome"`) against a fresh seeded
+real stack. Specs:
+
+* `00-screenshots.spec.mjs` — captures the documentation screenshots in `docs/screenshots/` and
+  fails on any console error or ≥400 response.
+* `01-shell.spec.mjs` — overview, all destinations with a single `<h1>`, theme System/Light/Dark
+  cookie persistence, mobile modal navigation + Escape/return focus + no overflow, skip link,
+  labelled controls, table roles/captions, 404, invalid-query 400 with preserved form, backend 400.
+* `02-graph.spec.mjs` — AS OF + metric overlay, DURING, DIFF states and counts, node/edge click
+  navigation, zoom/pan/reset, NC-011-style validation, ARIA validation bridge.
+* `03-query.spec.mjs` — traverse T2/T1, empty/guidance and validation states, 404; path P2/P1/P4,
+  failover route, NC-009 warning, validation; history timeline + picker + 404; metrics chart/summary/
+  table/hover readout/step mode/chips/404 + picker.
+* `04-ops.spec.mjs` — change feed cursor/pagination/follow/links, write studio samples + invalid
+  JSON + entity/relation/metrics writes verified through the real backend + seed; jobs run-now PRG
+  for two jobs; API reference endpoint table, Swagger/OpenAPI links and clipboard copy.
+
+Latest run: **44/44 tests passed** (27.5 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
+
+### Screenshots
+
+`docs/screenshots/` holds full-page captures of every page (light and dark), plus mobile home and the
+mobile navigation dialog. They are generated by `00-screenshots.spec.mjs`. The modern-web guidance
+applied to the console is documented with verbatim quotes in
+[docs/modern-web-guidance.md](docs/modern-web-guidance.md).
+
+## Project layout
+
+```text
+frontend/
+├── Cargo.toml, Cargo.lock        own workspace; topcoat = "=0.12.1", edition 2024
+├── src/
+│   ├── main.rs, lib.rs           binary + library (tests build the router from lib)
+│   ├── app.rs                    root document layout, router wiring, assets, 404, headers
+│   ├── app/theme.rs              POST /theme (theme cookie)
+│   ├── app/_console.rs           shell layout + overview page (+ child modules)
+│   ├── app/_console/*.rs         graph, traverse, path, history, metrics, changes, write, jobs, api
+│   ├── client/{mod,models}.rs    typed HTTP client, errors, all 17 endpoints, unit helpers
+│   ├── components/{mod,graph,chart}.rs  shared UI, SVG graph, SVG chart, error panels, theme menu
+│   ├── chart.rs, graph_layout.rs deterministic chart geometry and node-link layout
+│   ├── theme.rs, ui.rs, util/    theme cookie, nav/icon model, time/props/parse helpers
+│   └── seed.rs                   canonical scenario writer + demo shortcuts
+├── seed/                         canonical batch payloads (checked in)
+├── public/{app.css,app.js,favicon.svg}  design system, progressive JS, favicon
+├── tools/bundle/                 small crate wrapping Topcoat's asset bundler
+├── scripts/                      bundle, stack, dev, test, smoke, e2e, seed-canonical, smoke_check
+├── tests/                        Rust integration tests + fixtures + mock backend harness
+├── e2e/                          Playwright config, specs, package.json/lock (node_modules ignored)
+├── docs/                         testing report + generated screenshots
+└── README.md
+```
+
+## Related research
+
+* [Frontend API & feature inventory](../docs/frontend-api-inventory.md) — audited endpoints,
+  gotchas, known defects, canonical seed and expected responses.
+* [Topcoat 0.12.1 core research](../docs/research/topcoat-core.md) — verified routing, views,
+  components, forms/PRG, tests, assets, error boundaries, security layers, deployment and gotchas.
+* [Topcoat 0.12.1 runtime research](../docs/research/topcoat-runtime.md) — signals, expressions,
+  shards, procedures, `live!`/SSE, custom elements, runtime navigation, proxy/OriginPolicy notes and
+  the recommendation not to require the runtime for this console.
+
+## Known limitations
+
+* Single-operator console: no authentication or RBAC (the backend has none either); bind to loopback
+  or put it behind your own gateway.
+* No client-side sorting, column resizing or pagination on graph tables; the backend has no offset
+  pagination and returns unstable array order, so pages sort by id and show one page bounded by the
+  query `limit`.
+* Relation id lookup does not exist in the API; `/metrics` gets relation context from query
+  parameters when navigated from the graph, otherwise it shows `Relation #id` and offers a picker.
+* Metric names are discovered from AS OF `metrics=true` keys or the `names` query parameter; there is
+  no metric catalog endpoint.
+* Write studio validates JSON syntax and surfaces backend validation errors; it does not duplicate
+  the engine's schema validation client-side.
+* Follow mode on `/changes` is explicit cursor state; no background polling/WebSocket is enabled.
+* Fixed-date demo data requires `NC_RETENTION_DAYS=0` (or `--no-workers`) when the engine is started
+  with workers, otherwise `retention.gc` removes old metric segments.

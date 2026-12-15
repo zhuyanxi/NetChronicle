@@ -1,0 +1,106 @@
+{
+  "relations": [
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-7d9"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://db-1"
+      },
+      "type": "calls",
+      "valid_from": 1705314600000000,
+      "props": {
+        "protocol": "TCP",
+        "port": 5432
+      },
+      "observed_at": 1705314600000000
+    },
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-7d9"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://cache-1"
+      },
+      "type": "calls",
+      "valid_from": 1705314600000000,
+      "props": {
+        "protocol": "TCP",
+        "port": 6379
+      },
+      "observed_at": 1705314600000000
+    },
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-8c1"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://db-1"
+      },
+      "type": "calls",
+      "valid_from": 1705314600000000,
+      "props": {
+        "protocol": "TCP",
+        "port": 5432
+      },
+      "observed_at": 1705314600000000
+    },
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-8c1"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://cache-1"
+      },
+      "type": "calls",
+      "valid_from": 1705314600000000,
+      "props": {
+        "protocol": "TCP",
+        "port": 6379
+      },
+      "observed_at": 1705314600000000
+    },
+    {
+      "src": {
+        "kind": "service",
+        "key": "checkout"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://api-7d9"
+      },
+      "type": "routes_to",
+      "valid_from": 1705314600000000,
+      "props": {
+        "scheme": "http",
+        "weight": 100
+      },
+      "observed_at": 1705314600000000
+    },
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://cache-1"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://db-1"
+      },
+      "type": "queries",
+      "valid_from": 1705314600000000,
+      "props": {
+        "protocol": "TCP",
+        "port": 5432
+      },
+      "observed_at": 1705314600000000
+    }
+  ]
+}

@@ -1,0 +1,129 @@
+# Testing report
+
+Everything below was run from `frontend/` on 2026-12-15 (Asia/Shanghai) against the checked-in
+canonical scenario (`seed/`), on macOS arm64, Rust 1.99.1, Node 24.14, Playwright 1.66 with system
+Chrome. Commands are reproducible from a clean checkout.
+
+```bash
+./scripts/test.sh     # cargo test: 29 unit + 45 integration tests
+./scripts/smoke.sh    # real stack, HTTP smoke: 139/139 checks
+./scripts/e2e.sh      # real stack, Playwright: 44/44 tests (00-screenshots … 04-ops)
+```
+
+## Summary
+
+| Suite | Command | Result | What it proves |
+|---|---|---|---|
+| Rust unit | `cargo test --lib` | **29 passed** | Time/prop/parse helpers, theme redirect safety, graph layout determinism/bounds, chart geometry, canonical seed payloads/timeline/shortcut links |
+| Rust in-process routes | `cargo test --test routes` | **15 passed** | Shell + overview, hashed assets & immutable cache headers, security headers, 404 inside shell, backend-unreachable 502, degraded health, theme cookie lifecycle, AS OF/DURING/DIFF + validation + backend errors |
+| Rust in-process pages | `cargo test --test pages` | **30 passed** | Traverse, path (incl. NC-009), history, metrics (raw/step/404/picker), changes (cursor/NC-011/empty ring), write (all batches, invalid JSON, backend error, seed order, PRG), jobs (run-now/PRG, workers-disabled, missing selection), API reference |
+| HTTP smoke | `./scripts/smoke.sh` | **139/139 checks** | Fresh real stack: every page, validation, assets, theme POST, real write persistence, draft preservation, job run flash, backend state |
+| Browser E2E | `./scripts/e2e.sh` | **44/44 tests** | Real browser flows across every page, real writes verified through the backend, mobile modal nav, keyboard/labels/tables, graph pan/zoom, chart hover, clipboard copy, screenshots + zero console errors |
+| Formatting | `cargo fmt --check` | **clean** | Standard rustfmt; Topcoat `view!` bodies are preserved as tokens |
+| Compiler | `cargo check --message-format=short` | **0 errors, 0 warnings** | Clean build of lib, binary and tests |
+
+Rust total: **74 tests** (29 + 15 + 30).
+
+## Rust test harness
+
+`tests/support/mod.rs` starts a tiny HTTP server on an ephemeral loopback port (raw `tokio` TCP, no
+extra dependency) that replays JSON fixtures captured from the real backend during the API audit
+(`tests/fixtures/`), and constructs the Topcoat `Router` from the library (`netchronicle_console::router`)
+with a synthetic `AssetBundle` (`AssetId::new("netchronicle_console", "public/...")`). This makes the
+suite hermetic: no engine process, no Topcoat CLI, no asset bundle on disk, no network. The mock also
+implements the few quirks that matter for tests: `/v1/changes` honours `since`/`limit` (including a
+limit that cuts a commit), missing series return the real `series {name} on relation 1` message, and
+the canonical traverse/path scenarios route with or without metric predicates.
+
+Fixtures were captured from the seeded engine, not hand-written: `health`, `stats`, `capabilities`,
+`jobs`, `job-metrics-flush`, `changes`, `as-of-k5` (with and without metrics), `as-of-k12`,
+`during-k0-k12`, `diff-k5-k17`, `traverse-t1`, `traverse-t2`, `path-p1`, `path-p2`, `path-p4`,
+`history-api7d9`, `metrics-rps-raw`, `metrics-rps-step`, `metrics-latency-raw`.
+
+Notable coverage details:
+
+* **Status mirroring** — backend 400/404/503 and an unreachable backend produce the same HTTP status
+  from the console, a styled error panel with the backend code/message, and a `Retry` link.
+* **NC-009** — a synthetic path response with `hops: 2` but 4 route edges must render the warning
+  ("hops vs route length disagree; route is approximate") and the "4 edge(s) in the route" note.
+* **NC-011** — a 2-event page over a 20-event feed triggers the pagination caveat and the
+  100000-limit retry link; an empty feed with `commit_seq > 0` triggers the ring-reset warning.
+* **Write studio** — all three batch types round-trip through PRG redirects with structured flash
+  params; invalid JSON never reaches the backend; backend validation errors preserve the draft; the
+  seed action posts exactly the ten canonical batches in order and redirects to `/write?...seeded=1`
+  or `/?seeded=1`.
+* **Jobs** — `wait_for_run` treats `pending`/`queued`/`running` as non-terminal (the backend
+  enqueues runs as `pending`), follows the run to `succeeded`, and redirects with
+  `ran`/`run`/`status`/`detail`.
+* **Theme** — System removes the cookie (only if present), Light/Dark pin it, `next` accepts only
+  local paths, and a dark cookie renders `data-theme="dark"` on `<html>`.
+
+## Smoke test
+
+`scripts/smoke.sh` runs `scripts/stack.sh up` (build backend if missing, build console + bundle,
+fresh data dir, seed, random free ports), sources the generated `env.sh`, runs
+`scripts/smoke_check.py`, and tears the stack down in an EXIT trap. Checks include:
+
+* every page (including guidance states `GET /traverse`, `/path`, `/history`, `/metrics`), headings
+  and key content; 400 validation (bad limit, missing selectors, inverted window, bad timestamp);
+  404 inside the shell; unreachable/validation error panels;
+* hashed asset URLs served with `Cache-Control: public, max-age=31536000, immutable`; security
+  headers on pages; theme POST → cookie → dark markup; theme `next` sanitization;
+* real writes: seed canonical scenario, entity batch persist verified through
+  `GET /v1/entities/container/e2e-smoke/history`, invalid JSON draft preservation, job run →
+  303 → flash; final health/stats/topology/metrics assertions.
+
+Result of the last run: **139/139 smoke checks passed — SMOKE OK**.
+
+## Browser E2E
+
+`scripts/e2e.sh` starts a fresh stack and runs Playwright (`channel: "chrome"`, `workers: 1`,
+baseURL from `E2E_BASE_URL`, backend URL from `E2E_BACKEND_URL`). Specs:
+
+| Spec | Tests | Highlights |
+|---|---|---|
+| `00-screenshots.spec.mjs` | 2 | Captures `docs/screenshots/*.png`; fails on any console error, page error or ≥400 response |
+| `01-shell.spec.mjs` | 8 | Overview + seeded stats; every sidebar destination renders one `<h1>`; theme System/Light/Dark + cookie; mobile modal nav (Escape, link navigation, return focus, no horizontal overflow); skip link, labelled controls, table regions/captions/scopes; 404; invalid `limit=0` → 400 + preserved form; backend timestamp 400 |
+| `02-graph.spec.mjs` | 7 | AS OF + metric overlay; DURING; DIFF stats/tone counts; node/edge clicks; zoom/pan/reset; empty result; DURING required-field validation + `aria-invalid` bridge |
+| `03-query.spec.mjs` | 14 | Traverse T2/T1/empty/validation/404; Path P2/P1/P4/failover/validation; history timeline/picker/404; metrics raw chart + hover readout + chips, step buckets, 404 + picker |
+| `04-ops.spec.mjs` | 13 | Change feed cursor paging, NC-011, links, follow state; write studio samples/invalid JSON/entity/relation/metrics writes verified through the backend/seed; jobs run metrics.flush + catalog.persist via PRG; API reference 17 endpoints, Swagger/OpenAPI links, clipboard copy |
+
+Result of the last run: **44 passed (27.5 s)**.
+
+Notes:
+
+* `00-screenshots` runs first on the freshly seeded stack so counts and commit sequences match the
+  canonical scenario. `01`–`04` mutate state in order: `04-ops` writes `e2e-entity-1`, a relation and
+  a metric sample, then re-seeds; `01`/`03` assertions that depend on pristine canonical counts run
+  before those writes.
+* The jobs spec does not assume the manual run is the first row: scheduled runs (`metrics.flush`
+  every 10 s, etc.) can interleave. It matches the manual run by trigger and checks the success
+  flash, URL status and PRG reload.
+* `scripts/stack.sh` runs the backend with `NC_RETENTION_DAYS=0` so the fixed 2024 metric segments
+  are not deleted by `retention.gc`; without it, `/metrics` data disappears after the job runs.
+
+## Screenshots
+
+Generated by `00-screenshots.spec.mjs` into `docs/screenshots/`:
+
+| File | View |
+|---|---|
+| `home-light.png`, `home-dark.png` | Operations overview, light / dark |
+| `graph-asof-metrics.png`, `graph-asof-dark.png`, `graph-diff.png` | Graph explorer AS OF with metric overlay (light/dark) and DIFF K5→K17 |
+| `traverse-t2.png`, `path-p2.png` | Traverse T2 and metric-weighted path P2 |
+| `history-api7d9.png`, `metrics-rps.png` | Entity history timeline and R1 rps chart |
+| `changes.png`, `write.png`, `jobs.png`, `api.png` | Operations pages |
+| `mobile-home.png`, `mobile-nav.png` | 390×844 viewport and the open navigation dialog |
+
+## Known gaps / manual checks
+
+* No automated cross-browser run (only system Chrome); CSS uses Baseline features (`:has()`,
+  container queries, `color-scheme`, native `<dialog>`) supported by current Chrome, Firefox and
+  Safari 17.5+.
+* No automated pixel-diff/visual-regression baseline; screenshots are for documentation and are
+  eyeballed.
+* No load/performance benchmark; pages are server-rendered with 17 small API calls at most and
+  hashed immutable assets.
+* Clipboard copy is tested with Playwright clipboard permissions; without permission the JS falls
+  back to selecting the text and says "Clipboard unavailable", which is covered by the E2E
+  announcement regex but not by a separate no-permission test.

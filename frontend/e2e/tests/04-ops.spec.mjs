@@ -1,0 +1,309 @@
+// Change feed, write studio, jobs and API reference against the real backend.
+import { test, expect } from "@playwright/test";
+
+const K0 = "2024-01-15T10:30:00Z";
+const K20 = "2024-01-15T10:40:00Z";
+const q = (params) => new URLSearchParams(params).toString();
+const backend = process.env.E2E_BACKEND_URL || "http://127.0.0.1:18080";
+
+test.describe("change feed", () => {
+  test("canonical feed shows 20 events, cursor paging and the metrics caveat", async ({ page }) => {
+    const response = await page.goto(`/changes?${q({ since: "0", limit: "100" })}`);
+    expect(response.status()).toBe(200);
+    await expect(page.locator("h1")).toHaveText("Change feed");
+    await expect(page.locator(".badge").filter({ hasText: "next_since 8" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "count 20" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "latest commit_seq 8" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "20 event(s)" })).toBeVisible();
+    await expect(page.locator(".feed-item")).toHaveCount(20);
+    await expect(page.locator(".alert-info")).toContainText("Metrics are not in the change feed");
+    await expect(page.locator(".live-bar")).toContainText("Manual snapshot");
+
+    // Commit #5 closes api-7d9 and its incident edges in the same batch.
+    const commit5 = page.locator(".feed-item").filter({ hasText: "valid_from 2024-01-15 10:35:00 UTC" });
+    await expect(commit5).toHaveCount(4);
+    await expect(commit5.first()).toContainText("absent");
+
+    // Load newer advances the cursor to the end and shows the honest empty state.
+    await page.getByRole("link", { name: "Load newer" }).click();
+    await expect(page).toHaveURL(/since=8/);
+    await expect(page.locator(".feed-empty")).toContainText("No changes after commit_seq 8");
+    await expect(page.locator(".badge").filter({ hasText: "count 0" })).toBeVisible();
+
+    // Jump to latest uses health.commit_seq as the cursor.
+    await page.goto(`/changes?${q({ since: "0", limit: "100" })}`);
+    await page.getByRole("link", { name: "Jump to latest" }).click();
+    await expect(page).toHaveURL(/since=8/);
+    await expect(page.locator(".feed-empty")).toContainText("No changes after commit_seq 8");
+  });
+
+  test("a limit that cuts a commit raises the NC-011 pagination caveat", async ({ page }) => {
+    await page.goto(`/changes?${q({ since: "0", limit: "2" })}`);
+    await expect(page.locator(".badge").filter({ hasText: "count 2" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "next_since 1" })).toBeVisible();
+    await expect(page.locator(".alert-warn")).toContainText("Pagination caveat (NC-011)");
+    await expect(page.locator(".alert-warn")).toContainText("commit siblings can be dropped");
+    await expect(page.locator(".feed-item")).toHaveCount(2);
+    await page.getByRole("link", { name: "Retry with limit 100000" }).click();
+    await expect(page).toHaveURL(/limit=100000/);
+    await expect(page.locator(".feed-item")).toHaveCount(20);
+    await expect(page.locator(".alert-warn")).toHaveCount(0);
+  });
+
+  test("entity and relation events link to AS OF snapshots and relation metrics", async ({ page }) => {
+    await page.goto(`/changes?${q({ since: "0", limit: "100" })}`);
+    const firstEntity = page.locator(".feed-item").first();
+    await expect(firstEntity).toContainText("entity");
+    await expect(firstEntity.getByRole("link", { name: "AS OF valid_from" })).toHaveAttribute(
+      "href",
+      `/graph?mode=as-of&t=${encodeURIComponent(K0)}`,
+    );
+    const firstRelation = page.locator(".feed-item").filter({ hasText: "id 1" }).filter({ hasText: "relation" }).first();
+    await expect(firstRelation.getByRole("link", { name: "Metrics #1" })).toHaveAttribute("href", /\/metrics\?id=1/);
+    await firstRelation.getByRole("link", { name: "Metrics #1" }).click();
+    await expect(page.locator("h1")).toHaveText("Relation metrics");
+    await expect(page).toHaveURL(/\/metrics\?id=1/);
+  });
+
+  test("follow mode is URL state with a clear stop control", async ({ page }) => {
+    await page.goto(`/changes?${q({ since: "0", limit: "100" })}`);
+    await page.getByRole("link", { name: "Follow mode" }).click();
+    await expect(page).toHaveURL(/follow=1/);
+    await expect(page.locator(".live-bar")).toContainText("Follow cursor active");
+    await expect(page.locator(".form-note").filter({ hasText: "automatic background polling" })).toContainText("automatic background polling is not enabled in this build");
+    await page.getByRole("link", { name: "Stop following" }).click();
+    await expect(page).not.toHaveURL(/follow=1/);
+    await expect(page.locator(".live-bar")).toContainText("Manual snapshot");
+  });
+});
+
+test.describe("write studio", () => {
+  test("renders tabs, sample payload and write semantics", async ({ page }) => {
+    const response = await page.goto("/write");
+    expect(response.status()).toBe(200);
+    await expect(page.locator("h1")).toHaveText("Write studio");
+    await expect(page.locator(".tab")).toHaveCount(3);
+    const editor = page.locator("#write-payload");
+    await expect(editor).toBeVisible();
+    await expect(editor).toHaveValue(/docker:\/\/api-7d9/);
+    await expect(page.locator("main")).toContainText("POST /v1/entities");
+    await expect(page.locator("main")).toContainText("Graph writes are not idempotent");
+    await expect(page.locator("main")).toContainText("Metrics ACK is buffered, not durable");
+    await expect(page.getByRole("button", { name: "Send entities batch" })).toBeVisible();
+
+    // Sample payload disclosure + copy button.
+    await page.locator("details.sample-details summary").click();
+    await expect(page.locator("details.sample-details .code-block pre")).toBeVisible();
+    await expect(page.locator("details.sample-details .copy-button")).toBeVisible();
+
+    // Tabs switch the form and endpoint without a page reload.
+    await page.getByRole("link", { name: /Relations/ }).click();
+    await expect(page.locator("h1")).toHaveText("Write studio");
+    await expect(page.locator("#write-payload")).toHaveValue(/"relations"/);
+    await expect(page.getByRole("button", { name: "Send relations batch" })).toBeVisible();
+
+    await page.getByRole("link", { name: /Metrics/ }).click();
+    await expect(page.locator("#write-payload")).toHaveValue(/"series"/);
+    await expect(page.getByRole("button", { name: "Send metrics batch" })).toBeVisible();
+  });
+
+  test("invalid JSON returns 400 and keeps the draft", async ({ page }) => {
+    await page.goto("/write");
+    await page.locator("#write-payload").fill("{not json");
+    const [response] = await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith("/write") && res.request().method() === "POST"),
+      page.getByRole("button", { name: "Send entities batch" }).click(),
+    ]);
+    expect(response.status()).toBe(400);
+    await expect(page.locator(".alert-error")).toContainText("Invalid JSON payload");
+    await expect(page.locator(".alert-error")).toContainText("Nothing was sent to the backend");
+    await expect(page.locator("#write-payload")).toHaveValue("{not json");
+  });
+
+  test("entity batch commits, shows a flash, and is visible in overview + backend", async ({ page, request }) => {
+    await page.goto("/write");
+    const payload = JSON.stringify({
+      entities: [
+        {
+          kind: "container",
+          key: "e2e-entity-1",
+          valid_from: "2024-01-15T11:00:00Z",
+          props: { pod: "e2e", namespace: "prod" },
+          observed_at: "2024-01-15T11:00:00Z",
+        },
+      ],
+    });
+    await page.locator("#write-payload").fill(payload);
+    await page.getByRole("button", { name: "Send entities batch" }).click();
+    await expect(page).toHaveURL(/saved=entities/);
+    await expect(page).toHaveURL(/commit=9/);
+    const alert = page.locator(".alert-ok");
+    await expect(alert).toContainText("Entities batch accepted");
+    await expect(alert).toContainText("commit_seq 9");
+    await expect(alert).toContainText("accepted 1");
+    await expect(alert).toContainText("new_entities 1");
+
+    const history = await request.get(`${backend}/v1/entities/container/e2e-entity-1/history?from=0&to=9999999999999999`);
+    expect(history.status()).toBe(200);
+    expect(await history.text()).toContain("e2e-entity-1");
+
+    // Overview reflects the new entity and the change feed gained a commit.
+    await page.goto("/");
+    await expect(page.locator(".stat-card").filter({ hasText: "Entities" })).toContainText("6");
+    await page.goto(`/changes?${q({ since: "0", limit: "100" })}`);
+    await expect(page.locator(".badge").filter({ hasText: "count 21" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "next_since 9" })).toBeVisible();
+  });
+
+  test("relation and metrics batches write through and appear in the API", async ({ page, request }) => {
+    // Relation write: cache-1 -> api-8c1 queries.
+    await page.goto("/write?tab=relations");
+    const relation = JSON.stringify({
+      relations: [
+        {
+          src: { kind: "container", key: "docker://cache-1" },
+          dst: { kind: "container", key: "docker://api-8c1" },
+          type: "queries",
+          valid_from: "2024-01-15T11:00:00Z",
+          props: { protocol: "TCP" },
+          observed_at: "2024-01-15T11:00:00Z",
+        },
+      ],
+    });
+    await page.locator("#write-payload").fill(relation);
+    await page.getByRole("button", { name: "Send relations batch" }).click();
+    await expect(page).toHaveURL(/saved=relations/);
+    await expect(page.locator(".alert-ok")).toContainText("Relations batch accepted");
+    await expect(page.locator(".alert-ok")).toContainText("commit_seq 10");
+    await expect(page.locator(".alert-ok")).toContainText("new_relations 1");
+
+    const asOf = await request.get(`${backend}/v1/graph/as-of?t=2024-01-15T11%3A00%3A00Z`);
+    expect(asOf.status()).toBe(200);
+    const graph = await asOf.json();
+    expect(graph.edges.some((edge) => edge.type === "queries")).toBe(true);
+
+    // Metrics write: a single columnar sample on edge #1 at 11:00:00.
+    await page.goto("/write?tab=metrics");
+    const metrics = JSON.stringify({
+      series: [
+        {
+          src: { kind: "container", key: "docker://api-7d9" },
+          dst: { kind: "container", key: "docker://db-1" },
+          type: "calls",
+          start: "2024-01-15T11:00:00Z",
+          step_us: 30000000,
+          metrics: { rps: [999], latency_p99: [9.5], error_count: [1] },
+        },
+      ],
+    });
+    await page.locator("#write-payload").fill(metrics);
+    await page.getByRole("button", { name: "Send metrics batch" }).click();
+    await expect(page).toHaveURL(/saved=metrics/);
+    await expect(page.locator(".alert-ok")).toContainText("Metrics batch accepted (buffered)");
+    await expect(page.locator(".alert-ok")).toContainText("accepted 3 point values");
+    await expect(page.locator(".alert-ok")).toContainText("skipped_unknown_relations 0");
+
+    // The buffered sample is immediately readable through the metrics endpoint.
+    await page.goto(
+      `/metrics?${q({ id: "1", name: "rps", from: "2024-01-15T11:00:00Z", to: "2024-01-15T11:00:30Z" })}`,
+    );
+    await expect(page.locator("main")).toContainText("999");
+    await expect(page.getByRole("region", { name: "Data table" }).locator("tbody tr")).toHaveCount(1);
+  });
+
+  test("the seed action re-runs the canonical scenario and reports success", async ({ page, request }) => {
+    await page.goto("/write");
+    await page.getByRole("button", { name: "Seed canonical demo scenario" }).click();
+    await expect(page).toHaveURL(/seeded=1/);
+    await expect(page.locator(".alert-ok")).toContainText("Demo scenario written");
+    // Seeding appends eight more graph commits on top of prior writes.
+    const health = await (await request.get(`${backend}/v1/health`)).json();
+    expect(health.commit_seq).toBeGreaterThanOrEqual(17);
+  });
+});
+
+test.describe("jobs and workers", () => {
+  test("lists four scheduled jobs and runs metrics.flush synchronously", async ({ page }) => {
+    const response = await page.goto("/jobs");
+    expect(response.status()).toBe(200);
+    await expect(page.locator("h1")).toHaveText("Jobs & workers");
+    await expect(page.locator(".job-card")).toHaveCount(4);
+    for (const name of ["metrics.flush", "graph.checkpoint", "catalog.persist", "retention.gc"]) {
+      await expect(page.locator(".job-card").filter({ hasText: name }).first()).toBeVisible();
+    }
+    await expect(page.locator(".job-card").filter({ hasText: "metrics.flush" }).first()).toContainText("10 s");
+    const runsBefore = await page.locator(".run-item").count();
+    expect(runsBefore).toBeGreaterThan(0);
+
+    await page.getByRole("button", { name: "Run now: metrics.flush" }).click();
+    await expect(page).toHaveURL(/ran=metrics\.flush/);
+    await expect(page).toHaveURL(/status=succeeded/);
+    await expect(page.locator(".alert-ok")).toContainText("Manual run succeeded");
+    await expect(page.locator(".alert-ok")).toContainText("metrics.flush");
+    await expect(page.locator(".alert-warn").filter({ hasText: "timed out" })).toHaveCount(0);
+
+    // The manual run appears in the recent-runs list. Scheduled runs for the
+    // same job can interleave every 10 seconds, so match by trigger rather
+    // than assuming the manual run is the very first row.
+    await expect(page.locator(".run-item").filter({ hasText: "metrics.flush" }).first()).toBeVisible();
+    const manualRun = page.locator(".run-item").filter({ hasText: "manual" }).first();
+    await expect(manualRun).toBeVisible();
+    await expect(manualRun).toContainText("metrics.flush");
+    await expect(manualRun).toContainText("succeeded");
+    const runsAfter = await page.locator(".run-item").count();
+    expect(runsAfter).toBeGreaterThanOrEqual(Math.min(runsBefore, 20));
+  });
+
+  test("the run page can be reloaded without re-submitting (PRG)", async ({ page }) => {
+    await page.goto("/jobs");
+    await page.getByRole("button", { name: "Run now: catalog.persist" }).click();
+    await expect(page).toHaveURL(/ran=catalog\.persist/);
+    const status = new URL(page.url()).searchParams.get("status");
+    expect(status).toBe("succeeded");
+    await page.reload();
+    await expect(page.locator(".alert-ok")).toContainText("Manual run succeeded");
+    await expect(page.locator(".alert-ok")).toContainText("catalog.persist");
+  });
+});
+
+test.describe("API reference", () => {
+  test("shows capabilities, 17 endpoints, Swagger/OpenAPI links and caveats", async ({ page }) => {
+    const response = await page.goto("/api");
+    expect(response.status()).toBe(200);
+    await expect(page.locator("h1")).toHaveText("API reference");
+    await expect(page.locator("main")).toContainText("Backend connection");
+    await expect(page.locator("main")).toContainText("Capabilities");
+    await expect(page.locator("main")).toContainText("microseconds_since_epoch");
+    await expect(page.locator("main")).toContainText("Bitemporal");
+    await expect(page.locator("main")).toContainText("half_open");
+    await expect(page.locator("main")).toContainText("Design notes and known caveats");
+    await expect(page.locator("main")).toContainText("NC-009");
+    await expect(page.locator("main")).toContainText("NC-010");
+    await expect(page.locator("main")).toContainText("NC-011");
+    await expect(page.locator("main")).toContainText("retention.gc");
+    await expect(page.locator("main")).toContainText("NC_RETENTION_DAYS=0");
+
+    const swagger = page.getByRole("link", { name: /Open Swagger UI/ });
+    await expect(swagger).toHaveAttribute("href", `${backend}/swagger`);
+    const openapi = page.getByRole("link", { name: /Open OpenAPI JSON/ });
+    await expect(openapi).toHaveAttribute("href", `${backend}/api-doc/openapi.json`);
+
+    const table = page.getByRole("region", { name: "Endpoint reference table" });
+    await expect(table.locator("tbody tr")).toHaveCount(17);
+    await expect(table.locator("tbody")).toContainText("/v1/graph/as-of");
+    await expect(table.locator("tbody")).toContainText("/v1/query/traverse");
+    await expect(table.locator("tbody")).toContainText("/v1/entities/{kind}/{key}/history");
+    await expect(table.locator("tbody")).toContainText("/v1/changes");
+  });
+
+  test("copy buttons copy the OpenAPI URL and announce the result", async ({ page, context }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.goto("/api");
+    const copy = page.locator(".copy-button").first();
+    await expect(copy).toBeVisible();
+    await copy.click();
+    await expect(page.locator("#status-announcer")).toContainText(/Copied to clipboard|Clipboard unavailable/);
+    const text = await page.evaluate(() => navigator.clipboard.readText());
+    expect(text).toContain("/api-doc/openapi.json");
+  });
+});

@@ -1,0 +1,66 @@
+{
+  "entities": [
+    {
+      "kind": "container",
+      "key": "docker://api-7d9",
+      "valid_from": 1705314600000000,
+      "props": {
+        "pod": "api-7d9f",
+        "namespace": "prod",
+        "node": "k8s-03",
+        "image": "registry/api:1.4.2"
+      },
+      "observed_at": 1705314600000000
+    },
+    {
+      "kind": "container",
+      "key": "docker://api-8c1",
+      "valid_from": 1705314600000000,
+      "props": {
+        "pod": "api-8c1a",
+        "namespace": "prod",
+        "node": "k8s-04",
+        "image": "registry/api:1.4.2",
+        "phase": "Pending"
+      },
+      "observed_at": 1705314600000000
+    },
+    {
+      "kind": "container",
+      "key": "docker://db-1",
+      "valid_from": 1705314600000000,
+      "props": {
+        "pod": "db-1",
+        "namespace": "prod",
+        "node": "k8s-07",
+        "image": "registry/db:15.2",
+        "role": "primary"
+      },
+      "observed_at": 1705314600000000
+    },
+    {
+      "kind": "container",
+      "key": "docker://cache-1",
+      "valid_from": 1705314600000000,
+      "props": {
+        "pod": "cache-1",
+        "namespace": "prod",
+        "node": "k8s-02",
+        "image": "registry/cache:7.0",
+        "role": "replica"
+      },
+      "observed_at": 1705314600000000
+    },
+    {
+      "kind": "service",
+      "key": "checkout",
+      "valid_from": 1705314600000000,
+      "props": {
+        "namespace": "prod",
+        "owner": "payments",
+        "tier": "critical"
+      },
+      "observed_at": 1705314600000000
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "series": [
+    {
+      "src": {
+        "kind": "service",
+        "key": "checkout"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://api-8c1"
+      },
+      "type": "routes_to",
+      "start": 1705315080000000,
+      "step_us": 30000000,
+      "metrics": {
+        "rps": [
+          50,
+          80,
+          110,
+          140
+        ],
+        "latency_p99": [
+          3.0,
+          3.5,
+          4.0,
+          4.5
+        ],
+        "error_count": [
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    }
+  ]
+}

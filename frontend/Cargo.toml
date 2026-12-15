@@ -1,0 +1,32 @@
+[workspace]
+
+[package]
+name = "netchronicle-console"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+description = "Topcoat frontend console for the NetChronicle temporal property graph database"
+license = "Apache-2.0"
+
+[dependencies]
+topcoat = "=0.12.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+# Asset bundling lives in tools/bundle (separate workspace) so the console does
+# not compile ureq/rustls; see scripts/bundle.sh.
+
+[dev-dependencies]
+http = "1"
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4

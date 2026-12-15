@@ -1,0 +1,12 @@
+{
+  "entities": [
+    {
+      "kind": "container",
+      "key": "docker://api-7d9",
+      "valid_from": 1705314900000000,
+      "props": null,
+      "observed_at": 1705314900000000,
+      "op": "delete"
+    }
+  ]
+}

@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Start/stop a local NetChronicle backend + console frontend stack for
+# development, smoke tests and Playwright e2e.
+#
+#   scripts/stack.sh up      # build if needed, seed, start both servers
+#   scripts/stack.sh down    # stop both servers and clean runtime state
+#   scripts/stack.sh status  # show URLs, PIDs and logs
+#
+# Environment overrides:
+#   NC_BACKEND_PORT  backend port (default: pick a free port)
+#   PORT             frontend port (default: pick a free port)
+#   NC_RUN_DIR       runtime directory (default /tmp/netchronicle-console-run)
+#   NC_BACKEND_BIN   backend binary (default <repo>/target/release/netchronicle,
+#                    falling back to target/debug/netchronicle)
+#   NC_SKIP_SEED=1   do not seed the canonical scenario after startup
+#   NC_SKIP_BUILD=1  reuse the existing frontend build and asset bundle
+#   NC_KEEP_DATA=1   keep the data directory across `down`
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+FRONTEND_DIR="$(pwd)"
+ROOT_DIR="$(cd .. && pwd)"
+RUN_DIR="${NC_RUN_DIR:-/tmp/netchronicle-console-run}"
+PID_DIR="$RUN_DIR"
+ENV_FILE="$RUN_DIR/env.sh"
+
+find_free_port() {
+  python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+}
+
+resolve_backend_bin() {
+  if [[ -n "${NC_BACKEND_BIN:-}" ]]; then
+    echo "$NC_BACKEND_BIN"
+  elif [[ -x "$ROOT_DIR/target/release/netchronicle" ]]; then
+    echo "$ROOT_DIR/target/release/netchronicle"
+  elif [[ -x "$ROOT_DIR/target/debug/netchronicle" ]]; then
+    echo "$ROOT_DIR/target/debug/netchronicle"
+  else
+    echo ""
+  fi
+}
+
+pid_alive() {
+  [[ -f "$1" ]] && kill -0 "$(cat "$1")" 2>/dev/null
+}
+
+cmd_up() {
+  mkdir -p "$RUN_DIR"
+  if pid_alive "$RUN_DIR/backend.pid" && pid_alive "$RUN_DIR/frontend.pid"; then
+    echo "stack already running:"
+    cmd_status
+    return 0
+  fi
+  # Clean up any half-started stack first.
+  cmd_down >/dev/null 2>&1 || true
+  mkdir -p "$RUN_DIR"
+
+  local backend_bin
+  backend_bin="$(resolve_backend_bin)"
+  if [[ -z "$backend_bin" ]]; then
+    echo "building NetChronicle backend (release)..."
+    (cd "$ROOT_DIR" && cargo build --release --bin netchronicle)
+    backend_bin="$ROOT_DIR/target/release/netchronicle"
+  fi
+
+  local backend_port="${NC_BACKEND_PORT:-$(find_free_port)}"
+  local frontend_port="${PORT:-$(find_free_port)}"
+  local data_dir="$RUN_DIR/data"
+  if [[ "${NC_SKIP_SEED:-0}" != "1" || "${NC_KEEP_DATA:-0}" != "1" ]]; then
+    rm -rf "$data_dir"
+  fi
+  mkdir -p "$data_dir"
+
+  # Run the backend from the repo root; NC_RETENTION_DAYS=0 keeps the fixed
+  # 2024 scenario's metric segments alive under workers.
+  (
+    cd "$ROOT_DIR"
+    NC_RETENTION_DAYS=0 nohup "$backend_bin" serve --data-dir "$data_dir" \
+      --bind "127.0.0.1:$backend_port" > "$RUN_DIR/backend.log" 2>&1 &
+    echo $! > "$RUN_DIR/backend.pid"
+  )
+  local ready=0
+  for _ in $(seq 1 100); do
+    if curl -sf "http://127.0.0.1:$backend_port/v1/health" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "$ready" != "1" ]]; then
+    echo "backend did not become ready; see $RUN_DIR/backend.log" >&2
+    tail -20 "$RUN_DIR/backend.log" >&2 || true
+    exit 1
+  fi
+
+  if [[ "${NC_SKIP_SEED:-0}" != "1" ]]; then
+    python3 "$FRONTEND_DIR/scripts/seed-canonical.py" \
+      --base "http://127.0.0.1:$backend_port" --verify > "$RUN_DIR/seed.log" 2>&1 || {
+        echo "seeding failed; see $RUN_DIR/seed.log" >&2
+        tail -20 "$RUN_DIR/seed.log" >&2 || true
+        exit 1
+      }
+  fi
+
+  if [[ "${NC_SKIP_BUILD:-0}" != "1" ]]; then
+    "$FRONTEND_DIR/scripts/bundle.sh" > "$RUN_DIR/build.log" 2>&1 || {
+      echo "frontend build failed; see $RUN_DIR/build.log" >&2
+      tail -30 "$RUN_DIR/build.log" >&2 || true
+      exit 1
+    }
+  fi
+
+  (
+    cd "$FRONTEND_DIR"
+    HOST=127.0.0.1 PORT="$frontend_port" NC_API_URL="http://127.0.0.1:$backend_port" \
+      nohup ./target/debug/netchronicle-console > "$RUN_DIR/frontend.log" 2>&1 &
+    echo $! > "$RUN_DIR/frontend.pid"
+  )
+  ready=0
+  for _ in $(seq 1 100); do
+    if curl -sf "http://127.0.0.1:$frontend_port/" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "$ready" != "1" ]]; then
+    echo "frontend did not become ready; see $RUN_DIR/frontend.log" >&2
+    tail -20 "$RUN_DIR/frontend.log" >&2 || true
+    exit 1
+  fi
+
+  cat > "$ENV_FILE" <<EOF
+export NC_RUN_DIR="$RUN_DIR"
+export NC_BACKEND_PORT="$backend_port"
+export NC_FRONTEND_PORT="$frontend_port"
+export NC_BACKEND_URL="http://127.0.0.1:$backend_port"
+export NC_FRONTEND_URL="http://127.0.0.1:$frontend_port"
+export E2E_BASE_URL="http://127.0.0.1:$frontend_port"
+export E2E_BACKEND_URL="http://127.0.0.1:$backend_port"
+EOF
+  echo "stack is up:"
+  cmd_status
+}
+
+cmd_down() {
+  local stopped=0
+  for name in frontend backend; do
+    local pid_file="$PID_DIR/$name.pid"
+    if [[ -f "$pid_file" ]]; then
+      local pid
+      pid="$(cat "$pid_file")"
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+        for _ in $(seq 1 50); do
+          kill -0 "$pid" 2>/dev/null || break
+          sleep 0.1
+        done
+        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+        stopped=1
+      fi
+      rm -f "$pid_file"
+    fi
+  done
+  rm -f "$ENV_FILE"
+  if [[ "${NC_KEEP_DATA:-0}" != "1" ]]; then
+    rm -rf "$RUN_DIR/data"
+  fi
+  if [[ "$stopped" == "1" ]]; then
+    echo "stack stopped"
+  else
+    echo "stack was not running"
+  fi
+}
+
+cmd_status() {
+  local backend_port="" frontend_port=""
+  if [[ -f "$ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    backend_port="${NC_BACKEND_PORT:-}"
+    frontend_port="${NC_FRONTEND_PORT:-}"
+  fi
+  if pid_alive "$RUN_DIR/backend.pid"; then
+    echo "  backend : http://127.0.0.1:${backend_port:-?} (pid $(cat "$RUN_DIR/backend.pid"), log $RUN_DIR/backend.log)"
+  else
+    echo "  backend : stopped"
+  fi
+  if pid_alive "$RUN_DIR/frontend.pid"; then
+    echo "  frontend: http://127.0.0.1:${frontend_port:-?} (pid $(cat "$RUN_DIR/frontend.pid"), log $RUN_DIR/frontend.log)"
+  else
+    echo "  frontend: stopped"
+  fi
+  echo "  run dir : $RUN_DIR"
+}
+
+case "${1:-}" in
+  up) cmd_up ;;
+  down) cmd_down ;;
+  status) cmd_status ;;
+  env)
+    if [[ -f "$ENV_FILE" ]]; then
+      cat "$ENV_FILE"
+    else
+      echo "stack is not running (no $ENV_FILE)" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "usage: scripts/stack.sh {up|down|status|env}" >&2
+    exit 2
+    ;;
+esac

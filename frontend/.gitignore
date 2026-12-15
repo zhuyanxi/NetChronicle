@@ -1,0 +1,19 @@
+# Rust build artifacts (console crate, bundler helper) and the Topcoat asset bundle
+**/target/
+**/*.rs.bk
+
+# Playwright / browser-test artifacts
+/e2e/node_modules/
+/e2e/test-results/
+/e2e/playwright-report/
+/e2e/.playwright/
+/e2e/screenshots/
+/test-results/
+/playwright-report/
+
+# Local runtime state
+/.env
+*.log
+*.pid
+*.tmp
+.DS_Store

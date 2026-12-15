@@ -1,0 +1,22 @@
+{
+  "relations": [
+    {
+      "src": {
+        "kind": "service",
+        "key": "checkout"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://api-8c1"
+      },
+      "type": "routes_to",
+      "valid_from": 1705315080000000,
+      "props": {
+        "scheme": "http",
+        "weight": 100,
+        "failover": true
+      },
+      "observed_at": 1705315080000000
+    }
+  ]
+}

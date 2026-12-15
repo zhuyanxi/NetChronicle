@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "nc-bundle-assets"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+topcoat-asset = { version = "=0.12.1", features = ["bundler"] }

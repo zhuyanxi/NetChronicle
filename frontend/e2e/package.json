@@ -1,0 +1,15 @@
+{
+  "name": "netchronicle-console-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Playwright browser tests for the NetChronicle Console",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test --config playwright.config.mjs",
+    "test:smoke": "playwright test --config playwright.config.mjs smoke.spec.mjs",
+    "screenshots": "playwright test --config playwright.config.mjs screenshots.spec.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0"
+  }
+}

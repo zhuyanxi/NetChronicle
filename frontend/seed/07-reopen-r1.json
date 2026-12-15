@@ -1,0 +1,22 @@
+{
+  "relations": [
+    {
+      "src": {
+        "kind": "container",
+        "key": "docker://api-7d9"
+      },
+      "dst": {
+        "kind": "container",
+        "key": "docker://db-1"
+      },
+      "type": "calls",
+      "valid_from": 1705315050000000,
+      "props": {
+        "protocol": "TCP",
+        "port": 5432,
+        "gen": 2
+      },
+      "observed_at": 1705315050000000
+    }
+  ]
+}

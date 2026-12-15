@@ -1,0 +1,18 @@
+{
+  "entities": [
+    {
+      "kind": "container",
+      "key": "docker://api-8c1",
+      "valid_from": 1705314780000000,
+      "props": {
+        "pod": "api-8c1a",
+        "namespace": "prod",
+        "node": "k8s-04",
+        "image": "registry/api:1.4.2",
+        "phase": "Running",
+        "restarts": 2
+      },
+      "observed_at": 1705314780000000
+    }
+  ]
+}

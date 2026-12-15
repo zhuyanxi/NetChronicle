@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""HTTP smoke checks for the NetChronicle Console against a running stack.
+
+Reads E2E_BASE_URL / E2E_BACKEND_URL from the environment (or --base / --backend)
+and verifies that every console page renders against the seeded canonical
+scenario, that the write and job flows work end-to-end through the frontend,
+and that the theme cookie and error handling behave.
+
+Stdlib only. Exits non-zero on the first failure.
+"""
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+FAILURES = []
+CHECKS = 0
+
+
+def request(base, path, method="GET", body=None, headers=None):
+    url = base.rstrip("/") + path
+    data = None
+    hdrs = {"accept": "text/html,application/json"}
+    if headers:
+        hdrs.update(headers)
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            data = json.dumps(body).encode()
+            hdrs.setdefault("content-type", "application/json")
+        else:
+            data = body.encode()
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, dict(resp.headers), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as error:
+        return error.code, dict(error.headers), error.read().decode("utf-8", "replace")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def request_no_redirect(base, path, body=None, headers=None):
+    opener = urllib.request.build_opener(NoRedirect)
+    url = base.rstrip("/") + path
+    data = body.encode() if body is not None else None
+    hdrs = {"accept": "text/html"}
+    if headers:
+        hdrs.update(headers)
+    if body is not None:
+        hdrs.setdefault("content-type", "application/x-www-form-urlencoded")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
+    try:
+        with opener.open(req, timeout=20) as resp:
+            return resp.status, dict(resp.headers), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as error:
+        return error.code, dict(error.headers), error.read().decode("utf-8", "replace")
+
+
+def text_of(body):
+    """Tag-stripped, whitespace-collapsed text for prose assertions."""
+    body = re.sub(r"<script.*?</script>|<style.*?</style>", " ", body, flags=re.S)
+    body = re.sub(r"<[^>]+>", " ", body)
+    return re.sub(r"\s+", " ", html.unescape(body))
+
+
+def has(body, needle):
+    return needle in body or needle in text_of(body)
+
+
+def check(name, condition, detail=""):
+    global CHECKS
+    CHECKS += 1
+    if condition:
+        print(f"  ok   {name}")
+    else:
+        print(f"  FAIL {name}: {detail}")
+        FAILURES.append(f"{name}: {detail}")
+
+
+def page_check(base, path, needles, status=200, name=None):
+    code, headers, body = request(base, path)
+    label = name or f"GET {path}"
+    check(f"{label} -> {status}", code == status, f"got {code}")
+    check(f"{label} is HTML", headers.get("content-type", "").startswith("text/html"), headers.get("content-type", ""))
+    for needle in needles:
+        check(f"{label} contains {needle!r}", has(body, needle), f"body length {len(body)}")
+    return body
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base", default=os.environ.get("E2E_BASE_URL", "http://127.0.0.1:3099"))
+    parser.add_argument("--backend", default=os.environ.get("E2E_BACKEND_URL", "http://127.0.0.1:18080"))
+    args = parser.parse_args()
+    base = args.base
+    backend = args.backend
+    print(f"smoke: frontend={base} backend={backend}")
+
+    # 1. Every page renders meaningful content for the seeded scenario.
+    page_check(base, "/", [
+        "Operations overview", "Demo timeline shortcuts", "Before the failure",
+        "While api-7d9 is gone", "After restart and failover", "Metric series",
+        "Engine ok", "metrics.flush",
+    ])
+    page_check(base, "/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&metrics=1&mfrom=2024-01-15T10%3A30%3A00Z&mto=2024-01-15T10%3A40%3A00Z", [
+        "Graph explorer", "AS OF 2024-01-15 10:32:30 UTC", "5 nodes · 6 edges",
+        "graph-svg", "Nodes at this instant", "Relations at this instant", "rps.avg",
+    ])
+    page_check(base, "/graph?mode=during&from=2024-01-15T10%3A30%3A00Z&to=2024-01-15T10%3A40%3A00Z", [
+        "DURING [2024-01-15 10:30:00 UTC", "5 nodes · 7 edges", "earliest overlapping version",
+    ])
+    page_check(base, "/graph?mode=diff&t1=2024-01-15T10%3A32%3A30Z&t2=2024-01-15T10%3A38%3A30Z", [
+        "DIFF 2024-01-15 10:32:30 UTC", "2 nodes changed", "2 edges removed",
+        "Node changes", "Relation changes", "Reverse diff",
+    ])
+    page_check(base, "/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&limit=0", [
+        "Check the query fields", "limit must be at least 1",
+    ], status=400, name="GET /graph invalid limit")
+    page_check(base, "/graph?mode=as-of&t=not-a-time", [
+        "cannot parse timestamp", "Retry",
+    ], status=400, name="GET /graph invalid time")
+
+    page_check(base, "/traverse?start=container%3Adocker%3A%2F%2Fapi-7d9&at=2024-01-15T10%3A34%3A00Z&wfrom=2024-01-15T10%3A30%3A00Z&wto=2024-01-15T10%3A35%3A00Z&max_depth=2&direction=out&rel_types=calls&metric=rps&agg=avg&op=%3E%3D&value=180", [
+        "Traverse", "Metric predicate: rps avg >= 180", "2 nodes", "1 edges",
+        "docker://api-7d9", "docker://cache-1", "Visited nodes", "Traversed edges",
+    ], name="GET /traverse (scenario T2)")
+
+    page_check(base, "/path?src=container%3Adocker%3A%2F%2Fapi-7d9&dst=container%3Adocker%3A%2F%2Fdb-1&at=2024-01-15T10%3A32%3A30Z&wfrom=2024-01-15T10%3A30%3A00Z&wto=2024-01-15T10%3A35%3A00Z&max_depth=8&direction=out&weight=metric&metric=latency_p99&agg=avg", [
+        "Path finder", "8.675", "cache-1",
+    ], name="GET /path (scenario P2)")
+
+    page_check(base, "/path?src=container%3Adocker%3A%2F%2Fapi-7d9&dst=container%3Adocker%3A%2F%2Fdb-1&at=2024-01-15T10%3A36%3A00Z", [
+        "Path finder", "No route found", "no route found", "api-7d9",
+    ], name="GET /path (no route at K12)")
+
+    page_check(base, "/history?kind=container&key=docker%3A%2F%2Fapi-7d9&from=1705314600000000&to=1705315200000000", [
+        "Entity history", "docker://api-7d9", "present", "absent", "restarted",
+    ], name="GET /history api-7d9")
+
+    page_check(base, "/metrics?id=1&name=rps&from=1705314600000000&to=1705315200000000&names=rps%2Clatency_p99%2Cerror_count&src=container%3Adocker%3A%2F%2Fapi-7d9&dst=container%3Adocker%3A%2F%2Fdb-1&type=calls", [
+        "Relation metrics", "avg", "215", "chart-svg", "Data table", "docker://api-7d9",
+    ], name="GET /metrics R1 rps")
+
+    page_check(base, "/metrics?id=1&name=rps&from=1705314600000000&to=1705315200000000&step=60000000", [
+        "Relation metrics", "step", "215", "10 rows",
+    ], name="GET /metrics R1 rps step=60s")
+
+    page_check(base, "/changes?since=0&limit=100", [
+        "Change feed", "next_since 8", "count 20", "entity", "relation", "20 event(s)",
+    ], name="GET /changes")
+
+    page_check(base, "/jobs", [
+        "Jobs & workers", "metrics.flush", "graph.checkpoint", "catalog.persist", "retention.gc",
+        "Run now",
+    ], name="GET /jobs")
+
+    page_check(base, "/write", [
+        "Write studio", "Seed canonical demo scenario", "POST /v1/entities", "json-editor",
+        "docker://api-7d9",
+    ], name="GET /write")
+
+    page_check(base, "/api", [
+        "API reference", "Capabilities", "Swagger", "OpenAPI", "/v1/query/traverse",
+        "Endpoint reference", "17 endpoints",
+    ], name="GET /api")
+
+    page_check(base, "/does-not-exist", [
+        "This page is not in the chronicle", "app-shell",
+    ], status=404, name="GET unknown route")
+
+    # 2. Static assets are hashed and served.
+    code, headers, home = request(base, "/")
+    for needle, ctype in [('<link rel="stylesheet" href="', "text/css"), ('<script src="', "text/javascript")]:
+        start = home.find(needle) + len(needle)
+        url = home[start:home.find('"', start)]
+        code, hdrs, _ = request(base, url.replace(base, ""))
+        check(f"asset {url} served", code == 200 and hdrs.get("content-type") == ctype, f"{code} {hdrs.get('content-type')}")
+        check(f"asset {url} immutable", "immutable" in hdrs.get("cache-control", ""), hdrs.get("cache-control", ""))
+
+    # 3. Theme POST sets a cookie and 303-redirects.
+    code, headers, _ = request_no_redirect(base, "/theme", "theme=dark&return_to=%2Fgraph")
+    check("POST /theme -> 303", code == 303, f"got {code}")
+    check("POST /theme sets theme=dark cookie", "theme=dark" in headers.get("set-cookie", ""), headers.get("set-cookie", ""))
+    check("POST /theme redirects back", headers.get("location") == "/graph", headers.get("location", ""))
+    code, _, dark = request(base, "/", headers={"cookie": "theme=dark"})
+    check("dark theme rendered from cookie", 'data-theme="dark"' in dark, "missing data-theme")
+
+    # 4. Write studio: submit an entity batch, then verify it through the API.
+    run_tag = "smoke-" + os.environ.get("NC_SMOKE_TAG", "1")
+    payload = json.dumps({"entities": [{"kind": "container", "key": run_tag, "valid_from": "2024-01-15T11:00:00Z", "props": {"pod": "smoke", "namespace": "prod"}}]})
+    form = urllib.parse.urlencode({"action": "entities", "tab": "entities", "payload": payload})
+    code, headers, _ = request_no_redirect(base, "/write", form)
+    check("POST /write entities -> 303", code == 303, f"got {code}: {headers}")
+    location = headers.get("location", "")
+    check("POST /write redirects with saved summary", "saved=entities" in location and "commit=" in location, location)
+    code, _, done = request(base, location)
+    check("write result flash rendered", code == 200 and "accepted" in done.lower(), f"{code}")
+    code, _, body = request(backend, f"/v1/entities/container/{run_tag}/history?from=0&to=9999999999999999")
+    check("written entity persisted in backend", code == 200 and run_tag in body, f"{code} {body[:200]}")
+
+    # Invalid JSON is rejected with a styled 400 and the draft is preserved.
+    bad = urllib.parse.urlencode({"action": "entities", "tab": "entities", "payload": "{not json"})
+    code, _, body = request_no_redirect(base, "/write", bad)
+    check("POST /write invalid JSON -> 400", code == 400, f"got {code}")
+    check("invalid JSON error is rendered", "JSON" in body or "json" in body, body[:300])
+    check("draft payload preserved on error", "{not json" in body, "draft missing")
+
+    # 5. Jobs: run metrics.flush through the console and see the flash + run row.
+    code, headers, _ = request_no_redirect(base, "/jobs", "job=metrics.flush")
+    check("POST /jobs run -> 303", code == 303, f"got {code}")
+    location = headers.get("location", "")
+    check("POST /jobs redirects with run status", "ran=metrics.flush" in location, location)
+    code, _, jobs_page = request(base, location)
+    check("job run flash rendered", code == 200 and ("succeeded" in jobs_page or "queued" in jobs_page), f"{code}")
+
+    # 6. Backend is healthy and seeded as expected.
+    code, _, health = request(backend, "/v1/health")
+    health_json = json.loads(health)
+    check("backend health ok", code == 200 and health_json["status"] == "ok", health[:200])
+    code, _, stats = request(backend, "/v1/stats")
+    stats_json = json.loads(stats)
+    check("backend has canonical topology", stats_json["graph"]["entities"] >= 5 and stats_json["graph"]["relations"] == 7, str(stats_json.get("graph")))
+    check("backend serves metric series", stats_json["metrics"]["series"] >= 21, str(stats_json.get("metrics")))
+
+    print(f"\n{CHECKS - len(FAILURES)}/{CHECKS} smoke checks passed")
+    if FAILURES:
+        print("FAILURES:")
+        for failure in FAILURES:
+            print(" -", failure)
+        return 1
+    print("SMOKE OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

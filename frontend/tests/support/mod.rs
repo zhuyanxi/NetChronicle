@@ -1,0 +1,596 @@
+//! Test harness: in-process Topcoat router + a tiny mock NetChronicle backend.
+//!
+//! The router is driven with `Router::handle` (no TCP socket); only the
+//! backend calls leave the process, and they hit an ephemeral mock server that
+//! replays fixtures captured from the canonical seeded engine.
+//!
+//! The asset bundle is synthesised from `AssetId::new(...)` so tests do not
+//! need the Topcoat CLI or a prior `scripts/bundle.sh` run.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use topcoat::asset::{AssetBundle, AssetId, AssetOptions};
+use topcoat::router::{Body, HeaderMap, Router, StatusCode, to_bytes};
+
+use netchronicle_console::client::{ApiClient, ConsoleState};
+use netchronicle_console::router_with;
+
+// ---------------------------------------------------------------------------
+// Fixtures (captured from the canonical seeded backend)
+// ---------------------------------------------------------------------------
+
+pub fn fixture(name: &str) -> &'static str {
+    match name {
+        "health" => include_str!("../fixtures/health.json"),
+        "stats" => include_str!("../fixtures/stats.json"),
+        "capabilities" => include_str!("../fixtures/capabilities.json"),
+        "jobs" => include_str!("../fixtures/jobs.json"),
+        "job-metrics-flush" => include_str!("../fixtures/job-metrics-flush.json"),
+        "changes" => include_str!("../fixtures/changes.json"),
+        "asof-k5-metrics" => include_str!("../fixtures/asof-k5-metrics.json"),
+        "asof-k5" => include_str!("../fixtures/asof-k5.json"),
+        "asof-k12" => include_str!("../fixtures/asof-k12.json"),
+        "during-k0-k20" => include_str!("../fixtures/during-k0-k20.json"),
+        "diff-k5-k17" => include_str!("../fixtures/diff-k5-k17.json"),
+        "traverse-t1" => include_str!("../fixtures/traverse-t1.json"),
+        "traverse-t2" => include_str!("../fixtures/traverse-t2.json"),
+        "path-p1" => include_str!("../fixtures/path-p1.json"),
+        "path-p2" => include_str!("../fixtures/path-p2.json"),
+        "path-p4" => include_str!("../fixtures/path-p4.json"),
+        "history-api7d9" => include_str!("../fixtures/history-api7d9.json"),
+        "metrics-r1-rps-raw" => include_str!("../fixtures/metrics-r1-rps-raw.json"),
+        "metrics-r1-rps-step60" => include_str!("../fixtures/metrics-r1-rps-step60.json"),
+        "metrics-r1-latency-raw" => include_str!("../fixtures/metrics-r1-latency-raw.json"),
+        other => panic!("unknown fixture {other}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mock backend
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct MockRequest {
+    pub method: String,
+    pub target: String,
+    pub path: String,
+    pub query: HashMap<String, String>,
+    pub body: String,
+}
+
+impl MockRequest {
+    pub fn query(&self, key: &str) -> Option<&str> {
+        self.query.get(key).map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MockResponse {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: String,
+}
+
+impl MockResponse {
+    pub fn json(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            body: body.into(),
+        }
+    }
+
+    pub fn ok(body: impl Into<String>) -> Self {
+        Self::json(200, body)
+    }
+
+    pub fn error(status: u16, code: &str, message: &str) -> Self {
+        let body = serde_json::json!({ "error": { "code": code, "message": message } });
+        Self::json(status, body.to_string())
+    }
+
+    pub fn html(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: "text/html; charset=utf-8",
+            body: body.into(),
+        }
+    }
+}
+
+struct MockState {
+    handler: Box<dyn Fn(&MockRequest) -> MockResponse + Send + Sync>,
+    requests: Arc<Mutex<Vec<MockRequest>>>,
+}
+
+#[derive(Clone)]
+pub struct MockBackend {
+    pub base_url: String,
+    pub requests: Arc<Mutex<Vec<MockRequest>>>,
+}
+
+impl MockBackend {
+    pub fn requests(&self) -> Vec<MockRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub fn clear_requests(&self) {
+        self.requests.lock().unwrap().clear();
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.path.clone())
+            .collect()
+    }
+}
+
+/// Starts a mock backend on an ephemeral loopback port.
+pub fn start_mock(
+    handler: impl Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
+) -> MockBackend {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let state = Arc::new(MockState {
+        handler: Box::new(handler),
+        requests: requests.clone(),
+    });
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock backend");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let addr = listener.local_addr().expect("mock address");
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("mock runtime");
+        runtime.block_on(async move {
+            let listener = TcpListener::from_std(listener).expect("tokio listener");
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_length = 0usize;
+                    loop {
+                        let Ok(read) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                        if header_end.is_none() {
+                            if let Some(position) = find_header_end(&buffer) {
+                                header_end = Some(position);
+                                let text = String::from_utf8_lossy(&buffer[..position]);
+                                for line in text.lines() {
+                                    if let Some((name, value)) = line.split_once(':') {
+                                        if name.eq_ignore_ascii_case("content-length") {
+                                            content_length =
+                                                value.trim().parse::<usize>().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(position) = header_end {
+                            let body_start = position + 4;
+                            if buffer.len() >= body_start + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    let Some(position) = header_end else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buffer[..position]).to_string();
+                    let mut lines = head.lines();
+                    let request_line = lines.next().unwrap_or_default();
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let target = parts.next().unwrap_or("/").to_string();
+                    let (path, query_raw) = match target.split_once('?') {
+                        Some((path, query)) => (path.to_string(), query.to_string()),
+                        None => (target.clone(), String::new()),
+                    };
+                    let mut query = HashMap::new();
+                    for pair in query_raw.split('&') {
+                        if pair.is_empty() {
+                            continue;
+                        }
+                        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                        query.insert(percent_decode(key), percent_decode(value));
+                    }
+                    let body = String::from_utf8_lossy(
+                        &buffer[position + 4..position + 4 + content_length.min(buffer.len().saturating_sub(position + 4))],
+                    )
+                    .to_string();
+                    let request = MockRequest {
+                        method: method.clone(),
+                        target: target.clone(),
+                        path: path.clone(),
+                        query,
+                        body,
+                    };
+                    state.requests.lock().unwrap().push(request.clone());
+                    let response = (state.handler)(&request);
+                    let reason = reason_phrase(response.status);
+                    let payload = format!(
+                        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\ncache-control: no-store\r\n\r\n{}",
+                        response.status,
+                        reason,
+                        response.content_type,
+                        response.body.as_bytes().len(),
+                        response.body
+                    );
+                    let _ = stream.write_all(payload.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+    });
+
+    MockBackend {
+        base_url: format!("http://{addr}"),
+        requests,
+    }
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let high = (bytes[i + 1] as char).to_digit(16);
+                let low = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(high), Some(low)) = (high, low) {
+                    out.push((high * 16 + low) as u8);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        303 => "See Other",
+        400 => "Bad Request",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+/// Canonical fixture router: routes requests based on method, path, query and
+/// body so tests can exercise real page flows without a running engine.
+pub fn canonical_handler(request: &MockRequest) -> MockResponse {
+    let method = request.method.as_str();
+    let path = request.path.as_str();
+    match (method, path) {
+        ("GET", "/v1/health") => MockResponse::ok(fixture("health")),
+        ("GET", "/v1/stats") => MockResponse::ok(fixture("stats")),
+        ("GET", "/v1/capabilities") => MockResponse::ok(fixture("capabilities")),
+        ("GET", "/v1/jobs") => MockResponse::ok(fixture("jobs")),
+        ("GET", "/v1/jobs/metrics.flush") => MockResponse::ok(fixture("job-metrics-flush")),
+        ("POST", "/v1/jobs/metrics.flush/run") => {
+            MockResponse::ok(r#"{"queued":true,"run_id":43,"job":"metrics.flush"}"#)
+        }
+        ("GET", "/v1/changes") => {
+            let since = request
+                .query("since")
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            let limit = request
+                .query("limit")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(1000);
+            let parsed: serde_json::Value = serde_json::from_str(fixture("changes")).unwrap();
+            let all = parsed["changes"].as_array().cloned().unwrap_or_default();
+            let mut filtered: Vec<serde_json::Value> = all
+                .into_iter()
+                .filter(|change| change["commit_seq"].as_u64().unwrap_or(0) > since)
+                .collect();
+            let truncated = filtered.len() > limit;
+            filtered.truncate(limit);
+            let next_since = filtered
+                .iter()
+                .filter_map(|change| change["commit_seq"].as_u64())
+                .max()
+                .unwrap_or(since);
+            let body = serde_json::json!({
+                "since": since,
+                "next_since": next_since,
+                "count": filtered.len(),
+                "changes": filtered,
+            });
+            let _ = truncated;
+            MockResponse::ok(body.to_string())
+        }
+        ("GET", "/v1/graph/as-of") => {
+            let t = request.query("t").unwrap_or("");
+            let metrics = request.query("metrics").unwrap_or("");
+            if metrics == "true" && request.query("from").is_some() && request.query("to").is_some()
+            {
+                MockResponse::ok(fixture("asof-k5-metrics"))
+            } else if t.contains("10:36:00") || t.contains("1705314960000000") {
+                MockResponse::ok(fixture("asof-k12"))
+            } else {
+                MockResponse::ok(fixture("asof-k5"))
+            }
+        }
+        ("GET", "/v1/graph/during") => MockResponse::ok(fixture("during-k0-k20")),
+        ("GET", "/v1/graph/diff") => MockResponse::ok(fixture("diff-k5-k17")),
+        ("POST", "/v1/query/traverse") => {
+            if request.body.contains("\"metric\"") {
+                MockResponse::ok(fixture("traverse-t2"))
+            } else {
+                MockResponse::ok(fixture("traverse-t1"))
+            }
+        }
+        ("POST", "/v1/query/path") => {
+            if request.body.contains("\"weight\":\"metric\"") {
+                MockResponse::ok(fixture("path-p2"))
+            } else if request.body.contains("10:36:00") || request.body.contains("1705314960000000")
+            {
+                MockResponse::ok(fixture("path-p4"))
+            } else {
+                MockResponse::ok(fixture("path-p1"))
+            }
+        }
+        ("GET", path) if path.starts_with("/v1/entities/") && path.ends_with("/history") => {
+            if path.contains("api-7d9") {
+                MockResponse::ok(fixture("history-api7d9"))
+            } else {
+                MockResponse::error(404, "not_found", "entity container:missing not found")
+            }
+        }
+        ("GET", path) if path.starts_with("/v1/relations/") && path.ends_with("/metrics") => {
+            let id = path
+                .trim_start_matches("/v1/relations/")
+                .trim_end_matches("/metrics");
+            if id != "1" {
+                return MockResponse::error(404, "not_found", "series on relation not found");
+            }
+            match (
+                request.query("name").unwrap_or(""),
+                request.query("step").unwrap_or(""),
+            ) {
+                ("rps", "") => MockResponse::ok(fixture("metrics-r1-rps-raw")),
+                ("rps", _) => MockResponse::ok(fixture("metrics-r1-rps-step60")),
+                ("latency_p99", "") => MockResponse::ok(fixture("metrics-r1-latency-raw")),
+                (name, _) => {
+                    MockResponse::error(404, "not_found", &format!("series {name} on relation 1"))
+                }
+            }
+        }
+        ("POST", "/v1/entities") => {
+            if request.body.contains("trigger_error") {
+                MockResponse::error(400, "invalid_argument", "entities must not be empty")
+            } else {
+                MockResponse::ok(
+                    r#"{"commit_seq":9,"accepted":2,"new_entities":1,"entity_ids":[4097,4098]}"#,
+                )
+            }
+        }
+        ("POST", "/v1/relations") => {
+            if request.body.contains("trigger_error") {
+                MockResponse::error(404, "not_found", "entity container:missing not found")
+            } else {
+                MockResponse::ok(
+                    r#"{"commit_seq":10,"accepted":1,"new_relations":1,"relation_ids":[4097]}"#,
+                )
+            }
+        }
+        ("POST", "/v1/metrics") => {
+            if request.body.contains("trigger_error") {
+                MockResponse::error(
+                    400,
+                    "invalid_argument",
+                    "provide at least one of samples[] or series[]",
+                )
+            } else {
+                MockResponse::ok(
+                    r#"{"accepted":4,"series_touched":1,"series_created":1,"skipped_unknown_relations":0,"unknown_relation_examples":[]}"#,
+                )
+            }
+        }
+        _ => MockResponse::error(
+            404,
+            "route_not_found",
+            "see GET /v1/capabilities for the supported surface",
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Router harness
+// ---------------------------------------------------------------------------
+
+pub struct TestApp {
+    pub router: Router,
+    pub backend: MockBackend,
+    _assets: TempDir,
+}
+
+impl TestApp {
+    pub fn new() -> Self {
+        Self::with_handler(canonical_handler)
+    }
+
+    pub fn with_handler(
+        handler: impl Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
+    ) -> Self {
+        let backend = start_mock(handler);
+        let (bundle, dir) = test_bundle();
+        let state = ConsoleState::new(ApiClient::new(backend.base_url.clone()));
+        let router = router_with(state, bundle);
+        Self {
+            router,
+            backend,
+            _assets: dir,
+        }
+    }
+
+    /// Router whose backend port refuses connections.
+    pub fn without_backend() -> Self {
+        let (bundle, dir) = test_bundle();
+        let state = ConsoleState::new(ApiClient::new("http://127.0.0.1:1"));
+        let router = router_with(state, bundle);
+        let backend = start_mock(canonical_handler); // unused, keeps the type simple
+        Self {
+            router,
+            backend,
+            _assets: dir,
+        }
+    }
+
+    pub async fn get(&self, uri: &str) -> Response {
+        self.send(request("GET", uri, None, None)).await
+    }
+
+    pub async fn post_form(&self, uri: &str, form: &str) -> Response {
+        self.send(request(
+            "POST",
+            uri,
+            Some("application/x-www-form-urlencoded"),
+            Some(form),
+        ))
+        .await
+    }
+
+    pub async fn send(&self, request: http::Request<Body>) -> Response {
+        let response = self.router.handle(request).await;
+        let status = response.status();
+        let (parts, body) = response.into_parts();
+        let bytes = to_bytes(body, usize::MAX)
+            .await
+            .expect("read response body");
+        Response {
+            status,
+            headers: parts.headers,
+            body: String::from_utf8_lossy(&bytes).to_string(),
+        }
+    }
+}
+
+pub struct Response {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: String,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+
+    pub fn contains(&self, needle: &str) -> bool {
+        self.body.contains(needle)
+    }
+
+    pub fn expect_contains(&self, needle: &str) -> &Self {
+        assert!(
+            self.contains(needle),
+            "expected response (status {}) to contain {needle:?}\n--- body (first 4000 chars) ---\n{}",
+            self.status,
+            self.body.chars().take(4000).collect::<String>()
+        );
+        self
+    }
+
+    pub fn expect_not_contains(&self, needle: &str) -> &Self {
+        assert!(
+            !self.contains(needle),
+            "expected response (status {}) NOT to contain {needle:?}",
+            self.status
+        );
+        self
+    }
+}
+
+fn request(
+    method: &str,
+    uri: &str,
+    content_type: Option<&str>,
+    body: Option<&str>,
+) -> http::Request<Body> {
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "127.0.0.1:3000");
+    if let Some(content_type) = content_type {
+        builder = builder.header("content-type", content_type);
+    }
+    builder
+        .body(match body {
+            Some(body) => Body::from(body.to_owned()),
+            None => Body::empty(),
+        })
+        .expect("request")
+}
+
+/// Builds the asset bundle in a temp dir from the real `public/` files and the
+/// deterministic `AssetId` values the compiled binary embeds for them.
+fn test_bundle() -> (AssetBundle, TempDir) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut manifest = String::from("version = 1\n");
+    for (path, file, hash, content_type) in [
+        ("public/app.css", "app.css", "app-css", "text/css"),
+        ("public/app.js", "app.js", "app-js", "text/javascript"),
+        (
+            "public/favicon.svg",
+            "favicon.svg",
+            "favicon",
+            "image/svg+xml",
+        ),
+    ] {
+        let id = AssetId::new("netchronicle_console", path, &AssetOptions::NONE);
+        let bytes = std::fs::read(manifest_dir.join(path)).expect("read asset file");
+        std::fs::write(dir.path().join(file), bytes).expect("write test asset");
+        manifest.push_str(&format!(
+            "\n[[assets]]\nid = {}\nfile = \"{file}\"\nhash = \"{hash}\"\ncontent_type = \"{content_type}\"\n",
+            id.as_u64()
+        ));
+    }
+    std::fs::write(dir.path().join("manifest.toml"), manifest).expect("write manifest");
+    let bundle = AssetBundle::load_dir(dir.path()).expect("load synthetic bundle");
+    (bundle, dir)
+}
