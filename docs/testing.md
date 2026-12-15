@@ -6,7 +6,7 @@
 
 | 层 | 位置 | 运行方式 | 说明 |
 |---|---|---|---|
-| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs` | `cargo test --workspace` | 当前 99 passed + 4 ignored；必须始终通过（WAL/恢复/原子性回归已计入） |
+| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs` | `cargo test --workspace` | 当前 99 passed + 4 ignored；必须始终通过（WAL/恢复/checkpoint 回归已计入） |
 | 查询/API 缺陷复现 | `crates/nc-server/tests/regressions.rs` | `cargo test -p nc-server --test regressions -- --ignored` | 当前以 `#[ignore]` 标记，按 NC 编号等待修复 |
 | 崩溃/恢复复现 | `crates/nc-core/tests/durability.rs`、`crates/nc-server/tests/crash_recovery.rs` | 需要 `test-failpoints` feature，见下 | 写 WAL、快照、提交、目录与子进程崩溃 |
 | 并发/可见性复现 | `crates/nc-core/tests/concurrency.rs` | 需要 `test-failpoints` feature | checkpoint/flush/GC 并发与失败注入 |
@@ -40,13 +40,10 @@ cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 
 ## 3. 已知缺陷复现矩阵
 
-截至 2026-12-14，共 12 个 `#[ignore]` 复现用例，全部失败；已修复的 NC-002 / NC-003 / NC-004 回归用例见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **129 passed / 12 ignored / 0 failed**。
+截至 2026-12-15，共 9 个 `#[ignore]` 复现用例，全部失败；已修复的 NC-002 / NC-003 / NC-004 / NC-005 回归用例见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **137 passed / 9 ignored / 0 failed**。
 
 | 任务 | 复现用例 | 文件 | 当前症状 |
 |---|---|---|---|
-| NC-005 | `wal_truncate_failure_reattaches_log` | `crates/nc-core/tests/durability.rs` | truncate 失败后日志永久 detached，后续提交不落 WAL |
-| NC-005 | `commit_during_checkpoint_snapshot_save_is_not_lost` | `crates/nc-core/tests/concurrency.rs` | snapshot 写盘期间 ACK 的提交在重启后丢失 |
-| NC-005 | `commit_during_wal_truncate_is_not_lost` | `crates/nc-core/tests/concurrency.rs` | detach/truncate 窗口内 ACK 的提交在重启后丢失 |
 | NC-006 | `metrics_flush_write_failure_keeps_buffered_points` | `crates/nc-core/tests/concurrency.rs` | 写 segment 失败后已 ACK 指标 buffer 被清空 |
 | NC-006 | `metrics_flush_inflight_points_remain_readable` | `crates/nc-core/tests/concurrency.rs` | flush 写盘期间并发读既看不到 buffer 也看不到 segment |
 | NC-007 | `metrics_gc_remove_does_not_break_concurrent_reads` | `crates/nc-core/tests/concurrency.rs` | GC 删文件后并发读返回 IO 错误 |
@@ -59,7 +56,7 @@ cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 
 尚未预置复现用例的任务（NC-008、NC-012–NC-022）在实施时应按同样格式补充测试。
 
-### 3.1 已修复回归（NC-002 / NC-003 / NC-004）
+### 3.1 已修复回归（NC-002 / NC-003 / NC-004 / NC-005）
 
 以下用例已取消 `#[ignore]` 并进入常规 feature-gated 套件，验证 WAL 重开追加、torn-tail 截断与损坏策略：
 
@@ -99,6 +96,20 @@ NC-004 回归：
 - 重复身份在批内解析到同一 dense id；自环合法；删除顶点时会关闭同批创建/更新的边，两端同时删除时级联只写一次。
 - 变更事件仅在 WAL append 成功后发布；apply 或 WAL 失败时按 undo 恢复被触碰记录，并恢复 interner、next id/ceiling、总版本数与 `commit_seq`。`WalWriter` 失败时回滚自身帧（含 after 阶段失败），因此失败请求不留下 WAL 帧。
 - 失败时已持久化的 id 高水位可能保留为已烧毁（不回退），但失败批次未提交的 id 可在后续提交中重新使用；已提交历史 id 不复用，且不暴露任何图/版本/变更状态。
+
+NC-005 回归：
+
+- `wal_truncate_failure_reattaches_log`、`commit_during_checkpoint_snapshot_save_is_not_lost`、`commit_during_wal_truncate_is_not_lost`：取消 `#[ignore]`；truncate 失败后可继续写并恢复，snapshot 写盘与 WAL 截断窗口内 ACK 的提交不再丢失。
+- `checkpoint_truncates_wal_and_reports_snapshot_seq`、`checkpoint_failures_keep_log_attached_and_are_retryable`（`crates/nc-core/tests/durability.rs`）：正常 checkpoint 报告实际快照序号并截断 WAL；在 `snapshot.save.*`、`wal.detach.*`、`wal.attach.*`、`wal.truncate.*` 共 8 个故障点失败后日志仍 attached、后续提交持久、重试可成功。
+- `checkpoint_report_uses_snapshot_seq_and_retains_wal`、`concurrent_checkpoints_are_serialized`（`crates/nc-core/tests/concurrency.rs`）：提交与快照竞争时报告快照序号、保留 WAL 并在下一次 checkpoint 清理；并发 checkpoint 被单飞互斥串行化且不泄漏临时文件。
+- `checkpoint_job_reports_actual_snapshot_commit_seq`（`crates/nc-server/tests/crash_recovery.rs`）：通过 worker 执行手动 `graph.checkpoint` 作业，断言 run detail 报告快照实际覆盖的 `commit_seq`；`server_graceful_shutdown_flushes_metrics_and_recovers` 扩展断言优雅关机会写出快照并截断 WAL。
+
+当前 checkpoint 协议：
+
+- 进程内单飞锁覆盖 worker、手动任务与关机路径；跨进程互斥由 NC-008 目录锁承担。
+- 快照先写唯一临时文件、fsync、rename、fsync 父目录；随后重新获取 graph 写锁，仅当 `commit_seq` 仍等于快照序号时才在锁内 detach/truncate/attach WAL。若有新提交则保留 WAL，由下次 checkpoint 清理。
+- WAL 截断使用“临时 header 文件 + fsync + rename + 父目录 fsync”替换，避免原地截断留下空/坏日志；任何错误路径都会重新 attach 日志，可重试。
+- 快照持久化先于 WAL 截断：rename 前崩溃保留旧快照与 WAL；rename 后、截断前崩溃由恢复忽略已入快照的帧；截断后崩溃仅回放快照后的提交。`CheckpointReport` 返回 `{bytes, commit_seq, wal_truncated}`。
 
 ### 3.2 通过的基线用例
 
@@ -164,6 +175,10 @@ fn example() {
 | 指标 flush | `metrics.flush.before` / `metrics.flush.before_write` / `metrics.flush.after` | `crates/nc-core/src/metrics/store.rs` |
 | GC | `metrics.gc.remove.before` / `metrics.gc.remove.after` | `crates/nc-core/src/metrics/store.rs` |
 | SQLite 目录 | `meta.reserve_id.before`、`meta.save_segment.before`、`meta.save_series.before`、`meta.save_symbols.before`、`meta.save_entities.before`、`meta.save_relations.before`、`meta.delete_segment.before` | `crates/nc-meta/src/store.rs` |
+
+checkpoint 期间的 `wal.detach.*`、`wal.truncate.*` 与 `wal.attach.*` 均在 graph 写锁内触发：
+暂停这些 hook 时并发提交会阻塞等待，而不是绕过 WAL；这正用于验证 `commit_during_*` 与
+故障重挂用例。
 
 “SQLite 事务失败”通过对应 `meta.*.before` hook 返回错误模拟；需要真实事务回滚语义时，在 `MetaStore` 内相应事务前扩展 hook。
 

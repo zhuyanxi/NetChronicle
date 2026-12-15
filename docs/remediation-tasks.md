@@ -3,7 +3,7 @@
 - **生成日期**：2026-12-14
 - **依据**：2026-12-14 项目状态分析（只读审计 + 实测复现）
 - **范围**：`crates/nc-core`、`crates/nc-meta`、`crates/nc-server`、`docs/`、`examples/`、`website/` 及工程化基建
-- **状态**：全部为待办；完成时更新任务状态并附提交/PR 链接
+- **状态**：P0（NC-001–NC-005）已完成；P1/P2 待办；完成时更新任务状态并附提交/PR 链接
 - **规模估算**：S（≤0.5 天）、M（1–2 天）、L（3–5 天），单人估算，仅用于排序参考
 
 ## 0. 优先级与执行约定
@@ -28,11 +28,11 @@
 
 | 顺序 | ID | 优先级 | 任务 | 直接依赖 | 规模 | 状态 |
 |---:|---|---|---|---|---|---|
-| 1 | NC-001 | P0 | 崩溃/并发测试基座与缺陷复现用例 | — | M | 已完成（复现基线） |
+| 1 | NC-001 | P0 | 崩溃/并发测试基座与缺陷复现用例 | — | M | 已完成 |
 | 2 | NC-002 | P0 | 修复 WAL 打开定位、torn-tail 截断与追加语义 | NC-001 | S | 已完成 |
 | 3 | NC-003 | P0 | 恢复图符号表与全部 ID 高水位 | NC-001, NC-002 | M/L | 已完成 |
 | 4 | NC-004 | P0 | 提交路径原子化、全量预校验与 WAL 失败语义 | NC-001, NC-002 | M | 已完成 |
-| 5 | NC-005 | P0 | checkpoint 原子协议、单飞互斥与失败重挂 | NC-001, NC-002, NC-004 | M | 待办 |
+| 5 | NC-005 | P0 | checkpoint 原子协议、单飞互斥与失败重挂 | NC-001, NC-002, NC-004 | M | 已完成 |
 | 6 | NC-006 | P1 | 指标 ACK/flush 可见性与失败恢复 | NC-001 | M | 待办 |
 | 7 | NC-007 | P1 | 指标 segment/SQLite catalog 一致性、启动对账与 GC 安全 | NC-001, NC-006 | L | 待办 |
 | 8 | NC-008 | P1 | 单写者目录锁、worker 租约与任务生命周期保护 | NC-001, NC-005, NC-007 | M | 待办 |
@@ -154,7 +154,7 @@ flowchart TD
 
 ### NC-001 — 崩溃/并发测试基座与缺陷复现用例 `P0`
 
-- **规模**：M ｜ **状态**：已完成（复现基线；待 P0 用例转绿后关闭）
+- **规模**：M ｜ **状态**：已完成
 - **依赖**：无
 - **主要文件**：`crates/nc-core/tests/`、`crates/nc-server/tests/`、测试辅助模块；可能为故障注入新增 Cargo feature 或内部 hook
 
@@ -187,7 +187,7 @@ flowchart TD
 - 新增 `test-failpoints` feature（`nc-core` / `nc-meta` / `nc-server`）与 `nc_core::failpoints` 模块，覆盖 WAL append/truncate、WAL detach/attach、snapshot save、segment write、metrics flush、GC remove、SQLite catalog 写入 hook；默认构建不编译 hook。
 - 新增测试支持：`crates/nc-core/tests/support/mod.rs`、`crates/nc-server/tests/support/mod.rs`（真实子进程、SIGKILL/SIGTERM、`/v1/health` 轮询、最小 HTTP 客户端、可重开 `MemCatalog`）。
 - 新增复现套件：`crates/nc-core/tests/durability.rs`（7 ignored + 1 通过基线）、`crates/nc-core/tests/concurrency.rs`（5 ignored）、`crates/nc-server/tests/crash_recovery.rs`（3 ignored + 1 通过基线）、`crates/nc-server/tests/regressions.rs`（4 ignored）。
-- 新增入口与说明：`./scripts/run-repro-tests.sh` 与 [testing.md](testing.md)；实现时 19 个 `#[ignore]` 复现用例全部稳定失败；NC-002、NC-003、NC-004 完成后剩余 12 个，对应 NC-005–NC-007、NC-009–NC-011 的缺陷。
+- 新增入口与说明：`./scripts/run-repro-tests.sh` 与 [testing.md](testing.md)；实现时 19 个 `#[ignore]` 复现用例全部稳定失败；NC-002–NC-005 完成后 P0 用例全部转绿，剩余 9 个 P1 复现对应 NC-006–NC-007、NC-009–NC-011。
 
 ---
 
@@ -292,7 +292,7 @@ flowchart TD
 
 ### NC-005 — checkpoint 原子协议、单飞互斥与失败重挂 `P0`
 
-- **规模**：M ｜ **状态**：待办
+- **规模**：M ｜ **状态**：已完成
 - **依赖**：NC-001, NC-002, NC-004
 - **主要文件**：`crates/nc-core/src/db.rs`、`crates/nc-core/src/graph/snapshot.rs`、`crates/nc-core/src/metrics/segment.rs`、`crates/nc-server/src/workers/mod.rs`、`crates/nc-server/src/main.rs`
 
@@ -313,6 +313,15 @@ flowchart TD
 - 并发提交 + checkpoint 在任意故障点不丢失已 ACK 提交；不会因 truncated WAL 缺失快照后提交。
 - `truncate` 失败不会让日志永久 detached；重复/失败 checkpoint 可恢复。
 - 并发 checkpoint 不会相互覆盖/交错截断；新增测试通过；架构文档同步更新。
+
+**实施记录（2026-12-15）**：
+
+- 单飞互斥：`Database` 新增 `checkpoint_lock`，worker、手动任务与关机路径共用 `checkpoint_graph_report`；快照/段/WAL 临时文件改用唯一 sibling 名（`fsutil::temp_sibling`），消除固定 `snapshot.tmp` 竞争。
+- 原子协议：快照先在读锁下 capture，写唯一 temp、fsync、rename、fsync 父目录后释放；随后重新获取 graph 写锁，仅当 `commit_seq == snapshot.commit_seq` 时在锁内 detach → `wal.truncate()` → attach，否则保留 WAL。detach 期间 commits 被写锁阻塞，不再有无 WAL 窗口。
+- 失败重挂：`snapshot.save.*`、`wal.detach.*`、`wal.truncate.*`、`wal.attach.*` 所有错误路径均重新 attach；`wal.truncate()` 改为“临时 header 文件 + fsync + rename + 父目录 fsync”原子替换，失败不破坏旧 WAL，成功后切换 writer 句柄。失败后同一进程可继续写入，重试 checkpoint 可清理 WAL。
+- 报告与关机：新增 `CheckpointReport { bytes, commit_seq, wal_truncated }` 与 `checkpoint_graph_report`（`checkpoint_graph` 保留返回 bytes 兼容）；`graph.checkpoint` 作业报告实际快照 `commit_seq` 与 WAL 是否保留；关机路径在 checkpoint 后补 `sync_wal()`。
+- 取消 3 个 NC-005 复现的 `#[ignore]`；新增 2 个 durability（空闲/连续 checkpoint 截断与报告、8 个故障点后重挂重试）、2 个 concurrency（竞争提交报告与 WAL 保留、并发 checkpoint 串行化）及 1 个 crash_recovery（作业报告）测试，并扩展优雅关机测试断言快照/WAL/图恢复。
+- 验证：all-features **137 passed / 9 ignored / 0 failed**，默认 **99 passed / 4 ignored**，剩余 9 个 P1 复现仍按预期失败，fmt/clippy 通过；架构、API 与测试文档同步。
 
 ---
 

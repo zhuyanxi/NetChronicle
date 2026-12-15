@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use nc_core::db::Database;
+use nc_core::db::{CheckpointReport, Database};
 use nc_core::failpoints::{self, names, session, PauseHandle};
 use nc_core::graph::store::CommitResult;
 use nc_core::metrics::store::Owner;
@@ -78,8 +78,47 @@ fn commit_while_checkpoint_paused(
     (checkpoint_result, commit_result)
 }
 
+/// Pauses a checkpoint at snapshot save, runs a commit to completion, then
+/// releases the checkpoint. Snapshot writing does not hold the graph write
+/// lock, so the commit must not block.
+fn commit_while_snapshot_paused(
+    db: &Arc<Database>,
+    key: &str,
+) -> (NcResult<Option<CheckpointReport>>, NcResult<CommitResult>) {
+    let pause: PauseHandle = failpoints::pause(names::SNAPSHOT_SAVE_AFTER);
+    let db_ckpt = Arc::clone(db);
+    let ckpt = thread::spawn(move || db_ckpt.checkpoint_graph_report());
+    if !pause.wait_reached(Duration::from_secs(5)) {
+        pause.release();
+        let _ = ckpt.join();
+        panic!("checkpoint did not reach snapshot save");
+    }
+
+    let db_writer = Arc::clone(db);
+    let key = key.to_string();
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = thread::spawn(move || {
+        let result = db_writer.ingest_graph(&[entity("c", &key, 200, &[])], &[]);
+        let _ = done_tx.send(result);
+    });
+    let commit_result = match done_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => {
+            writer.join().expect("writer thread panicked");
+            result
+        }
+        Err(_) => {
+            pause.release();
+            let _ = writer.join();
+            let _ = ckpt.join();
+            panic!("commit blocked while the snapshot was being written");
+        }
+    };
+    pause.release();
+    let checkpoint_result = ckpt.join().expect("checkpoint thread panicked");
+    (checkpoint_result, commit_result)
+}
+
 #[test]
-#[ignore = "blocked by NC-005: commits after snapshot capture are truncated with the WAL"]
 fn commit_during_checkpoint_snapshot_save_is_not_lost() {
     let _session = session();
     let tmp = tempfile::tempdir().unwrap();
@@ -111,7 +150,6 @@ fn commit_during_checkpoint_snapshot_save_is_not_lost() {
 }
 
 #[test]
-#[ignore = "blocked by NC-005: commits while the log is detached skip WAL and are lost"]
 fn commit_during_wal_truncate_is_not_lost() {
     let _session = session();
     let tmp = tempfile::tempdir().unwrap();
@@ -140,6 +178,122 @@ fn commit_during_wal_truncate_is_not_lost() {
         2,
         "commit acknowledged in the WAL truncate window must survive recovery"
     );
+}
+
+#[test]
+fn checkpoint_report_uses_snapshot_seq_and_retains_wal() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = Arc::new(open_db(&dir, Arc::clone(&catalog)));
+    db.ingest_graph(&[entity("c", "base", 100, &[])], &[])
+        .unwrap();
+
+    let (checkpoint_result, commit_result) =
+        commit_while_snapshot_paused(&db, "late-after-snapshot");
+    assert!(commit_result.is_ok(), "commit failed: {commit_result:?}");
+    let report = checkpoint_result
+        .expect("checkpoint failed")
+        .expect("checkpoint report");
+    assert_eq!(
+        report.commit_seq, 1,
+        "report must describe the snapshot, not the latest commit"
+    );
+    assert!(
+        !report.wal_truncated,
+        "a commit after capture must keep the WAL"
+    );
+    assert_eq!(db.stats().commit_seq, 2);
+    assert!(
+        db.stats().wal_bytes > 8,
+        "retained WAL must hold the late commit"
+    );
+
+    // The next checkpoint sees the newer commit and can clean the log.
+    let second = db
+        .checkpoint_graph_report()
+        .unwrap()
+        .expect("second report");
+    assert_eq!(second.commit_seq, 2);
+    assert!(second.wal_truncated);
+    assert_eq!(db.stats().wal_bytes, 8);
+    drop(db);
+
+    let db = try_open_db(&dir, catalog).expect("reopen after deferred WAL cleanup");
+    let graph = db
+        .query()
+        .as_of(TimeContext::at(300), &[], &[], 10, false)
+        .unwrap();
+    assert_eq!(graph.nodes.len(), 2);
+}
+
+#[test]
+fn concurrent_checkpoints_are_serialized() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = Arc::new(open_db(&dir, Arc::clone(&catalog)));
+    db.ingest_graph(&[entity("c", "base", 100, &[])], &[])
+        .unwrap();
+
+    let pause = failpoints::pause(names::SNAPSHOT_SAVE_AFTER);
+    let db_first = Arc::clone(&db);
+    let first = thread::spawn(move || db_first.checkpoint_graph_report());
+    assert!(
+        pause.wait_reached(Duration::from_secs(5)),
+        "first checkpoint did not reach snapshot save"
+    );
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let db_second = Arc::clone(&db);
+    let second = thread::spawn(move || {
+        let result = db_second.checkpoint_graph_report();
+        let _ = done_tx.send(());
+        result
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a second checkpoint must wait for the first (single-flight lock)"
+    );
+
+    pause.release();
+    let first_report = first
+        .join()
+        .expect("first checkpoint panicked")
+        .expect("first checkpoint failed")
+        .expect("first checkpoint report");
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "second checkpoint did not finish after the first released"
+    );
+    let second_report = second
+        .join()
+        .expect("second checkpoint panicked")
+        .expect("second checkpoint failed")
+        .expect("second checkpoint report");
+
+    assert_eq!(first_report.commit_seq, 1);
+    assert_eq!(second_report.commit_seq, 1);
+    assert!(first_report.wal_truncated);
+    assert!(second_report.wal_truncated);
+    assert_eq!(db.stats().wal_bytes, 8);
+    drop(db);
+
+    let graph_dir = dir.join("graph");
+    let leftovers: Vec<String> = std::fs::read_dir(&graph_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "checkpoint temp files leaked: {leftovers:?}"
+    );
+    let db = try_open_db(&dir, catalog).expect("reopen after concurrent checkpoints");
+    assert_eq!(db.stats().entities, 1);
 }
 
 #[test]

@@ -563,7 +563,6 @@ fn snapshot_save_failure_keeps_wal_attached() {
 }
 
 #[test]
-#[ignore = "blocked by NC-005: truncate failure leaves the commit log permanently detached"]
 fn wal_truncate_failure_reattaches_log() {
     let _session = session();
     let tmp = tempfile::tempdir().unwrap();
@@ -992,4 +991,113 @@ fn wal_append_after_failure_restores_existing_relation_chain() {
         .expect("relation must survive recovery");
     assert!(snapshot.props.is_empty());
     assert!(db.graph().entity_at(b, 2_500, None).is_some());
+}
+
+#[test]
+fn checkpoint_truncates_wal_and_reports_snapshot_seq() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let wal_path = dir.join("graph").join("graph.wal");
+
+    db.ingest_graph(&[entity("c", "first", 100, &[])], &[])
+        .unwrap();
+    let report = db
+        .checkpoint_graph_report()
+        .unwrap()
+        .expect("checkpoint report");
+    assert_eq!(report.commit_seq, 1);
+    assert!(report.wal_truncated);
+    assert!(report.bytes > 0);
+    assert_eq!(
+        std::fs::metadata(&wal_path).unwrap().len(),
+        8,
+        "idle checkpoint must truncate the WAL to its header"
+    );
+
+    db.ingest_graph(&[entity("c", "second", 200, &[])], &[])
+        .unwrap();
+    let report = db
+        .checkpoint_graph_report()
+        .unwrap()
+        .expect("checkpoint report");
+    assert_eq!(report.commit_seq, 2);
+    assert!(report.wal_truncated);
+    assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 8);
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    assert_eq!(db.stats().entities, 2);
+    assert_eq!(db.stats().commit_seq, 2);
+    assert_eq!(keys_at(&db, 300), vec!["first", "second"]);
+}
+
+#[test]
+fn checkpoint_failures_keep_log_attached_and_are_retryable() {
+    let hooks = [
+        names::SNAPSHOT_SAVE_BEFORE,
+        names::SNAPSHOT_SAVE_AFTER,
+        names::WAL_DETACH_BEFORE,
+        names::WAL_DETACH_AFTER,
+        names::WAL_ATTACH_BEFORE,
+        names::WAL_ATTACH_AFTER,
+        names::WAL_TRUNCATE_BEFORE,
+        names::WAL_TRUNCATE_AFTER,
+    ];
+    for hook in hooks {
+        let _session = session();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let catalog = Arc::new(MemCatalog::default());
+        {
+            let db = open_db(&dir, Arc::clone(&catalog));
+            db.ingest_graph(&[entity("c", "first", 100, &[])], &[])
+                .unwrap();
+            failpoints::fail(hook);
+            assert!(
+                db.checkpoint_graph().is_err(),
+                "checkpoint must surface failure at {hook}"
+            );
+
+            // The log must still be attached: this write has to reach the WAL.
+            db.ingest_graph(&[entity("c", "second", 200, &[])], &[])
+                .unwrap();
+            assert!(
+                db.stats().wal_bytes > 8,
+                "log must stay attached after {hook}"
+            );
+
+            // A retry with no newer commit must snapshot and truncate cleanly.
+            let report = db
+                .checkpoint_graph_report()
+                .unwrap()
+                .expect("retry checkpoint report");
+            assert_eq!(report.commit_seq, 2, "retry after {hook}");
+            assert!(
+                report.wal_truncated,
+                "retry after {hook} should truncate the WAL"
+            );
+        }
+        let db = try_open_db(&dir, catalog).unwrap_or_else(|err| {
+            panic!("recovery after failed checkpoint at {hook} must succeed: {err}")
+        });
+        assert_eq!(db.stats().commit_seq, 2, "commit_seq after {hook}");
+        assert_eq!(
+            keys_at(&db, 300),
+            vec!["first", "second"],
+            "durability after {hook}"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(dir.join("graph"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left after checkpoint failure at {hook}: {leftovers:?}"
+        );
+    }
 }

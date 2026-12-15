@@ -170,6 +170,23 @@ fn server_graceful_shutdown_flushes_metrics_and_recovers() {
         ServerProcess::start(&data_dir, true).expect("restart after graceful shutdown");
     let (status, stats) = http_get(server.addr(), "/v1/stats").unwrap();
     assert_eq!(status, 200);
+    assert_eq!(stats["graph"]["commit_seq"], 2);
+    assert_eq!(
+        stats["graph"]["wal_bytes"], 8,
+        "graceful shutdown checkpoint must truncate the WAL: {stats}"
+    );
+    let (status, graph) = http_get(server.addr(), "/v1/graph/as-of?t=1500").unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(graph["node_count"], 2);
+    assert_eq!(graph["edge_count"], 1);
+    assert!(
+        data_dir
+            .join("engine")
+            .join("graph")
+            .join("snapshot.ncs")
+            .is_file(),
+        "graceful shutdown must write a graph snapshot"
+    );
     assert!(
         stats["metrics"]["segments"].as_u64().unwrap_or(0) >= 1,
         "graceful shutdown must flush buffered metrics: {stats}"
@@ -186,6 +203,67 @@ fn server_graceful_shutdown_flushes_metrics_and_recovers() {
     assert_eq!(status, 200, "metrics query failed: {metrics}");
     assert_eq!(metrics["summary"]["count"], 1);
     assert_eq!(metrics["summary"]["avg"], 42.0);
+    server.kill_hard();
+}
+
+#[test]
+fn checkpoint_job_reports_actual_snapshot_commit_seq() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let mut server =
+        ServerProcess::start(&data_dir, false).expect("start server with background workers");
+    let addr = server.addr();
+
+    for (key, vt) in [("a", 100), ("b", 200)] {
+        let (status, body) = http_post_json(
+            addr,
+            "/v1/entities",
+            &json!({ "entities": [
+                { "kind": "container", "key": key, "valid_from": vt, "props": {} }
+            ] }),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "write {key} failed: {body}");
+    }
+    let (status, stats) = http_get(addr, "/v1/stats").unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(stats["graph"]["commit_seq"], 2);
+
+    let (status, body) = http_post_json(addr, "/v1/jobs/graph.checkpoint/run", &json!({})).unwrap();
+    assert_eq!(status, 200, "queueing checkpoint failed: {body}");
+    let run_id = body["run_id"].as_i64().expect("run_id in response");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let detail = loop {
+        let (status, job) = http_get(addr, "/v1/jobs/graph.checkpoint").unwrap();
+        assert_eq!(status, 200);
+        if let Some(run) = job["runs"]
+            .as_array()
+            .and_then(|runs| runs.iter().find(|run| run["id"].as_i64() == Some(run_id)))
+        {
+            match run["status"].as_str() {
+                Some("succeeded") => {
+                    break run["detail"].as_str().unwrap_or_default().to_string();
+                }
+                Some("failed") => panic!("checkpoint job failed: {run}"),
+                _ => {}
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "checkpoint job did not finish in time: {job}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        detail.contains("commit_seq 2"),
+        "job detail must report the snapshot commit_seq, got {detail:?}"
+    );
+    assert!(data_dir
+        .join("engine")
+        .join("graph")
+        .join("snapshot.ncs")
+        .is_file());
     server.kill_hard();
 }
 

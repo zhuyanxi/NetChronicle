@@ -340,12 +340,12 @@ impl GraphSnapshot {
         out.extend_from_slice(&payload);
         out.extend_from_slice(&crc.to_le_bytes());
 
-        let tmp = path.with_extension("tmp");
+        let tmp = crate::fsutil::temp_sibling(path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| NcError::io(parent.display().to_string(), e))?;
         }
-        {
+        let write_result = (|| -> NcResult<()> {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)
                 .map_err(|e| NcError::io(tmp.display().to_string(), e))?;
@@ -353,8 +353,18 @@ impl GraphSnapshot {
                 .map_err(|e| NcError::io(tmp.display().to_string(), e))?;
             f.sync_all()
                 .map_err(|e| NcError::io(tmp.display().to_string(), e))?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            crate::fsutil::remove_temp(&tmp);
+            return Err(err);
         }
-        std::fs::rename(&tmp, path).map_err(|e| NcError::io(path.display().to_string(), e))?;
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            crate::fsutil::remove_temp(&tmp);
+            return Err(NcError::io(path.display().to_string(), err));
+        }
+        // The rename is only durable once the directory entry is flushed.
+        crate::fsutil::sync_parent_dir(path)?;
         #[cfg(feature = "test-failpoints")]
         crate::failpoints::hit(crate::failpoints::names::SNAPSHOT_SAVE_AFTER).map_err(|msg| {
             NcError::Snapshot {

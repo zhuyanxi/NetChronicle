@@ -94,8 +94,8 @@ pub fn write_segment(
     out.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
 
     let path = dir.join(format!("seg-{id:010}.ncm"));
-    let tmp = path.with_extension("tmp");
-    {
+    let tmp = crate::fsutil::temp_sibling(&path);
+    let write_result = (|| -> NcResult<()> {
         use std::io::Write;
         let mut f =
             std::fs::File::create(&tmp).map_err(|e| NcError::io(tmp.display().to_string(), e))?;
@@ -103,8 +103,17 @@ pub fn write_segment(
             .map_err(|e| NcError::io(tmp.display().to_string(), e))?;
         f.sync_all()
             .map_err(|e| NcError::io(tmp.display().to_string(), e))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        crate::fsutil::remove_temp(&tmp);
+        return Err(err);
     }
-    std::fs::rename(&tmp, &path).map_err(|e| NcError::io(path.display().to_string(), e))?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        crate::fsutil::remove_temp(&tmp);
+        return Err(NcError::io(path.display().to_string(), err));
+    }
+    crate::fsutil::sync_parent_dir(&path)?;
     #[cfg(feature = "test-failpoints")]
     crate::failpoints::hit(crate::failpoints::names::SEGMENT_WRITE_AFTER)
         .map_err(|msg| NcError::Block { block: id, msg })?;

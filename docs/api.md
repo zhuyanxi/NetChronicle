@@ -491,3 +491,9 @@ interval semantics. Also the socket smoke test (`curl .../v1/capabilities`).
 `POST /v1/jobs/{name}/run` enqueues a manual run:
 `{"queued": true, "run_id": 12, "job": "metrics.flush"}`.
 Manual runs are claimable by any process running the worker loop.
+
+`graph.checkpoint` runs are single-flight within a process. Their run `detail` reports the
+snapshot size and the exact `commit_seq` covered by the snapshot, for example
+`snapshot 1234 bytes at commit_seq 42`; if a commit landed after capture, the WAL is retained
+and the detail notes that instead of truncating it. Failed checkpoints leave the WAL attached
+and can be retried.

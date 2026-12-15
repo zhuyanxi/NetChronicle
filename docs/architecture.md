@@ -151,8 +151,9 @@ deliberately has one recovery mode.
   and after replay validates that every entity kind and relation type resolves to a symbol;
   unresolved names abort startup instead of surfacing as empty labels. The table is appended
   rather than prepended so legacy frames without it still decode (with an empty symbol table).
-* **Snapshot** (`graph/snapshot.ncs`): magic, length, payload, crc32. Written to a temp file
-  and renamed, so a crash mid-write cannot leave a snapshot that looks current.
+* **Snapshot** (`graph/snapshot.ncs`): magic, length, payload, crc32. Written to a uniquely
+  named sibling temp file, fsynced, renamed into place, and the parent directory fsynced, so a
+  crash mid-write cannot leave a snapshot that looks current and a completed rename is durable.
 * **Recovery**: load snapshot → scan and repair the WAL tail → replay frames with
   `seq > snapshot.commit_seq` (symbols first, then ops) → validate symbols → derive id counters
   → rebuild adjacency from the edges → serve. Next entity/relation ids are the max of the
@@ -160,6 +161,19 @@ deliberately has one recovery mode.
   ceilings are reset to the resulting next ids. A snapshot checksum failure, a WAL bad magic
   header, or unresolved symbols abort startup: the process does not come up on an empty
   database in place of a corrupt one.
+* **Checkpoint**: in-process single-flight — the worker, manual job runs and graceful shutdown
+  share one mutex (cross-process exclusion belongs to NC-008's directory lock). The snapshot is
+  captured under the graph read lock and written without blocking commits. After the snapshot
+  is parent-directory fsynced, the graph write lock is reacquired: if `commit_seq` still equals
+  the snapshot's sequence, the WAL is detached, atomically replaced with a header-only file
+  (temp + fsync + rename + parent fsync) and reattached, all under that write lock; if any
+  commit landed in the meantime, the WAL is retained for recovery and the next checkpoint.
+  Every failure path reattaches the log and is retryable. A crash before the snapshot rename
+  leaves the old snapshot and WAL untouched; a crash after the rename but before truncation
+  replays the WAL and ignores frames already covered by the snapshot; a crash after truncation
+  has a durable snapshot and only post-snapshot commits in the WAL. `checkpoint_graph_report`
+  returns `{bytes, commit_seq, wal_truncated}`; the `graph.checkpoint` job reports the
+  snapshot's actual `commit_seq`.
 
 Id watermarks (entities, relations and metric series) are persisted to SQLite in blocks of
 4096 *before* the ids are used. A failed reservation does not advance the in-memory ceiling,
@@ -207,6 +221,8 @@ crc32
 ```
 
 Segments are immutable, which turns retention into "unlink a file and delete a catalog row".
+Each segment is written to a unique temp file, fsynced, renamed into place, and the metrics
+directory is fsynced before the flush reports success.
 
 ### 3.4 Read path
 
@@ -289,6 +305,8 @@ A worker that is killed mid-run leaves an expired lease; the next tick reclaims 
 5. **Ids are burned, not recycled.** This includes reserved blocks for entities, relations and
    metric series, even when only some ids in the block reached durable catalog rows.
 6. **SQLite holds metadata only.** If a query needs the graph, it does not touch SQLite.
+7. **A WAL truncation happens only under the graph write lock after a durable snapshot of
+   exactly the current `commit_seq`.** If a newer commit exists, the WAL is kept.
 
 ## 8. File formats at a glance
 

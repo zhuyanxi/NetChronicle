@@ -187,25 +187,47 @@ impl WalWriter {
         crate::failpoints::hit(crate::failpoints::names::WAL_TRUNCATE_BEFORE)
             .map_err(|msg| NcError::Wal { seq: 0, msg })?;
         let mut state = self.state.lock();
-        state
-            .file
-            .set_len(0)
-            .map_err(|e| NcError::io(state.path.display().to_string(), e))?;
-        state
-            .file
-            .seek(std::io::SeekFrom::Start(0))
-            .map_err(|e| NcError::io(state.path.display().to_string(), e))?;
-        state
-            .file
-            .write_all(MAGIC)
-            .map_err(|e| NcError::io(state.path.display().to_string(), e))?;
-        state
-            .file
-            .sync_all()
-            .map_err(|e| NcError::io(state.path.display().to_string(), e))?;
+        // Replace the log with a fresh header only file. A failure before the
+        // rename leaves the old log (and the writer's handle to it) untouched;
+        // a failure after the rename leaves a valid header only log.
+        let tmp = crate::fsutil::temp_sibling(&state.path);
+        let prepare = (|| -> NcResult<File> {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .map_err(|e| NcError::io(tmp.display().to_string(), e))?;
+            file.write_all(MAGIC)
+                .map_err(|e| NcError::io(tmp.display().to_string(), e))?;
+            file.sync_all()
+                .map_err(|e| NcError::io(tmp.display().to_string(), e))?;
+            drop(file);
+            OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&tmp)
+                .map_err(|e| NcError::io(tmp.display().to_string(), e))
+        })();
+        let new_file = match prepare {
+            Ok(file) => file,
+            Err(err) => {
+                crate::fsutil::remove_temp(&tmp);
+                return Err(err);
+            }
+        };
+        if let Err(err) = std::fs::rename(&tmp, &state.path) {
+            crate::fsutil::remove_temp(&tmp);
+            return Err(NcError::io(state.path.display().to_string(), err));
+        }
+        // The rename replaced the path; switch the writer before any fallible
+        // directory sync so state never keeps appending to the old inode.
+        state.file = new_file;
         state.bytes = HEADER_LEN as u64;
         state.batches = 0;
+        let parent_sync = crate::fsutil::sync_parent_dir(&state.path);
         drop(state);
+        parent_sync?;
         #[cfg(feature = "test-failpoints")]
         crate::failpoints::hit(crate::failpoints::names::WAL_TRUNCATE_AFTER)
             .map_err(|msg| NcError::Wal { seq: 0, msg })?;

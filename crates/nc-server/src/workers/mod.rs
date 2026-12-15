@@ -146,14 +146,24 @@ fn run_job(state: &AppState, kind: &str) -> Result<String, String> {
             })
         }
         "graph_checkpoint" => {
-            let before = state.db.stats();
-            match state.db.checkpoint_graph().map_err(|e| e.to_string())? {
-                Some(bytes) => {
+            match state
+                .db
+                .checkpoint_graph_report()
+                .map_err(|e| e.to_string())?
+            {
+                Some(report) => {
                     state.db.sync_wal().map_err(|e| e.to_string())?;
-                    Ok(format!(
-                        "snapshot {bytes} bytes at commit_seq {}",
-                        before.commit_seq
-                    ))
+                    if report.wal_truncated {
+                        Ok(format!(
+                            "snapshot {} bytes at commit_seq {}",
+                            report.bytes, report.commit_seq
+                        ))
+                    } else {
+                        Ok(format!(
+                            "snapshot {} bytes at commit_seq {} (WAL retained for newer commits)",
+                            report.bytes, report.commit_seq
+                        ))
+                    }
                 }
                 None => Ok("nothing to checkpoint".to_string()),
             }

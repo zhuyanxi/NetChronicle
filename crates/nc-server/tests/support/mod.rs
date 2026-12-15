@@ -130,6 +130,7 @@ impl ServerProcess {
             .arg(data_dir)
             .arg("--bind")
             .arg(addr.to_string());
+        command.env("NC_WORKERS", if no_workers { "false" } else { "true" });
         if no_workers {
             command.arg("--no-workers");
         }

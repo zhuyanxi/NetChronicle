@@ -34,12 +34,13 @@ pub mod db;
 pub mod error;
 #[cfg(feature = "test-failpoints")]
 pub mod failpoints;
+mod fsutil;
 pub mod graph;
 pub mod metrics;
 pub mod model;
 pub mod query;
 
-pub use db::{Catalog, Database, DbConfig, DbStats, SegmentRow, SeriesRow};
+pub use db::{Catalog, CheckpointReport, Database, DbConfig, DbStats, SegmentRow, SeriesRow};
 pub use error::{NcError, NcResult};
 pub use graph::store::IdKind;
 pub use model::{

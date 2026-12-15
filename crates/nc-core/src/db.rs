@@ -148,6 +148,20 @@ pub struct DbStats {
     pub segment_bytes: u64,
 }
 
+/// Outcome of one graph checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointReport {
+    /// Size of the written snapshot in bytes.
+    pub bytes: u64,
+    /// Commit sequence actually covered by the snapshot.
+    pub commit_seq: u64,
+    /// Whether the WAL was truncated to its header.
+    ///
+    /// False when a commit landed after the snapshot was captured; the WAL is
+    /// then retained so recovery can replay that commit.
+    pub wal_truncated: bool,
+}
+
 /// The engine instance.
 pub struct Database {
     dir: PathBuf,
@@ -158,6 +172,8 @@ pub struct Database {
     wal: Option<Arc<WalWriter>>,
     /// Set after a metric flush so the catalog worker knows to persist rows.
     dirty_metrics: parking_lot::Mutex<bool>,
+    /// Serialises in-process checkpoints (worker, manual job, shutdown).
+    checkpoint_lock: parking_lot::Mutex<()>,
 }
 
 impl std::fmt::Debug for Database {
@@ -318,6 +334,7 @@ impl Database {
             catalog,
             wal: Some(wal),
             dirty_metrics: parking_lot::Mutex::new(false),
+            checkpoint_lock: parking_lot::Mutex::new(()),
         })
     }
 
@@ -364,38 +381,82 @@ impl Database {
         Ok(r)
     }
 
-    /// Writes a graph snapshot and truncates the log.
+    /// Writes a graph snapshot and truncates the log when no newer commit exists.
     ///
     /// Returns the number of bytes the snapshot occupies, or None when there
-    /// was nothing to checkpoint.
+    /// was nothing to checkpoint. Use [`Self::checkpoint_graph_report`] when
+    /// the exact commit sequence covered by the snapshot is needed.
     pub fn checkpoint_graph(&self) -> NcResult<Option<u64>> {
+        Ok(self.checkpoint_graph_report()?.map(|report| report.bytes))
+    }
+
+    /// Writes a graph snapshot and reports exactly what it covered.
+    ///
+    /// Checkpoints are single-flight in-process. The snapshot is first written
+    /// to a unique temp file, fsynced, renamed into place and the parent
+    /// directory is fsynced. Only then is the graph write lock reacquired: if
+    /// `commit_seq` still equals the snapshot sequence the WAL is truncated
+    /// under that lock; if any commit landed while the snapshot was written,
+    /// the WAL is retained for the next checkpoint and for recovery.
+    pub fn checkpoint_graph_report(&self) -> NcResult<Option<CheckpointReport>> {
+        let _guard = self.checkpoint_lock.lock();
         let snapshot = self.graph.read(GraphSnapshot::capture);
+        let commit_seq = snapshot.commit_seq;
         let path = self.dir.join("graph").join("snapshot.ncs");
         let bytes = snapshot.save(&path)?;
+        let wal_truncated = self.truncate_wal_after_snapshot(commit_seq)?;
+        Ok(Some(CheckpointReport {
+            bytes,
+            commit_seq,
+            wal_truncated,
+        }))
+    }
 
-        // Truncate only after the snapshot is durably on disk: a crash between
-        // the two steps replays records that are already in the snapshot, which
-        // the seq filter then ignores.
-        #[cfg(feature = "test-failpoints")]
-        crate::failpoints::hit(crate::failpoints::names::WAL_DETACH_BEFORE)
-            .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
-        let log = self.graph.detach_log();
-        #[cfg(feature = "test-failpoints")]
-        crate::failpoints::hit(crate::failpoints::names::WAL_DETACH_AFTER)
-            .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
-        if let Some(wal) = self.wal.as_ref() {
-            wal.truncate()?;
-        }
-        if let Some(log) = log {
+    /// Truncates the WAL only if no commit landed after `covered_seq`.
+    ///
+    /// Detach, truncate and re-attach all happen while the graph write lock is
+    /// held, so a concurrent commit either precedes the check (and is in the
+    /// snapshot) or waits until the log is attached again. Every failure path
+    /// re-attaches the log before returning.
+    fn truncate_wal_after_snapshot(&self, covered_seq: u64) -> NcResult<bool> {
+        self.graph.write(|g| {
+            if g.commit_seq != covered_seq {
+                return Ok(false);
+            }
+            let Some(wal) = self.wal.as_ref() else {
+                return Ok(false);
+            };
             #[cfg(feature = "test-failpoints")]
-            crate::failpoints::hit(crate::failpoints::names::WAL_ATTACH_BEFORE)
+            crate::failpoints::hit(crate::failpoints::names::WAL_DETACH_BEFORE)
                 .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
+            let Some(log) = self.graph.detach_log() else {
+                tracing::warn!("commit log was not attached; skipping checkpoint truncation");
+                return Ok(false);
+            };
+            #[cfg(feature = "test-failpoints")]
+            if let Err(msg) = crate::failpoints::hit(crate::failpoints::names::WAL_DETACH_AFTER) {
+                self.graph.attach_log(log);
+                return Err(NcError::Unavailable(format!("injected failure: {msg}")));
+            }
+            let truncate_result = wal.truncate();
+            #[cfg(feature = "test-failpoints")]
+            let attach_before = crate::failpoints::hit(crate::failpoints::names::WAL_ATTACH_BEFORE);
+            #[cfg(not(feature = "test-failpoints"))]
+            let attach_before: Result<(), String> = Ok(());
             self.graph.attach_log(log);
             #[cfg(feature = "test-failpoints")]
-            crate::failpoints::hit(crate::failpoints::names::WAL_ATTACH_AFTER)
-                .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
-        }
-        Ok(Some(bytes))
+            let attach_after = crate::failpoints::hit(crate::failpoints::names::WAL_ATTACH_AFTER);
+            #[cfg(not(feature = "test-failpoints"))]
+            let attach_after: Result<(), String> = Ok(());
+            truncate_result?;
+            if let Err(msg) = attach_before {
+                return Err(NcError::Unavailable(format!("injected failure: {msg}")));
+            }
+            if let Err(msg) = attach_after {
+                return Err(NcError::Unavailable(format!("injected failure: {msg}")));
+            }
+            Ok(true)
+        })
     }
 
     /// Seals buffered metric points into a new segment and records it.

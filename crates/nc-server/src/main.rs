@@ -161,8 +161,15 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         .await
         .context("serving")?;
 
-    let _ = state.db.flush_metrics();
-    let _ = state.db.checkpoint_graph();
+    if let Err(err) = state.db.flush_metrics() {
+        tracing::warn!(error = %err, "shutdown metric flush failed");
+    }
+    if let Err(err) = state.db.checkpoint_graph() {
+        tracing::warn!(error = %err, "shutdown graph checkpoint failed");
+    }
+    if let Err(err) = state.db.sync_wal() {
+        tracing::warn!(error = %err, "shutdown WAL sync failed");
+    }
     let _ = state.scheduler.release_lease("scheduler", &state.worker_id);
     tracing::info!("netchronicle stopped");
     Ok(())
