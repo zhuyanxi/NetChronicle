@@ -268,7 +268,6 @@ fn checkpoint_job_reports_actual_snapshot_commit_seq() {
 }
 
 #[test]
-#[ignore = "blocked by NC-007: a segment whose catalog row failed is never re-registered"]
 fn catalog_segment_failure_is_recoverable() {
     let _session = session();
     let tmp = tempfile::tempdir().unwrap();
@@ -318,7 +317,6 @@ fn catalog_segment_failure_is_recoverable() {
 }
 
 #[test]
-#[ignore = "blocked by NC-007: segment and series rows are written in separate transactions"]
 fn catalog_series_failure_is_recoverable() {
     let _session = session();
     let tmp = tempfile::tempdir().unwrap();

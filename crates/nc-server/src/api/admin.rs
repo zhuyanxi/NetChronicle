@@ -15,18 +15,42 @@ use crate::state::AppState;
     path = "/v1/health",
     tag = "Operations",
     summary = "Health check",
-    responses((status = 200, description = "Service and metadata health", body = Value))
+    responses((status = 200, description = "Service, metadata and metric reconciliation health", body = Value))
 )]
 pub async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
     let integrity = st.meta.integrity_ok();
     let commit_seq = st.db.stats().commit_seq;
+    let recovery = st.db.metrics_recovery();
+    let metrics_ok = recovery.healthy();
+    let status = if integrity && metrics_ok {
+        "ok"
+    } else {
+        "degraded"
+    };
     Json(json!({
-        "status": if integrity { "ok" } else { "degraded" },
+        "status": status,
         "version": nc_core::VERSION,
         "worker_id": st.worker_id,
         "started_at": st.started_at,
         "commit_seq": commit_seq,
         "metadata_ok": integrity,
+        "metrics_ok": metrics_ok,
+        "metrics_reconciliation": {
+            "healthy": metrics_ok,
+            "scanned_files": recovery.scanned_files,
+            "catalog_segments": recovery.catalog_segments,
+            "valid_segments": recovery.valid_segments,
+            "imported_orphans": recovery.imported_orphans,
+            "repaired_segment_rows": recovery.repaired_segment_rows,
+            "removed_missing_rows": recovery.removed_missing_rows,
+            "removed_corrupt_rows": recovery.removed_corrupt_rows,
+            "quarantined_files": recovery.quarantined_files,
+            "sidecars_recovered": recovery.sidecars_recovered,
+            "orphan_sidecars_removed": recovery.orphan_sidecars_removed,
+            "stale_temps_removed": recovery.stale_temps_removed,
+            "issues": recovery.issues,
+        },
+        "warnings": recovery.issues,
         "workers_enabled": st.config.workers,
     }))
 }

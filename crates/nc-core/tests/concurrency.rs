@@ -9,11 +9,11 @@
 mod support;
 
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use nc_core::db::{CheckpointReport, Database};
+use nc_core::db::{Catalog, CheckpointReport, Database};
 use nc_core::failpoints::{self, names, session, PauseHandle};
 use nc_core::graph::store::CommitResult;
 use nc_core::metrics::store::Owner;
@@ -229,6 +229,235 @@ fn checkpoint_report_uses_snapshot_seq_and_retains_wal() {
 }
 
 #[test]
+fn metrics_flush_write_failure_keeps_buffered_points() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let db = open_db(&dir, Arc::new(MemCatalog::default()));
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+    assert_eq!(db.metrics().buffered_points(), 1);
+
+    failpoints::fail(names::SEGMENT_WRITE_BEFORE);
+    assert!(
+        db.flush_metrics().is_err(),
+        "injected segment write failure must surface"
+    );
+
+    assert_eq!(
+        db.metrics().buffered_points(),
+        1,
+        "a failed flush must not discard acknowledged points"
+    );
+    assert_eq!(point_count(&db, 1).unwrap(), 1);
+}
+
+#[test]
+fn metrics_flush_inflight_points_remain_readable() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let db = Arc::new(open_db(&dir, Arc::new(MemCatalog::default())));
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+
+    let pause = failpoints::pause(names::METRICS_FLUSH_BEFORE_WRITE);
+    let db_flush = Arc::clone(&db);
+    let flush = thread::spawn(move || db_flush.flush_metrics());
+    if !pause.wait_reached(Duration::from_secs(5)) {
+        pause.release();
+        let _ = flush.join();
+        panic!("flush did not reach failpoint");
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let db_reader = Arc::clone(&db);
+    let reader = thread::spawn(move || {
+        let result = point_count(&db_reader, 1);
+        let _ = tx.send(result);
+    });
+    let early = rx.recv_timeout(Duration::from_millis(300));
+    pause.release();
+    let flush_result = flush.join().expect("flush thread panicked");
+    let read_result = match early {
+        Ok(result) => result,
+        Err(_) => rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader did not report a result"),
+    };
+    reader.join().expect("reader thread panicked");
+
+    assert!(flush_result.is_ok(), "flush failed: {flush_result:?}");
+    assert_eq!(
+        read_result.unwrap_or_else(|e| panic!("concurrent read failed: {e}")),
+        1,
+        "a concurrent read must observe buffered points while flush is in flight"
+    );
+    assert_eq!(point_count(&db, 1).unwrap(), 1);
+}
+
+#[test]
+fn metrics_gc_remove_does_not_break_concurrent_reads() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let db = Arc::new(open_db(&dir, Arc::new(MemCatalog::default())));
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+    db.flush_metrics().unwrap();
+    assert_eq!(db.stats().segments, 1);
+
+    let pause = failpoints::pause(names::METRICS_GC_REMOVE_AFTER);
+    let db_gc = Arc::clone(&db);
+    let gc = thread::spawn(move || db_gc.gc_metrics(2_000));
+    if !pause.wait_reached(Duration::from_secs(5)) {
+        pause.release();
+        let _ = gc.join();
+        panic!("gc did not reach failpoint");
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let db_reader = Arc::clone(&db);
+    let reader = thread::spawn(move || {
+        let result = point_count(&db_reader, 1);
+        let _ = tx.send(result);
+    });
+    let early = rx.recv_timeout(Duration::from_millis(300));
+    pause.release();
+    let gc_result = gc.join().expect("gc thread panicked");
+    let read_result = match early {
+        Ok(result) => result,
+        Err(_) => rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader did not report a result"),
+    };
+    reader.join().expect("reader thread panicked");
+
+    assert!(gc_result.is_ok(), "gc failed: {gc_result:?}");
+    if let Err(err) = read_result {
+        assert!(
+            !matches!(err, NcError::Io { .. }),
+            "concurrent read surfaced an IO error after GC unlink: {err}"
+        );
+        panic!("concurrent read must stay healthy during GC: {err}");
+    }
+}
+
+#[test]
+fn metrics_flush_inflight_reads_and_ingests_are_whole() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = Arc::new(open_db(&dir, Arc::clone(&catalog)));
+    db.ingest_metrics(&[
+        sample(1, "rps", 1_000, 1.0),
+        sample(1, "rps", 2_000, 2.0),
+        sample(1, "rps", 3_000, 3.0),
+    ])
+    .unwrap();
+
+    let pause = failpoints::pause(names::METRICS_FLUSH_BEFORE_WRITE);
+    let db_flush = Arc::clone(&db);
+    let flush = thread::spawn(move || db_flush.flush_metrics());
+    if !pause.wait_reached(Duration::from_secs(5)) {
+        pause.release();
+        let _ = flush.join();
+        panic!("flush did not reach failpoint");
+    }
+
+    // Reads must see the whole buffered set while the segment write is paused.
+    assert_eq!(point_count(&db, 1).unwrap(), 3);
+    // A point ingested during the flush must survive and stay buffered.
+    db.ingest_metrics(&[sample(1, "rps", 4_000, 4.0)]).unwrap();
+    assert_eq!(point_count(&db, 1).unwrap(), 4);
+    pause.release();
+
+    let flush_result = flush.join().expect("flush thread panicked");
+    assert!(flush_result.is_ok(), "flush failed: {flush_result:?}");
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(
+        db.stats().buffered_points,
+        1,
+        "only the point ingested during the flush remains buffered"
+    );
+    assert_eq!(
+        point_count(&db, 1).unwrap(),
+        4,
+        "no gap or duplicate after publish"
+    );
+    let series = db
+        .metrics()
+        .find_series(Owner::Relation(RelationId(1)), "rps")
+        .unwrap();
+    let points = db.metrics().range(series, 0, 10_000).unwrap();
+    assert_eq!(
+        points.iter().map(|p| p.value).collect::<Vec<_>>(),
+        vec![1.0, 2.0, 3.0, 4.0]
+    );
+
+    db.flush_metrics().unwrap().expect("second segment");
+    assert_eq!(db.stats().segments, 2);
+    assert_eq!(
+        point_count(&db, 1).unwrap(),
+        4,
+        "second flush must not duplicate"
+    );
+    assert_eq!(catalog.load_segments().unwrap().len(), 2);
+}
+
+#[test]
+fn concurrent_metric_flushes_are_serialized() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = Arc::new(open_db(&dir, Arc::clone(&catalog)));
+    let batch: Vec<_> = (0..100)
+        .map(|i| sample(1, "rps", 1_000 + i * 30, i as f64))
+        .collect();
+    db.ingest_metrics(&batch).unwrap();
+
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            db.flush_metrics()
+        }));
+    }
+    barrier.wait();
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("flush thread panicked"))
+        .collect();
+    let sealed = results
+        .iter()
+        .filter(|result| matches!(result, Ok(Some(_))))
+        .count();
+    let empty = results
+        .iter()
+        .filter(|result| matches!(result, Ok(None)))
+        .count();
+    assert_eq!(
+        sealed, 1,
+        "exactly one concurrent flush must seal: {results:?}"
+    );
+    assert_eq!(
+        empty, 1,
+        "the second flush must observe empty buffers: {results:?}"
+    );
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(db.metrics().buffered_points(), 0);
+    assert_eq!(point_count(&db, 1).unwrap(), 100);
+    assert_eq!(catalog.load_segments().unwrap().len(), 1);
+    drop(db);
+
+    let db = try_open_db(&dir, Arc::clone(&catalog)).expect("reopen");
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(point_count(&db, 1).unwrap(), 100);
+}
+
+#[test]
 fn concurrent_checkpoints_are_serialized() {
     let _session = session();
     let tmp = tempfile::tempdir().unwrap();
@@ -294,119 +523,4 @@ fn concurrent_checkpoints_are_serialized() {
     );
     let db = try_open_db(&dir, catalog).expect("reopen after concurrent checkpoints");
     assert_eq!(db.stats().entities, 1);
-}
-
-#[test]
-#[ignore = "blocked by NC-006: flush removes buffers before the segment is published"]
-fn metrics_flush_write_failure_keeps_buffered_points() {
-    let _session = session();
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("data");
-    let db = open_db(&dir, Arc::new(MemCatalog::default()));
-    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
-    assert_eq!(db.metrics().buffered_points(), 1);
-
-    failpoints::fail(names::SEGMENT_WRITE_BEFORE);
-    assert!(
-        db.flush_metrics().is_err(),
-        "injected segment write failure must surface"
-    );
-
-    assert_eq!(
-        db.metrics().buffered_points(),
-        1,
-        "a failed flush must not discard acknowledged points"
-    );
-    assert_eq!(point_count(&db, 1).unwrap(), 1);
-}
-
-#[test]
-#[ignore = "blocked by NC-006: readers see neither the buffer nor the segment during flush"]
-fn metrics_flush_inflight_points_remain_readable() {
-    let _session = session();
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("data");
-    let db = Arc::new(open_db(&dir, Arc::new(MemCatalog::default())));
-    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
-
-    let pause = failpoints::pause(names::METRICS_FLUSH_BEFORE_WRITE);
-    let db_flush = Arc::clone(&db);
-    let flush = thread::spawn(move || db_flush.flush_metrics());
-    if !pause.wait_reached(Duration::from_secs(5)) {
-        pause.release();
-        let _ = flush.join();
-        panic!("flush did not reach failpoint");
-    }
-
-    let (tx, rx) = mpsc::channel();
-    let db_reader = Arc::clone(&db);
-    let reader = thread::spawn(move || {
-        let result = point_count(&db_reader, 1);
-        let _ = tx.send(result);
-    });
-    let early = rx.recv_timeout(Duration::from_millis(300));
-    pause.release();
-    let flush_result = flush.join().expect("flush thread panicked");
-    let read_result = match early {
-        Ok(result) => result,
-        Err(_) => rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("reader did not report a result"),
-    };
-    reader.join().expect("reader thread panicked");
-
-    assert!(flush_result.is_ok(), "flush failed: {flush_result:?}");
-    assert_eq!(
-        read_result.unwrap_or_else(|e| panic!("concurrent read failed: {e}")),
-        1,
-        "a concurrent read must observe buffered points while flush is in flight"
-    );
-    assert_eq!(point_count(&db, 1).unwrap(), 1);
-}
-
-#[test]
-#[ignore = "blocked by NC-007: GC unlinks a segment before removing its catalog entry"]
-fn metrics_gc_remove_does_not_break_concurrent_reads() {
-    let _session = session();
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("data");
-    let db = Arc::new(open_db(&dir, Arc::new(MemCatalog::default())));
-    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
-    db.flush_metrics().unwrap();
-    assert_eq!(db.stats().segments, 1);
-
-    let pause = failpoints::pause(names::METRICS_GC_REMOVE_AFTER);
-    let db_gc = Arc::clone(&db);
-    let gc = thread::spawn(move || db_gc.gc_metrics(2_000));
-    if !pause.wait_reached(Duration::from_secs(5)) {
-        pause.release();
-        let _ = gc.join();
-        panic!("gc did not reach failpoint");
-    }
-
-    let (tx, rx) = mpsc::channel();
-    let db_reader = Arc::clone(&db);
-    let reader = thread::spawn(move || {
-        let result = point_count(&db_reader, 1);
-        let _ = tx.send(result);
-    });
-    let early = rx.recv_timeout(Duration::from_millis(300));
-    pause.release();
-    let gc_result = gc.join().expect("gc thread panicked");
-    let read_result = match early {
-        Ok(result) => result,
-        Err(_) => rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("reader did not report a result"),
-    };
-    reader.join().expect("reader thread panicked");
-
-    assert!(gc_result.is_ok(), "gc failed: {gc_result:?}");
-    if let Err(err) = read_result {
-        assert!(
-            !matches!(err, NcError::Io { .. }),
-            "concurrent read surfaced an IO error after GC unlink: {err}"
-        );
-        panic!("concurrent read must stay healthy during GC: {err}");
-    }
 }

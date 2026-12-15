@@ -116,6 +116,16 @@ curl -X POST localhost:8080/v1/metrics -H 'content-type: application/json' -d '{
 
 也支持逐点形式（`{"samples":[{"ts":...,"metrics":{...}}]}`），并且同一请求中可以混用两种形式。对于关系未知的样本，系统会**统计并报告**数量，绝不会静默丢弃；详见响应中的 `skipped_unknown_relations`。
 
+#### 指标持久性与 ACK 语义
+
+`POST /v1/metrics` 返回成功表示数据点已进入内存热缓冲，**并不代表已落盘**：
+
+* **flush 成功前**：已 ACK 的点仅在内存中；进程崩溃、强杀或存储故障可能丢失上一次成功 flush 之后的所有点。
+* **使用 `--no-workers` 或 `metrics.flush` 任务持续失败时**：没有自动封存，丢失窗口会持续扩大，直到一次 flush 成功（可手动调用 `POST /v1/jobs/metrics.flush/run`，或通过优雅关机触发）。
+* **flush 进行中**：缓冲区保持可读，直到 segment 文件、恢复 sidecar 和指标目录行全部持久化；并发读不会出现空窗；写失败可重试，不丢点也不重复；并发 flush 串行化。
+* **崩溃重启后**：启动对账会扫描 `metrics/*.ncm` 与 SQLite：导入可恢复的孤儿段（必要时从 sidecar 重建缺失的 owner/指标映射），隔离损坏或无法映射的文件，并移除悬空目录行。结果写入启动日志与 `/v1/health`（`metrics_ok`、`metrics_reconciliation`、`warnings`）；任何问题都会使健康状态变为 `degraded`。
+* 当前版本不提供指标 WAL 或同步写入；"ACK" 仅表示已进入缓冲，不代表持久化（详见 [docs/api.md](docs/api.md) 与 [docs/architecture.md](docs/architecture.md)）。
+
 ---
 
 ## 读取数据
@@ -181,11 +191,14 @@ nc-data/
       graph.wal             从快照之后开始追加的提交日志
     metrics/
       seg-0000000001.ncm    不可变列式数据段（delta-of-delta + XOR + zstd）
+      seg-0000000001.ncm.sidecar
+                            进行中 flush 的 owner/指标恢复元数据（临时文件）
   meta.db                   SQLite 元数据：id 水位、身份注册表、指标目录、
                             数据段目录、任务计划和租约
 ```
 
 图数据和指标数据不会写入 SQLite；SQLite 只保存与它们**相关的元数据**。id 一经分配便永不复用；崩溃可能导致 id 被空耗，但绝不会回收后再次分配。
+sidecar 只在 flush 进行中（或崩溃后来不及清理时）存在，segment 目录行持久化后即被移除。
 
 ---
 
@@ -255,6 +268,7 @@ cargo clippy --all-targets -- -D warnings
 * p99 是精确计算的，因此需要从原始数据点解码；目前没有使用近似草图。
 * 没有身份验证。请绑定到回环地址，或将服务置于网关之后。
 * 不支持多写入者；调度器租约仅作参考，并不提供强制互斥。
+* 指标点在 flush 成功前只存在于内存缓冲中，崩溃可能丢失未 flush 的点；启动对账可能隔离损坏的 segment，并通过降级的健康状态暴露问题。
 
 内部实现和设计理由见 [docs/architecture.md](docs/architecture.md)；设计决策及其与 AeonG、AletheiaDB 和 VMware 时态图的关联见 [docs/research/00-synthesis.md](docs/research/00-synthesis.md)。
 

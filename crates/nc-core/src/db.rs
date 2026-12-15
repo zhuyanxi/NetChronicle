@@ -22,7 +22,7 @@
 //! in `nc-server`; the facade only exposes the operations those layers need, so a
 //! binary embedding NetChronicle can drive it directly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -32,8 +32,10 @@ use crate::graph::store::{
     CommitLog, CommitResult, EntityEvent, GraphOp, GraphStore, IdHighWater, IdKind, RelationEvent,
 };
 use crate::graph::wal::{self, SyncMode, WalWriter};
-use crate::metrics::segment::SegmentMeta;
-use crate::metrics::store::{MetricIngestResult, MetricSample, MetricStore, Owner};
+use crate::metrics::reconcile::{self, ReconciledMetrics};
+use crate::metrics::segment::{self, SegmentMeta};
+use crate::metrics::sidecar;
+use crate::metrics::store::{FlushWrite, MetricIngestResult, MetricSample, MetricStore, Owner};
 use crate::model::{now_micros, Tick};
 use crate::query::QueryEngine;
 
@@ -162,6 +164,52 @@ pub struct CheckpointReport {
     pub wal_truncated: bool,
 }
 
+/// Outcome of the startup metric-store reconciliation.
+///
+/// The reconciler scans `metrics/*.ncm` and the SQLite segment/series/symbol
+/// catalog in both directions. Recoverable orphans are imported; missing,
+/// corrupt or unmappable files/rows are quarantined/removed and recorded as
+/// issues instead of being silently ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetricRecovery {
+    /// Segment-looking files inspected in the metrics directory.
+    pub scanned_files: usize,
+    /// Segment rows present in the catalog before reconciliation.
+    pub catalog_segments: usize,
+    /// Segments loaded into memory after reconciliation.
+    pub valid_segments: usize,
+    /// Valid orphan files imported into the catalog and memory.
+    pub imported_orphans: usize,
+    /// Existing catalog rows whose metadata disagreed with a valid file and were repaired.
+    pub repaired_segment_rows: usize,
+    /// Dangling catalog rows removed because their segment file was missing.
+    pub removed_missing_rows: usize,
+    /// Catalog rows removed because the corresponding file was corrupt/unmappable.
+    pub removed_corrupt_rows: usize,
+    /// Corrupt/unmappable segment files moved aside with a `.corrupt` suffix.
+    pub quarantined_files: usize,
+    /// Sidecars whose owner/metric metadata was used to rebuild missing rows.
+    pub sidecars_recovered: usize,
+    /// Orphan sidecars (no segment file) removed at startup.
+    pub orphan_sidecars_removed: usize,
+    /// Stale `.tmp` files left by an interrupted write and removed at startup.
+    pub stale_temps_removed: usize,
+    /// Human-readable reconciliation problems. Empty means healthy.
+    pub issues: Vec<String>,
+}
+
+impl MetricRecovery {
+    /// True when reconciliation found no unrecoverable or suspicious state.
+    pub fn healthy(&self) -> bool {
+        self.issues.is_empty()
+    }
+}
+
+struct MetricDirtyState {
+    epoch: u64,
+    dirty: bool,
+}
+
 /// The engine instance.
 pub struct Database {
     dir: PathBuf,
@@ -171,7 +219,11 @@ pub struct Database {
     catalog: Option<Arc<dyn Catalog>>,
     wal: Option<Arc<WalWriter>>,
     /// Set after a metric flush so the catalog worker knows to persist rows.
-    dirty_metrics: parking_lot::Mutex<bool>,
+    dirty_metrics: parking_lot::Mutex<MetricDirtyState>,
+    /// Serialises metric flush/catalog/GC operations.
+    metric_maintenance: parking_lot::Mutex<()>,
+    /// Startup reconciliation result, exposed through `/v1/health`.
+    metric_recovery: MetricRecovery,
     /// Serialises in-process checkpoints (worker, manual job, shutdown).
     checkpoint_lock: parking_lot::Mutex<()>,
 }
@@ -283,32 +335,72 @@ impl Database {
             high_water.clone(),
         ));
 
-        // 4. Metric catalog.
+        // 4. Metric catalog + bidirectional startup reconciliation.
         let metrics = Arc::new(MetricStore::new(
             metrics_dir.clone(),
             high_water,
             config.compress_metrics,
         ));
-        if let Some(cat) = catalog.as_ref() {
+        let metric_recovery = if let Some(cat) = catalog.as_ref() {
             let symbols = cat.load_symbols()?;
-            let series = cat.load_series()?;
-            let segments = cat.load_segments()?;
-            let seg_metas: Vec<SegmentMeta> = segments
-                .iter()
-                .map(|s| SegmentMeta {
-                    id: s.id,
-                    path: dir.join(&s.path),
-                    start: s.start,
-                    end: s.end,
-                    series: s.series.clone(),
-                    bytes: s.bytes,
-                })
-                .collect();
-            metrics.restore_catalog(
+            let series_rows = cat.load_series()?;
+            let segment_rows = cat.load_segments()?;
+            let reconciled = reconcile::reconcile(
+                &dir,
+                &metrics_dir,
+                cat.as_ref(),
+                symbols,
+                series_rows,
+                segment_rows,
+            )?;
+            let ReconciledMetrics {
+                symbols,
+                series,
+                segments,
+                next_segment_min,
+                report,
+            } = reconciled;
+            metrics.restore_validated(
                 symbols,
                 series.iter().map(|s| (s.id, s.owner, s.metric)).collect(),
-                seg_metas,
+                segments,
                 series_high_water,
+            )?;
+            metrics.advance_next_segment(next_segment_min);
+            report
+        } else {
+            let (report, next_segment_min) = reconcile::reconcile_without_catalog(&metrics_dir)?;
+            metrics.advance_next_segment(next_segment_min);
+            report
+        };
+        if metric_recovery.healthy() {
+            tracing::info!(
+                scanned_files = metric_recovery.scanned_files,
+                valid_segments = metric_recovery.valid_segments,
+                imported_orphans = metric_recovery.imported_orphans,
+                repaired_segment_rows = metric_recovery.repaired_segment_rows,
+                removed_missing_rows = metric_recovery.removed_missing_rows,
+                removed_corrupt_rows = metric_recovery.removed_corrupt_rows,
+                quarantined_files = metric_recovery.quarantined_files,
+                sidecars_recovered = metric_recovery.sidecars_recovered,
+                orphan_sidecars_removed = metric_recovery.orphan_sidecars_removed,
+                stale_temps_removed = metric_recovery.stale_temps_removed,
+                "metric store reconciled"
+            );
+        } else {
+            for issue in &metric_recovery.issues {
+                tracing::warn!(issue = %issue, "metric store reconciliation issue");
+            }
+            tracing::warn!(
+                scanned_files = metric_recovery.scanned_files,
+                valid_segments = metric_recovery.valid_segments,
+                imported_orphans = metric_recovery.imported_orphans,
+                removed_missing_rows = metric_recovery.removed_missing_rows,
+                removed_corrupt_rows = metric_recovery.removed_corrupt_rows,
+                quarantined_files = metric_recovery.quarantined_files,
+                sidecars_recovered = metric_recovery.sidecars_recovered,
+                orphan_sidecars_removed = metric_recovery.orphan_sidecars_removed,
+                "metric store reconciled with issues"
             );
         }
 
@@ -333,7 +425,12 @@ impl Database {
             metrics,
             catalog,
             wal: Some(wal),
-            dirty_metrics: parking_lot::Mutex::new(false),
+            dirty_metrics: parking_lot::Mutex::new(MetricDirtyState {
+                epoch: 0,
+                dirty: false,
+            }),
+            metric_maintenance: parking_lot::Mutex::new(()),
+            metric_recovery,
             checkpoint_lock: parking_lot::Mutex::new(()),
         })
     }
@@ -358,6 +455,11 @@ impl Database {
         &self.metrics
     }
 
+    /// Startup metric-store reconciliation report.
+    pub fn metrics_recovery(&self) -> &MetricRecovery {
+        &self.metric_recovery
+    }
+
     /// Builds a read-only query engine over this database.
     pub fn query(&self) -> QueryEngine<'_> {
         QueryEngine::new(&self.graph, &self.metrics)
@@ -376,7 +478,9 @@ impl Database {
     pub fn ingest_metrics(&self, samples: &[MetricSample]) -> NcResult<MetricIngestResult> {
         let r = self.metrics.ingest(samples)?;
         if r.accepted > 0 {
-            *self.dirty_metrics.lock() = true;
+            let mut state = self.dirty_metrics.lock();
+            state.epoch = state.epoch.wrapping_add(1);
+            state.dirty = true;
         }
         Ok(r)
     }
@@ -460,75 +564,164 @@ impl Database {
     }
 
     /// Seals buffered metric points into a new segment and records it.
+    ///
+    /// Buffers stay readable and intact until the segment file, its recovery
+    /// sidecar, the metric symbols/series rows and the segment row are all
+    /// durable. Write order: sidecar → segment file → symbols → series →
+    /// segment row → publish in memory → remove sidecar. Any failure before
+    /// publication leaves the buffers available for a retry with the same
+    /// segment id; a crash after the file exists is recovered from the sidecar
+    /// and/or catalog at startup.
     pub fn flush_metrics(&self) -> NcResult<Option<SegmentMeta>> {
-        let meta = self.metrics.flush()?;
-        if let Some(m) = meta.as_ref() {
-            if let Some(cat) = self.catalog.as_ref() {
-                let rel = m
-                    .path
-                    .strip_prefix(&self.dir)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| m.path.to_string_lossy().to_string());
-                cat.save_segment(&SegmentRow {
-                    id: m.id,
-                    path: rel,
-                    start: m.start,
-                    end: m.end,
-                    series: m.series.clone(),
-                    bytes: m.bytes,
-                })?;
-                let rows: Vec<SeriesRow> = self
-                    .metrics
-                    .series_catalog()
-                    .into_iter()
-                    .map(|(id, owner, metric)| SeriesRow { id, owner, metric })
-                    .collect();
-                cat.save_series(&rows)?;
-                cat.save_symbols(&self.metrics.symbols())?;
-            }
-            *self.dirty_metrics.lock() = false;
+        let _maintenance = self.metric_maintenance.lock();
+        let _flush_guard = self.metrics.flush_guard();
+        let epoch = self.dirty_metrics.lock().epoch;
+        let Some(prepared) = self.metrics.prepare_flush()? else {
+            self.finish_metric_dirty(epoch);
+            return Ok(None);
+        };
+
+        let segment_id = prepared.segment_id();
+        let final_path = segment::segment_path(self.metrics.dir(), segment_id);
+        let sidecar_path = sidecar::sidecar_path(&final_path);
+        let sidecar_file = self.metrics.sidecar_for(&prepared);
+        if let Err(err) = sidecar::write(&sidecar_path, &sidecar_file) {
+            sidecar::remove(&sidecar_path);
+            return Err(err);
         }
-        Ok(meta)
+
+        let meta = match self.metrics.write_flush_file(&prepared) {
+            Ok(FlushWrite::Written(meta)) => meta,
+            Ok(FlushWrite::PublishedThenFailed { err, .. }) => {
+                // The file (and sidecar) are on disk; keep buffers intact so a
+                // retry rewrites the same id without duplicating points, and
+                // startup can import the file if the process crashes.
+                return Err(err);
+            }
+            Err(err) => {
+                if !final_path.is_file() {
+                    sidecar::remove(&sidecar_path);
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(cat) = self.catalog.as_deref() {
+            self.persist_metric_metadata(cat)?;
+            let row = self.segment_row(&meta);
+            cat.save_segment(&row)?;
+        }
+
+        self.metrics.commit_flush(&prepared, &meta)?;
+        sidecar::remove(&sidecar_path);
+        self.finish_metric_dirty(epoch);
+        MetricStore::after_flush_hook()?;
+        Ok(Some(meta))
+    }
+
+    fn finish_metric_dirty(&self, epoch: u64) {
+        let mut state = self.dirty_metrics.lock();
+        if state.epoch == epoch {
+            state.dirty = false;
+        }
+    }
+
+    fn segment_row(&self, meta: &SegmentMeta) -> SegmentRow {
+        let rel = meta
+            .path
+            .strip_prefix(&self.dir)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| meta.path.to_string_lossy().replace('\\', "/"));
+        SegmentRow {
+            id: meta.id,
+            path: rel,
+            start: meta.start,
+            end: meta.end,
+            series: meta.series.clone(),
+            bytes: meta.bytes,
+        }
+    }
+
+    fn persist_metric_metadata(&self, cat: &dyn Catalog) -> NcResult<()> {
+        let (symbols, series) = self.metrics.catalog_snapshot();
+        cat.save_symbols(&symbols)?;
+        let rows: Vec<SeriesRow> = series
+            .into_iter()
+            .map(|(id, owner, metric)| SeriesRow { id, owner, metric })
+            .collect();
+        cat.save_series(&rows)?;
+        Ok(())
     }
 
     /// True when metric catalog rows are waiting to be persisted.
     pub fn metrics_dirty(&self) -> bool {
-        *self.dirty_metrics.lock()
+        self.dirty_metrics.lock().dirty
     }
 
     /// Persists the metric catalog without sealing a new segment.
     pub fn persist_metric_catalog(&self) -> NcResult<()> {
-        if let Some(cat) = self.catalog.as_ref() {
-            let rows: Vec<SeriesRow> = self
-                .metrics
-                .series_catalog()
-                .into_iter()
-                .map(|(id, owner, metric)| SeriesRow { id, owner, metric })
-                .collect();
-            cat.save_series(&rows)?;
-            cat.save_symbols(&self.metrics.symbols())?;
+        let _maintenance = self.metric_maintenance.lock();
+        let _flush_guard = self.metrics.flush_guard();
+        let epoch = self.dirty_metrics.lock().epoch;
+        if let Some(cat) = self.catalog.as_deref() {
+            self.persist_metric_metadata(cat)?;
         }
-        *self.dirty_metrics.lock() = false;
+        self.finish_metric_dirty(epoch);
         Ok(())
     }
 
     /// Drops metric segments entirely older than `cutoff`.
     pub fn gc_metrics(&self, cutoff: Tick) -> NcResult<(usize, u64)> {
-        let (removed, bytes) = self.metrics.gc(cutoff)?;
-        if removed > 0 {
-            if let Some(cat) = self.catalog.as_ref() {
-                for seg in self.metrics.segments() {
-                    let _ = seg;
+        let _maintenance = self.metric_maintenance.lock();
+        let gc_result = self.metrics.gc(cutoff);
+        // Always sweep catalog rows whose segment was removed, even if a
+        // failpoint interrupted the GC after the file unlink (or a previous
+        // attempt failed while deleting the row).
+        let cleanup_result = self.cleanup_removed_segment_catalog();
+        match gc_result {
+            Ok(v) => {
+                cleanup_result?;
+                Ok(v)
+            }
+            Err(err) => {
+                if let Err(cleanup) = cleanup_result {
+                    tracing::warn!(
+                        error = %cleanup,
+                        "metric catalog cleanup failed after GC error"
+                    );
                 }
-                for row in cat.load_segments()? {
-                    let still = self.metrics.segments().iter().any(|s| s.id == row.id);
-                    if !still {
-                        cat.delete_segment(row.id)?;
-                    }
+                Err(err)
+            }
+        }
+    }
+
+    fn cleanup_removed_segment_catalog(&self) -> NcResult<()> {
+        let Some(cat) = self.catalog.as_deref() else {
+            return Ok(());
+        };
+        let live: HashSet<u64> = self.metrics.segments().into_iter().map(|m| m.id).collect();
+        let rows = cat.load_segments()?;
+        let mut first_err = None;
+        for row in rows {
+            if live.contains(&row.id) {
+                continue;
+            }
+            let path = self.dir.join(&row.path);
+            if path.exists() {
+                // The segment file still exists; leave the catalog row for
+                // startup reconciliation rather than deleting durable data.
+                continue;
+            }
+            if let Err(err) = cat.delete_segment(row.id) {
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
             }
         }
-        Ok((removed, bytes))
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Mirrors vertex and edge identities into the catalog.

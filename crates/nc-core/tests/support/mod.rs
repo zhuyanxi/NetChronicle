@@ -35,6 +35,30 @@ impl MemCatalog {
     pub fn high_water(&self, kind: IdKind) -> u64 {
         *self.watermarks.lock().get(kind.as_str()).unwrap_or(&0)
     }
+
+    /// Removes one persisted series row (simulates a crash between the segment
+    /// row and the series/symbol metadata transactions).
+    pub fn forget_series(&self, id: u64) {
+        self.series.lock().retain(|row| row.id != id);
+    }
+
+    /// Clears the persisted metric symbol table.
+    pub fn forget_symbols(&self) {
+        self.symbols.lock().clear();
+    }
+}
+
+fn meta_hook(name: &'static str) -> NcResult<()> {
+    #[cfg(feature = "test-failpoints")]
+    {
+        nc_core::failpoints::hit(name)
+            .map_err(|msg| NcError::Unavailable(format!("sqlite failpoint: {msg}")))?;
+    }
+    #[cfg(not(feature = "test-failpoints"))]
+    {
+        let _ = name;
+    }
+    Ok(())
 }
 
 impl Catalog for MemCatalog {
@@ -60,6 +84,7 @@ impl Catalog for MemCatalog {
     }
 
     fn save_segment(&self, row: &SegmentRow) -> NcResult<()> {
+        meta_hook("meta.save_segment.before")?;
         let mut rows = self.segments.lock();
         rows.retain(|s| s.id != row.id);
         rows.push(row.clone());
@@ -71,11 +96,13 @@ impl Catalog for MemCatalog {
     }
 
     fn delete_segment(&self, id: u64) -> NcResult<()> {
+        meta_hook("meta.delete_segment.before")?;
         self.segments.lock().retain(|s| s.id != id);
         Ok(())
     }
 
     fn save_series(&self, rows: &[SeriesRow]) -> NcResult<()> {
+        meta_hook("meta.save_series.before")?;
         let mut stored = self.series.lock();
         for row in rows {
             stored.retain(|s| s.id != row.id);
@@ -89,6 +116,7 @@ impl Catalog for MemCatalog {
     }
 
     fn save_symbols(&self, names: &[String]) -> NcResult<()> {
+        meta_hook("meta.save_symbols.before")?;
         *self.symbols.lock() = names.to_vec();
         Ok(())
     }

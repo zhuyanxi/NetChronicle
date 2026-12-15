@@ -5,6 +5,9 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use nc_core::db::Catalog;
+use nc_core::metrics::store::{MetricSample, Owner};
+use nc_core::RelationId;
 use nc_server::api::router;
 use nc_server::config::ServerConfig;
 use nc_server::demo::{BASE, STEP};
@@ -75,11 +78,126 @@ async fn health_and_capabilities() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["status"], "ok");
     assert_eq!(v["metadata_ok"], true);
+    assert_eq!(v["metrics_ok"], true);
+    assert_eq!(v["metrics_reconciliation"]["healthy"], true);
+    assert_eq!(v["metrics_reconciliation"]["valid_segments"], 0);
+    assert_eq!(v["warnings"].as_array().unwrap().len(), 0);
 
     let (s, v) = get(&h, "/v1/capabilities").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["interval_semantics"], "half_open");
     assert_eq!(v["time_unit"], "microseconds_since_epoch");
+}
+
+#[tokio::test]
+async fn corrupt_metric_segment_degrades_health_but_keeps_queries_healthy() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cfg = ServerConfig {
+        data_dir: data_dir.clone(),
+        workers: false,
+        ..ServerConfig::default()
+    };
+    let seg_path = {
+        let state = AppState::open(cfg.clone()).unwrap();
+        state
+            .db
+            .ingest_metrics(&[MetricSample {
+                owner: Owner::Relation(RelationId(1)),
+                metric: "rps".into(),
+                ts: 1_000,
+                value: 42.0,
+            }])
+            .unwrap();
+        state.db.flush_metrics().unwrap().expect("segment");
+        state.db.metrics().segments()[0].path.clone()
+    };
+    let mut bytes = std::fs::read(&seg_path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&seg_path, bytes).unwrap();
+
+    let state = AppState::open(cfg).expect("startup must quarantine, not crash");
+    let app = router(state.clone());
+    let h = Harness { app, state };
+    let (s, v) = get(&h, "/v1/health").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["status"], "degraded");
+    assert_eq!(v["metadata_ok"], true);
+    assert_eq!(v["metrics_ok"], false);
+    assert_eq!(v["metrics_reconciliation"]["healthy"], false);
+    assert!(
+        v["metrics_reconciliation"]["quarantined_files"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(
+        v["metrics_reconciliation"]["removed_corrupt_rows"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(!v["warnings"].as_array().unwrap().is_empty());
+
+    let (s, stats) = get(&h, "/v1/stats").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(stats["metrics"]["segments"], 0);
+    assert_eq!(stats["metrics"]["series"], 1);
+    let (s, m) = get(&h, "/v1/relations/1/metrics?name=rps&from=0&to=5000").await;
+    assert_eq!(s, StatusCode::OK, "queries must not fail with 503: {m}");
+    assert!(m["summary"].is_null());
+    assert_eq!(m["series"]["points"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn orphan_metric_segment_is_imported_and_reported_healthy() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cfg = ServerConfig {
+        data_dir: data_dir.clone(),
+        workers: false,
+        ..ServerConfig::default()
+    };
+    {
+        let state = AppState::open(cfg.clone()).unwrap();
+        state
+            .db
+            .ingest_metrics(&[MetricSample {
+                owner: Owner::Relation(RelationId(1)),
+                metric: "rps".into(),
+                ts: 1_000,
+                value: 42.0,
+            }])
+            .unwrap();
+        state.db.flush_metrics().unwrap().expect("segment");
+        let meta = state.db.metrics().segments()[0].clone();
+        // Simulate a crash after the segment file + series rows were durable
+        // but before the segment row was written.
+        state.meta.delete_segment(meta.id).unwrap();
+    }
+
+    let state = AppState::open(cfg).expect("startup must import the orphan");
+    let rec = state.db.metrics_recovery();
+    assert!(rec.healthy(), "{rec:?}");
+    assert_eq!(rec.imported_orphans, 1);
+    assert_eq!(rec.valid_segments, 1);
+    let app = router(state.clone());
+    let h = Harness { app, state };
+    let (s, health) = get(&h, "/v1/health").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["metrics_ok"], true);
+    assert_eq!(health["metrics_reconciliation"]["imported_orphans"], 1);
+    assert_eq!(health["warnings"].as_array().unwrap().len(), 0);
+    let (s, stats) = get(&h, "/v1/stats").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(stats["metrics"]["segments"], 1);
+    assert_eq!(stats["metrics"]["series"], 1);
+    let (s, m) = get(&h, "/v1/relations/1/metrics?name=rps&from=0&to=5000").await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    assert_eq!(m["summary"]["count"], 1);
+    assert_eq!(m["series"]["points"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

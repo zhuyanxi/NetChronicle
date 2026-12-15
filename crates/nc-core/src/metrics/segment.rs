@@ -46,6 +46,41 @@ pub struct SegmentMeta {
     pub bytes: u64,
 }
 
+/// Path used for a segment with `id` inside `dir`.
+pub fn segment_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("seg-{id:010}.ncm"))
+}
+
+/// One series block as validated by [`inspect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentSeriesInfo {
+    /// Series id.
+    pub series_id: u64,
+    /// Metric symbol id.
+    pub metric_id: u32,
+    /// Number of decoded points.
+    pub count: u64,
+    /// Earliest point timestamp in the block.
+    pub first_ts: Tick,
+    /// Latest point timestamp in the block.
+    pub last_ts: Tick,
+}
+
+/// Fully validated metadata for one segment file.
+#[derive(Debug, Clone)]
+pub struct SegmentInfo {
+    /// Segment id stored in the file header.
+    pub id: u64,
+    /// Earliest timestamp across the segment.
+    pub start: Tick,
+    /// Latest timestamp across the segment.
+    pub end: Tick,
+    /// File size in bytes.
+    pub bytes: u64,
+    /// Validated series blocks in file order.
+    pub series: Vec<SegmentSeriesInfo>,
+}
+
 /// Writes one segment holding the supplied series.
 ///
 /// The caller supplies points already sorted and normalised.
@@ -93,7 +128,7 @@ pub fn write_segment(
     out.extend_from_slice(&body);
     out.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
 
-    let path = dir.join(format!("seg-{id:010}.ncm"));
+    let path = segment_path(dir, id);
     let tmp = crate::fsutil::temp_sibling(&path);
     let write_result = (|| -> NcResult<()> {
         use std::io::Write;
@@ -133,7 +168,17 @@ struct SegmentHeader {
     body: Vec<u8>,
 }
 
-fn read_header(path: &Path) -> NcResult<SegmentHeader> {
+struct ParsedFile {
+    id: u64,
+    start: Tick,
+    end: Tick,
+    series_count: usize,
+    compressed: bool,
+    body: Vec<u8>,
+    bytes: u64,
+}
+
+fn parse_file(path: &Path) -> NcResult<ParsedFile> {
     let bytes = std::fs::read(path).map_err(|e| NcError::io(path.display().to_string(), e))?;
     let header_len = 8 + 4 + 8 + 8 + 8 + 4 + 1 + 4;
     if bytes.len() < header_len + 4 || &bytes[..8] != MAGIC {
@@ -152,9 +197,9 @@ fn read_header(path: &Path) -> NcResult<SegmentHeader> {
         });
     }
     let id = dec.u64_le()?;
-    let _start = dec.i64()?;
-    let _end = dec.i64()?;
-    let _series_count = dec.u32_le()?;
+    let start = dec.i64()?;
+    let end = dec.i64()?;
+    let series_count = dec.u32_le()? as usize;
     let compressed = dec.u8()? == 1;
     let payload_len = dec.u32_le()? as usize;
     let body_start = dec.pos();
@@ -184,9 +229,81 @@ fn read_header(path: &Path) -> NcResult<SegmentHeader> {
     } else {
         body.to_vec()
     };
-    Ok(SegmentHeader {
+    Ok(ParsedFile {
+        id,
+        start,
+        end,
+        series_count,
         compressed,
         body: decoded,
+        bytes: bytes.len() as u64,
+    })
+}
+
+fn read_header(path: &Path) -> NcResult<SegmentHeader> {
+    let parsed = parse_file(path)?;
+    Ok(SegmentHeader {
+        compressed: parsed.compressed,
+        body: parsed.body,
+    })
+}
+
+/// Validates a segment file and returns its metadata.
+///
+/// Unlike [`read_all`], this checks every series block and its Gorilla payload,
+/// so startup reconciliation can quarantine a corrupt file instead of serving
+/// partial data or failing later with an IO/decoder error.
+pub fn inspect(path: &Path) -> NcResult<SegmentInfo> {
+    let parsed = parse_file(path)?;
+    let mut dec = Decoder::new(&parsed.body);
+    let mut series = Vec::with_capacity(parsed.series_count);
+    for _ in 0..parsed.series_count {
+        let series_id = dec.varint()?;
+        let metric_raw = dec.varint()?;
+        if metric_raw > u32::MAX as u64 {
+            return Err(NcError::Block {
+                block: parsed.id,
+                msg: format!("metric id {metric_raw} out of range"),
+            });
+        }
+        let count = dec.varint()?;
+        let len = dec.varint()? as usize;
+        let encoded = dec.take(len)?;
+        let points = gorilla::decode(encoded).map_err(|e| NcError::Block {
+            block: parsed.id,
+            msg: format!("series {series_id}: {e}"),
+        })?;
+        if points.len() as u64 != count {
+            return Err(NcError::Block {
+                block: parsed.id,
+                msg: format!(
+                    "series {series_id} declares {count} points but payload encodes {}",
+                    points.len()
+                ),
+            });
+        }
+        let first_ts = points.first().map(|p| p.ts).unwrap_or(parsed.start);
+        let last_ts = points.last().map(|p| p.ts).unwrap_or(parsed.end);
+        series.push(SegmentSeriesInfo {
+            series_id,
+            metric_id: metric_raw as u32,
+            count,
+            first_ts,
+            last_ts,
+        });
+    }
+    if !dec.at_end() {
+        return Err(NcError::Block {
+            block: parsed.id,
+            msg: "trailing bytes in segment payload".into(),
+        });
+    }
+    Ok(SegmentInfo {
+        id: parsed.id,
+        start: parsed.start,
+        end: parsed.end,
+        bytes: parsed.bytes,
+        series,
     })
 }
 

@@ -13,7 +13,9 @@
 //! and garbage collected without loading a single version chain.
 
 pub mod gorilla;
+pub(crate) mod reconcile;
 pub mod segment;
+pub(crate) mod sidecar;
 pub mod store;
 
 pub use gorilla::Point;

@@ -40,7 +40,9 @@ pub mod metrics;
 pub mod model;
 pub mod query;
 
-pub use db::{Catalog, CheckpointReport, Database, DbConfig, DbStats, SegmentRow, SeriesRow};
+pub use db::{
+    Catalog, CheckpointReport, Database, DbConfig, DbStats, MetricRecovery, SegmentRow, SeriesRow,
+};
 pub use error::{NcError, NcResult};
 pub use graph::store::IdKind;
 pub use model::{

@@ -194,6 +194,13 @@ buffer until the flush job seals them into a segment. The persisted `series` hig
 is loaded at startup and seeds the allocator's next id/ceiling, so reserved series ids are
 burned across restarts just like graph ids.
 
+`POST /v1/metrics` acknowledges points when they enter the hot buffer. Ingestion does not
+fsync metric data and there is no metric WAL: points accepted since the last successful flush
+are lost on process crash. With `--no-workers` or a repeatedly failing `metrics.flush` job,
+nothing seals the buffer automatically and the loss window keeps growing until a manual job,
+graceful shutdown, or a later successful flush. This is the ACK contract; the sections below
+describe exactly what a successful flush guarantees.
+
 ### 3.2 Point encoding
 
 ```text
@@ -224,6 +231,42 @@ Segments are immutable, which turns retention into "unlink a file and delete a c
 Each segment is written to a unique temp file, fsynced, renamed into place, and the metrics
 directory is fsynced before the flush reports success.
 
+Flush also writes a short-lived sidecar `seg-<id>.ncm.sidecar` (JSON) next to the segment. It
+carries the metric symbol table and the `(series_id, owner, metric_id, metric)` mapping for
+the segment's series, written atomically (unique temp → fsync → rename → parent fsync) before
+the segment file. The sidecar is removed once the SQLite segment row is durable. It exists so
+a crash after the segment file but before the metadata transactions can still rebuild the
+owner/symbol rows instead of guessing `Relation(0)` or silently dropping the file.
+
+The durable write order for a flush is:
+
+```text
+prepare snapshot (buffers retained)
+  → write sidecar
+  → write segment file (temp → fsync → rename → parent fsync)
+  → save metric symbols (one transaction)
+  → save series rows (one transaction)
+  → save segment row (one transaction; includes segment_series)
+  → publish in memory (add blocks, drain sealed buffer prefix, advance next_segment)
+  → remove sidecar
+```
+
+What each crash point means:
+
+| crash point | state on disk | startup behaviour |
+|---|---|---|
+| before sidecar is complete | nothing (temp removed) | pre-flush window; buffered points were not durable |
+| sidecar complete, segment file absent | orphan sidecar | removed, reported as degraded (interrupted flush) |
+| segment file written, metadata missing/partial | file + sidecar | symbols/series rebuilt from sidecar, file imported and segment row written; sidecar removed |
+| metadata written, segment row absent | file + sidecar + symbols/series | file imported, segment row written, sidecar removed |
+| segment row written, before memory publish/sidecar removal | complete catalog + file (+ possible sidecar) | loaded normally; leftover sidecar consumed/removed |
+
+Within a live process, any failure before publication leaves the buffers intact and keeps the
+same segment id, so a retry rewrites the same sidecar/file deterministically instead of
+creating a duplicate. A crash never exposes a segment row pointing at a missing file: the
+segment row is written last. A GC crash can leave the opposite (row without file), which
+startup reconciliation removes explicitly.
+
 ### 3.4 Read path
 
 ```text
@@ -236,6 +279,99 @@ range(series, from, to)
 
 A backfilled point that arrives after its bucket was sealed lives in the buffer and shadows the
 sealed value, which is what "latest observation wins" means for a re-scraped window.
+
+`range` holds the metric store read lock for the whole operation, including reading segment
+files. GC unlinks a file and removes its in-memory references while holding the write lock, so
+an in-flight read either finishes before the unlink or starts after no block references the
+file; it never sees a half-removed segment. During a flush the original buffer is retained
+until publication, so concurrent readers always see either the buffered points or the sealed
+segment (or both, deduplicated by timestamp with the buffer winning ties).
+
+### 3.5 Flush lifecycle, visibility and failure recovery
+
+One flush is single-flight in-process: `Database::flush_metrics`, `persist_metric_catalog` and
+`gc_metrics` share a maintenance mutex, and `MetricStore::prepare_flush`/`write_flush_file`/
+`commit_flush` share the store's flush mutex with direct `MetricStore::flush` and `gc`. The
+prepare step snapshots `(series, metric, normalized points)` from the live buffers without
+clearing them and records how many buffered points belonged to each series. New ingests can
+continue while the file is being written; they append after the sealed prefix.
+
+Publication (`commit_flush`) takes the store write lock, adds a `BlockRef` per sealed series,
+drains exactly the sealed prefix from each buffer, inserts the new segment and advances
+`next_segment`. Because readers take the read lock, they observe the transition atomically:
+
+* a failed write before publication leaves every acknowledged point in the buffer and leaves
+  the segment id unburned, so a retry produces one segment and no duplicates;
+* a failed catalog write after the segment file exists leaves buffers intact, the file and
+  sidecar on disk, and returns an error; a retry rewrites the same id, while a crash is healed
+  by startup reconciliation;
+* a point ingested during an in-flight flush stays buffered, is not drained by that flush, and
+  is sealed by the next one;
+* concurrent flushes are serialised: the first seals the buffer, the second observes an empty
+  buffer and returns `None`.
+
+`METRICS_FLUSH_BEFORE`/`BEFORE_WRITE`/`AFTER` and `SEGMENT_WRITE_BEFORE`/`AFTER` failpoints
+exercise these boundaries. `METRICS_FLUSH_BEFORE` and `METRICS_FLUSH_BEFORE_WRITE` fail before
+publication and retain buffers; `SEGMENT_WRITE_AFTER` fires after the file rename, leaving
+file + sidecar for a retry or startup import; `METRICS_FLUSH_AFTER` fires after publication
+and sidecar cleanup, so data is already durable when it fails.
+
+### 3.6 Startup reconciliation
+
+`Database::open` never trusts the catalog alone and never trusts the directory alone. After
+loading SQLite rows it runs a bidirectional reconciliation, recording a `MetricRecovery`
+report:
+
+1. Scan `metrics/`: remove stale `*.tmp` files, classify every `*.ncm` (canonical or foreign)
+   and every `*.ncm.sidecar`, load valid sidecars for existing segment files, and remove/report
+   orphan or malformed sidecars.
+2. Merge sidecar symbol/series metadata into the catalog view, then validate catalog series
+   rows against the merged symbol table (dropping/flagging conflicting rows instead of
+   inventing owners) and persist rebuilt symbols/series (symbols before series). On failure,
+   keep the sidecars for the next startup and mark the report degraded.
+3. For every segment file verify header magic/version, CRC, decompression and every block's
+   Gorilla stream and declared point count, and check that every series id has a catalog
+   owner/metric mapping with a matching metric id.
+4. Valid file + missing row → import (orphan) and save the segment row. Valid file + stale
+   row metadata → repair the row. Corrupt/unmappable/wrong-id/duplicate file → rename to
+   `*.corrupt`, delete its catalog row, report a quarantine issue and do not load it.
+   Catalog row whose file is missing → delete the row and report an issue.
+5. Advance `next_segment` past every observed file, sidecar and catalog id (including
+   quarantined, orphaned and removed ones) so a later flush cannot overwrite an orphan file or
+   reuse a burned id.
+6. Restore only validated segments/series; any unreadable block or unknown series is caught
+   before the in-memory state is mutated.
+
+The report is logged at startup (`tracing::warn` per issue plus a summary) and exposed by
+`GET /v1/health` as `metrics_ok` plus `metrics_reconciliation` and `warnings`. A degraded
+startup still serves healthy segments; queries no longer fail with an IO/503 error because a
+row points at a missing or corrupt file. Without a catalog, segment files cannot be mapped to
+owners and are left untouched with an explicit issue rather than guessed. Quarantined files
+stay on disk as `*.corrupt` (or `*.corrupt.N`) for inspection and are ignored by later
+startups, so the first restart reports the degradation while subsequent clean restarts report
+only current state.
+
+### 3.7 GC safety
+
+`Database::gc_metrics` serialises on the maintenance mutex and the store flush mutex. GC
+snapshots segments whose `end < cutoff`, then for each one:
+
+```text
+write lock:
+  unlink segment file (and sidecar)
+  remove segment metadata and every BlockRef to it
+release write lock
+after-hook (may fail; file and memory are already consistent)
+```
+
+An unlink failure leaves the in-memory segment intact and returns an error. A crash or after-
+hook failure between unlink and catalog cleanup leaves a dangling catalog row; the Database
+layer always runs a catalog sweep after `MetricStore::gc` (even when GC returned an error):
+any row not live in memory whose file is absent is deleted. Rows for live segments, or rows
+whose file still exists, are left alone (the latter is handled by startup reconciliation, not
+by deleting durable data). There is no empty loop in the cleanup path, and a catalog delete
+failure is returned while the in-process state remains consistent; a retry or the next startup
+removes the row.
 
 ## 4. Queries
 
@@ -260,6 +396,11 @@ traversal typically tests the same edge once but a fan-in node can be reached fr
   batch, which is what makes a concurrent `AS OF` see either all of a batch or none of it.
 * The metric store has its own lock; it never acquires the graph lock, so the two planes cannot
   deadlock.
+* Metric maintenance takes `Database::metric_maintenance` → `MetricStore::flush_lock` →
+  `inner` read/write lock (or catalog writes inside the maintenance scope). `range` takes only
+  `inner` read; ingest takes only `inner` write. No path takes those locks in reverse order.
+  Flush retains buffers under the read lock, commits under the write lock, and reads files
+  while holding the read lock so GC cannot unlink underneath a reader.
 * HTTP handlers run engine calls on `spawn_blocking` so a slow scan cannot stall the reactor.
 * Cross-process: the scheduler lease is advisory (one process drives the schedule), while job
   *claims* are enforced by SQLite's conditional UPDATE and are globally exclusive.
@@ -307,6 +448,15 @@ A worker that is killed mid-run leaves an expired lease; the next tick reclaims 
 6. **SQLite holds metadata only.** If a query needs the graph, it does not touch SQLite.
 7. **A WAL truncation happens only under the graph write lock after a durable snapshot of
    exactly the current `commit_seq`.** If a newer commit exists, the WAL is kept.
+8. **Metric ACK means buffered, not durable.** Until a flush publishes a segment, points live
+   only in memory. A failed flush retains buffers, and a successful flush publishes only after
+   the sidecar/segment/catalog rows are durable.
+9. **A metric segment row is written after its file, never before (except a GC crash residue
+   that is explicitly reconciled).** A valid orphan file is imported or quarantined at
+   startup, never silently dropped or mapped to a guessed `Relation(0)` owner.
+10. **GC removes a segment file and its in-memory references atomically with respect to
+    readers, and catalog cleanup follows.** Startup removes any row/file mismatch and reports
+    it in `/v1/health`.
 
 ## 8. File formats at a glance
 
@@ -315,6 +465,7 @@ A worker that is killed mid-run leaves an expired lease; the next tick reclaims 
 | `graph.wal` | `NCWAL001` | framed batches of `GraphOp` (both time axes) + trailing symbol table |
 | `snapshot.ncs` | `NCSNAP01` | interner, id counters, every version chain |
 | `seg-*.ncm` | `NCMSEG01` | per-series Gorilla blocks, zstd compressed |
+| `seg-*.ncm.sidecar` | (JSON) | transient symbol/owner/metric mapping for an in-flight flush; removed after segment row commit |
 | `meta.db` | SQLite | catalog, watermarks, schedule, leases |
 
 Every container format is versioned and checksummed; the decoders are in

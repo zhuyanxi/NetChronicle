@@ -14,7 +14,7 @@ mod support;
 
 use std::sync::Arc;
 
-use nc_core::db::Database;
+use nc_core::db::{Catalog, Database};
 use nc_core::failpoints::{self, names, session};
 use nc_core::graph::store::{CommitLog, Direction, GraphOp};
 use nc_core::graph::wal::{SyncMode, WalWriter};
@@ -38,6 +38,41 @@ fn keys_at(db: &Database, at: i64) -> Vec<String> {
         .collect();
     keys.sort();
     keys
+}
+
+fn metric_points(db: &Database, rel_id: u64, metric: &str, from: i64, to: i64) -> usize {
+    let owner = Owner::Relation(RelationId(rel_id));
+    let Some(sid) = db.metrics().find_series(owner, metric) else {
+        return 0;
+    };
+    db.metrics().range(sid, from, to).unwrap().len()
+}
+
+fn corrupt_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.contains(".corrupt"))
+        .collect()
+}
+
+fn segment_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".ncm"))
+        .collect()
+}
+
+fn sidecar_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".sidecar"))
+        .collect()
 }
 
 #[test]
@@ -1100,4 +1135,769 @@ fn checkpoint_failures_keep_log_attached_and_are_retryable() {
             "temp files left after checkpoint failure at {hook}: {leftovers:?}"
         );
     }
+}
+
+#[test]
+fn metrics_flush_write_failure_retains_buffer_and_retries() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_metrics(&[
+        sample(1, "rps", 1_000, 1.0),
+        sample(1, "rps", 2_000, 2.0),
+        sample(1, "rps", 3_000, 3.0),
+    ])
+    .unwrap();
+    assert_eq!(db.metrics().buffered_points(), 3);
+
+    failpoints::fail(names::SEGMENT_WRITE_BEFORE);
+    assert!(
+        db.flush_metrics().is_err(),
+        "injected write failure must surface"
+    );
+    assert_eq!(
+        db.metrics().buffered_points(),
+        3,
+        "a failed segment write must keep every acknowledged point buffered"
+    );
+    assert_eq!(metric_points(&db, 1, "rps", 0, 10_000), 3);
+    assert_eq!(db.stats().segments, 0);
+    assert!(catalog.load_segments().unwrap().is_empty());
+
+    let meta = db
+        .flush_metrics()
+        .unwrap()
+        .expect("retry must seal the buffer");
+    assert_eq!(
+        meta.id, 1,
+        "a pre-file failure must not burn the segment id"
+    );
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(db.metrics().buffered_points(), 0);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 10_000), 3);
+    assert!(
+        db.flush_metrics().unwrap().is_none(),
+        "second flush has nothing to do"
+    );
+    assert_eq!(
+        metric_points(&db, 1, "rps", 0, 10_000),
+        3,
+        "repeated flush must not duplicate points"
+    );
+    assert_eq!(catalog.load_segments().unwrap().len(), 1);
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 10_000), 3);
+}
+
+#[test]
+fn metrics_metadata_write_failures_keep_buffers_and_retry() {
+    for hook in [
+        names::META_SAVE_SYMBOLS_BEFORE,
+        names::META_SAVE_SERIES_BEFORE,
+    ] {
+        let _session = session();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let catalog = Arc::new(MemCatalog::default());
+        let db = open_db(&dir, Arc::clone(&catalog));
+        db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+
+        failpoints::fail(hook);
+        assert!(
+            db.flush_metrics().is_err(),
+            "metadata failure at {hook} must surface"
+        );
+        assert_eq!(
+            db.metrics().buffered_points(),
+            1,
+            "buffer retained at {hook}"
+        );
+        assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+        assert_eq!(db.stats().segments, 0);
+
+        let meta = db
+            .flush_metrics()
+            .unwrap()
+            .unwrap_or_else(|| panic!("retry after {hook} should seal"));
+        assert_eq!(meta.id, 1, "retry after {hook} should keep segment id 1");
+        assert_eq!(db.stats().segments, 1);
+        assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+        drop(db);
+
+        let db = open_db(&dir, catalog);
+        assert_eq!(db.stats().segments, 1, "reopen after {hook}");
+        assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+    }
+}
+
+#[test]
+fn metrics_flush_after_hook_failure_keeps_durable_state() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 1.0), sample(1, "rps", 2_000, 2.0)])
+        .unwrap();
+    failpoints::fail(names::METRICS_FLUSH_AFTER);
+    assert!(db.flush_metrics().is_err());
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(db.metrics().buffered_points(), 0);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 2);
+    assert!(
+        db.flush_metrics().unwrap().is_none(),
+        "no duplicate on retry"
+    );
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 2);
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 2);
+}
+
+#[test]
+fn metrics_restart_after_flush_is_stable() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    {
+        let db = open_db(&dir, Arc::clone(&catalog));
+        db.ingest_metrics(&[
+            sample(1, "rps", 1_000, 1.0),
+            sample(1, "rps", 2_000, 2.0),
+            sample(2, "rps", 1_000, 9.0),
+        ])
+        .unwrap();
+        db.flush_metrics().unwrap().expect("segment");
+        assert_eq!(db.metrics().buffered_points(), 0);
+        let metrics_dir = dir.join("metrics");
+        assert!(
+            sidecar_files(&metrics_dir).is_empty(),
+            "a completed flush must remove its sidecar"
+        );
+        assert!(
+            std::fs::read_dir(&metrics_dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .all(|entry| !entry.file_name().to_string_lossy().ends_with(".tmp")),
+            "a completed flush must not leave temp files"
+        );
+    }
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let rec = db.metrics_recovery();
+    assert!(
+        rec.healthy(),
+        "normal flush + restart must be healthy: {rec:?}"
+    );
+    assert_eq!(rec.valid_segments, 1);
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(db.stats().series, 2);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 2);
+    assert_eq!(metric_points(&db, 2, "rps", 0, 5_000), 1);
+    assert!(db.flush_metrics().unwrap().is_none());
+
+    db.ingest_metrics(&[sample(1, "rps", 3_000, 3.0)]).unwrap();
+    let meta = db.flush_metrics().unwrap().expect("second segment");
+    assert_eq!(meta.id, 2);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 3);
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    assert_eq!(db.stats().segments, 2);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 3);
+    assert_eq!(metric_points(&db, 2, "rps", 0, 5_000), 1);
+}
+
+#[test]
+fn segment_post_publish_failure_recovers_without_retry() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+    failpoints::fail(names::SEGMENT_WRITE_AFTER);
+    assert!(db.flush_metrics().is_err());
+    assert_eq!(
+        db.metrics().buffered_points(),
+        1,
+        "buffers stay intact until the catalog row is durable"
+    );
+    assert_eq!(db.stats().segments, 0);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+    assert!(
+        catalog.load_segments().unwrap().is_empty(),
+        "segment row is written only after the file is published"
+    );
+    let metrics_dir = dir.join("metrics");
+    let seg_path = metrics_dir.join(&segment_files(&metrics_dir)[0]);
+    assert!(seg_path.is_file());
+    assert_eq!(
+        sidecar_files(&metrics_dir).len(),
+        1,
+        "the recovery sidecar must accompany an in-flight segment file"
+    );
+    drop(db);
+
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let rec = db.metrics_recovery();
+    assert!(
+        rec.healthy(),
+        "orphan import should heal the store: {rec:?}"
+    );
+    assert_eq!(rec.imported_orphans, 1);
+    assert_eq!(rec.sidecars_recovered, 1);
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+    assert_eq!(catalog.load_segments().unwrap().len(), 1);
+    assert!(sidecar_files(&metrics_dir).is_empty());
+}
+
+#[test]
+fn segment_post_publish_failure_retry_is_idempotent() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+    failpoints::fail(names::SEGMENT_WRITE_AFTER);
+    assert!(db.flush_metrics().is_err());
+    assert_eq!(db.metrics().buffered_points(), 1);
+
+    let meta = db
+        .flush_metrics()
+        .unwrap()
+        .expect("retry must reuse segment id 1");
+    assert_eq!(meta.id, 1);
+    assert_eq!(db.metrics().buffered_points(), 0);
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+    assert_eq!(catalog.load_segments().unwrap().len(), 1);
+    assert!(sidecar_files(&dir.join("metrics")).is_empty());
+    assert!(db.flush_metrics().unwrap().is_none());
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    assert!(db.metrics_recovery().healthy());
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+}
+
+#[test]
+fn catalog_segment_failure_recovers_from_orphan_without_retry() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+    failpoints::fail(names::META_SAVE_SEGMENT_BEFORE);
+    assert!(db.flush_metrics().is_err());
+    assert_eq!(db.metrics().buffered_points(), 1);
+    assert_eq!(db.stats().segments, 0);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+    assert!(catalog.load_segments().unwrap().is_empty());
+    let metrics_dir = dir.join("metrics");
+    assert!(metrics_dir.join(&segment_files(&metrics_dir)[0]).is_file());
+    assert_eq!(sidecar_files(&metrics_dir).len(), 1);
+    drop(db);
+
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let rec = db.metrics_recovery();
+    assert!(
+        rec.healthy(),
+        "startup import must heal the orphan: {rec:?}"
+    );
+    assert_eq!(rec.imported_orphans, 1);
+    assert_eq!(rec.sidecars_recovered, 1);
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+    assert_eq!(catalog.load_segments().unwrap().len(), 1);
+    assert!(sidecar_files(&metrics_dir).is_empty());
+
+    db.ingest_metrics(&[sample(1, "rps", 2_000, 2.0)]).unwrap();
+    let meta = db.flush_metrics().unwrap().expect("next segment");
+    assert!(meta.id > 1, "orphan segment id must not be reused");
+    assert_eq!(db.stats().segments, 2);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 2);
+}
+
+#[test]
+fn orphan_segment_with_series_mapping_is_imported() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let orphan_id = {
+        let db = open_db(&dir, Arc::clone(&catalog));
+        db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+        // Persist owner/metric mappings, then publish a segment directly so the
+        // segment row is missing just like a crash after file publish.
+        db.persist_metric_catalog().unwrap();
+        let meta = db.metrics().flush().unwrap().expect("segment file");
+        assert!(meta.path.is_file());
+        assert!(catalog.load_segments().unwrap().is_empty());
+        meta.id
+    };
+
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let rec = db.metrics_recovery();
+    assert!(rec.healthy(), "{rec:?}");
+    assert_eq!(rec.imported_orphans, 1);
+    assert_eq!(rec.valid_segments, 1);
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+    assert_eq!(catalog.load_segments().unwrap().len(), 1);
+
+    db.ingest_metrics(&[sample(1, "rps", 2_000, 7.0)]).unwrap();
+    let meta = db.flush_metrics().unwrap().expect("next segment");
+    assert!(meta.id > orphan_id);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 2);
+}
+
+#[test]
+fn orphan_segment_without_series_mapping_is_quarantined() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    {
+        let db = open_db_without_catalog(&dir);
+        db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+        let meta = db.metrics().flush().unwrap().expect("segment file");
+        assert!(meta.path.is_file());
+    }
+
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let rec = db.metrics_recovery();
+    assert!(!rec.healthy(), "unmapped orphan must degrade health");
+    assert_eq!(rec.valid_segments, 0);
+    assert!(rec.quarantined_files >= 1);
+    assert!(
+        rec.issues.iter().any(|i| i.contains("unknown series")),
+        "{rec:?}"
+    );
+    assert_eq!(db.stats().segments, 0);
+    assert!(catalog.load_segments().unwrap().is_empty());
+    assert!(!corrupt_files(&dir.join("metrics")).is_empty());
+}
+
+#[test]
+fn corrupt_segment_is_quarantined_and_reported() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let seg_path = {
+        let db = open_db(&dir, Arc::clone(&catalog));
+        db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+        db.flush_metrics().unwrap().expect("segment");
+        db.metrics().segments()[0].path.clone()
+    };
+    let mut bytes = std::fs::read(&seg_path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&seg_path, bytes).unwrap();
+
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let rec = db.metrics_recovery();
+    assert!(!rec.healthy());
+    assert!(rec.quarantined_files >= 1);
+    assert!(rec.removed_corrupt_rows >= 1);
+    assert!(
+        !seg_path.exists(),
+        "corrupt file must be moved out of the active namespace"
+    );
+    assert!(!corrupt_files(&dir.join("metrics")).is_empty());
+    assert!(catalog.load_segments().unwrap().is_empty());
+    assert_eq!(db.stats().segments, 0);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 0);
+    let owner = Owner::Relation(RelationId(1));
+    if let Some(sid) = db.metrics().find_series(owner, "rps") {
+        assert!(
+            db.metrics().range(sid, 0, 5_000).is_ok(),
+            "quarantined segment must not surface an IO error from queries"
+        );
+    }
+}
+
+#[test]
+fn corrupt_foreign_ncm_is_quarantined_and_reported() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let metrics_dir = dir.join("metrics");
+    std::fs::create_dir_all(&metrics_dir).unwrap();
+    std::fs::write(metrics_dir.join("foreign.ncm"), b"not a segment").unwrap();
+
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, catalog);
+    let rec = db.metrics_recovery();
+    assert!(!rec.healthy());
+    assert_eq!(rec.scanned_files, 1);
+    assert!(rec.quarantined_files >= 1);
+    assert!(
+        rec.issues
+            .iter()
+            .any(|issue| issue.contains("corrupt or unreadable")),
+        "{rec:?}"
+    );
+    assert_eq!(db.stats().segments, 0);
+    assert!(!corrupt_files(&metrics_dir).is_empty());
+}
+
+#[test]
+fn missing_segment_is_removed_and_reported() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let (seg_path, removed_id) = {
+        let db = open_db(&dir, Arc::clone(&catalog));
+        db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+        db.flush_metrics().unwrap().expect("segment");
+        let meta = db.metrics().segments()[0].clone();
+        (meta.path, meta.id)
+    };
+    std::fs::remove_file(&seg_path).unwrap();
+
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let rec = db.metrics_recovery();
+    assert!(!rec.healthy());
+    assert_eq!(rec.removed_missing_rows, 1);
+    assert!(
+        rec.issues.iter().any(|i| i.contains("no segment file")),
+        "{rec:?}"
+    );
+    assert!(catalog.load_segments().unwrap().is_empty());
+    assert_eq!(db.stats().segments, 0);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 0);
+
+    db.ingest_metrics(&[sample(1, "rps", 2_000, 7.0)]).unwrap();
+    let meta = db.flush_metrics().unwrap().expect("new segment");
+    assert!(
+        meta.id > removed_id,
+        "missing segment id must not be reused by a later flush"
+    );
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+}
+
+#[test]
+fn gc_remove_before_failure_preserves_state_and_retries() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+    db.flush_metrics().unwrap().expect("segment");
+    let seg_path = db.metrics().segments()[0].path.clone();
+
+    failpoints::fail(names::METRICS_GC_REMOVE_BEFORE);
+    assert!(db.gc_metrics(2_000).is_err());
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+    assert!(seg_path.is_file());
+    assert_eq!(catalog.load_segments().unwrap().len(), 1);
+
+    let (removed, bytes) = db.gc_metrics(2_000).unwrap();
+    assert_eq!(removed, 1);
+    assert!(bytes > 0);
+    assert_eq!(db.stats().segments, 0);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 0);
+    assert!(!seg_path.exists());
+    assert!(catalog.load_segments().unwrap().is_empty());
+}
+
+#[test]
+fn gc_remove_after_failure_cleans_memory_and_catalog() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+    db.flush_metrics().unwrap().expect("segment");
+    let seg_path = db.metrics().segments()[0].path.clone();
+
+    failpoints::fail(names::METRICS_GC_REMOVE_AFTER);
+    assert!(db.gc_metrics(2_000).is_err());
+    assert_eq!(db.stats().segments, 0);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 0);
+    assert!(!seg_path.exists());
+    assert!(
+        catalog.load_segments().unwrap().is_empty(),
+        "catalog row must be swept even when the after-hook fails"
+    );
+    assert_eq!(db.gc_metrics(2_000).unwrap(), (0, 0));
+}
+
+#[test]
+fn gc_catalog_delete_failure_retry_cleans_row() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+    db.flush_metrics().unwrap().expect("segment");
+
+    failpoints::fail(names::META_DELETE_SEGMENT_BEFORE);
+    assert!(db.gc_metrics(2_000).is_err());
+    assert_eq!(db.stats().segments, 0);
+    assert_eq!(catalog.load_segments().unwrap().len(), 1);
+
+    assert_eq!(db.gc_metrics(2_000).unwrap(), (0, 0));
+    assert!(catalog.load_segments().unwrap().is_empty());
+    drop(db);
+    let db = open_db(&dir, Arc::clone(&catalog));
+    assert!(db.metrics_recovery().healthy());
+    assert_eq!(db.stats().segments, 0);
+}
+
+#[test]
+fn gc_catalog_delete_failure_is_reconciled_on_restart() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+    db.flush_metrics().unwrap().expect("segment");
+    let seg_path = db.metrics().segments()[0].path.clone();
+
+    failpoints::fail(names::META_DELETE_SEGMENT_BEFORE);
+    assert!(db.gc_metrics(2_000).is_err());
+    assert_eq!(db.stats().segments, 0);
+    assert!(!seg_path.exists());
+    assert_eq!(catalog.load_segments().unwrap().len(), 1);
+    drop(db);
+
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let rec = db.metrics_recovery();
+    assert!(!rec.healthy(), "dangling GC row must be surfaced");
+    assert!(rec.removed_missing_rows >= 1);
+    assert!(rec.issues.iter().any(|i| i.contains("no segment file")));
+    assert!(catalog.load_segments().unwrap().is_empty());
+    assert_eq!(db.stats().segments, 0);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 0);
+}
+
+#[test]
+fn segment_row_without_series_or_symbols_is_quarantined() {
+    for mode in ["series", "symbols"] {
+        let _session = session();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let catalog = Arc::new(MemCatalog::default());
+        {
+            let db = open_db(&dir, Arc::clone(&catalog));
+            db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+            db.flush_metrics().unwrap().expect("segment");
+        }
+        match mode {
+            "series" => catalog.forget_series(1),
+            "symbols" => catalog.forget_symbols(),
+            _ => unreachable!(),
+        }
+
+        let db = open_db(&dir, Arc::clone(&catalog));
+        let rec = db.metrics_recovery();
+        assert!(!rec.healthy(), "missing {mode} mapping must degrade health");
+        assert!(rec.quarantined_files >= 1, "mode={mode}: {rec:?}");
+        assert!(rec.removed_corrupt_rows >= 1, "mode={mode}: {rec:?}");
+        assert_eq!(db.stats().segments, 0, "mode={mode}");
+        assert_eq!(db.stats().series, 0, "mode={mode}");
+        assert_eq!(
+            db.metrics().series_count(),
+            0,
+            "mode={mode}: no placeholder Relation(0) series may be invented"
+        );
+        assert!(catalog.load_segments().unwrap().is_empty(), "mode={mode}");
+        assert!(
+            !corrupt_files(&dir.join("metrics")).is_empty(),
+            "mode={mode}"
+        );
+    }
+}
+
+#[test]
+fn catalog_persist_preserves_incomplete_flush_for_startup() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, Arc::clone(&catalog));
+    db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+    failpoints::fail(names::META_SAVE_SEGMENT_BEFORE);
+    assert!(db.flush_metrics().is_err());
+    assert_eq!(db.stats().segments, 0);
+    assert_eq!(db.metrics().buffered_points(), 1);
+    assert!(catalog.load_segments().unwrap().is_empty());
+
+    db.persist_metric_catalog().unwrap();
+    assert!(
+        catalog.load_segments().unwrap().is_empty(),
+        "catalog.persist only writes metadata; the orphan segment is imported on restart"
+    );
+    assert!(!db.metrics_dirty());
+    drop(db);
+
+    let db = open_db(&dir, catalog);
+    let rec = db.metrics_recovery();
+    assert!(rec.healthy(), "{rec:?}");
+    assert_eq!(rec.imported_orphans, 1);
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
+    assert!(db.flush_metrics().unwrap().is_none());
+}
+
+#[test]
+fn no_catalog_metric_segments_are_reported_not_silently_dropped() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let seg_path = {
+        let db = open_db_without_catalog(&dir);
+        db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+        db.metrics().flush().unwrap().expect("segment").path
+    };
+    assert!(seg_path.is_file());
+
+    let db = open_db_without_catalog(&dir);
+    let rec = db.metrics_recovery();
+    assert!(!rec.healthy());
+    assert_eq!(rec.scanned_files, 1);
+    assert!(rec.issues.iter().any(|i| i.contains("no metric catalog")));
+    assert_eq!(db.stats().segments, 0);
+    assert!(
+        seg_path.is_file(),
+        "without a catalog the file is left intact for operator recovery, not quarantined"
+    );
+}
+
+#[test]
+fn metrics_metadata_failure_crash_recovers_from_sidecar() {
+    for hook in [
+        names::META_SAVE_SYMBOLS_BEFORE,
+        names::META_SAVE_SERIES_BEFORE,
+    ] {
+        let _session = session();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let metrics_dir = dir.join("metrics");
+        let catalog = Arc::new(MemCatalog::default());
+        {
+            let db = open_db(&dir, Arc::clone(&catalog));
+            db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+            failpoints::fail(hook);
+            assert!(db.flush_metrics().is_err(), "hook {hook} must surface");
+            assert_eq!(
+                db.metrics().buffered_points(),
+                1,
+                "hook {hook}: buffers stay until publication"
+            );
+            assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1, "hook {hook}");
+            assert_eq!(db.stats().segments, 0, "hook {hook}");
+            assert!(catalog.load_segments().unwrap().is_empty(), "hook {hook}");
+            assert_eq!(segment_files(&metrics_dir).len(), 1, "hook {hook}");
+            assert_eq!(sidecar_files(&metrics_dir).len(), 1, "hook {hook}");
+            // Drop without retrying: the next open sees only the file + sidecar.
+        }
+
+        let db = open_db(&dir, Arc::clone(&catalog));
+        let rec = db.metrics_recovery();
+        assert!(
+            rec.healthy(),
+            "hook {hook}: sidecar must rebuild the missing metadata: {rec:?}"
+        );
+        assert_eq!(rec.imported_orphans, 1, "hook {hook}");
+        assert_eq!(rec.sidecars_recovered, 1, "hook {hook}");
+        assert_eq!(rec.valid_segments, 1, "hook {hook}");
+        assert_eq!(db.stats().segments, 1, "hook {hook}");
+        assert_eq!(db.stats().series, 1, "hook {hook}");
+        assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1, "hook {hook}");
+        assert_eq!(catalog.load_segments().unwrap().len(), 1, "hook {hook}");
+        assert_eq!(catalog.load_series().unwrap().len(), 1, "hook {hook}");
+        assert_eq!(
+            catalog.load_symbols().unwrap(),
+            vec!["rps".to_string()],
+            "hook {hook}"
+        );
+        assert!(sidecar_files(&metrics_dir).is_empty(), "hook {hook}");
+
+        db.ingest_metrics(&[sample(1, "rps", 2_000, 7.0)]).unwrap();
+        let meta = db.flush_metrics().unwrap().expect("next segment");
+        assert!(
+            meta.id > 1,
+            "hook {hook}: recovered orphan id must not be reused"
+        );
+        assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 2, "hook {hook}");
+    }
+}
+
+#[test]
+fn orphan_sidecar_is_removed_and_reported() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let metrics_dir = dir.join("metrics");
+    std::fs::create_dir_all(&metrics_dir).unwrap();
+    let sidecar_path = metrics_dir.join("seg-0000000001.ncm.sidecar");
+    std::fs::write(
+        &sidecar_path,
+        r#"{"format":1,"segment_id":1,"symbols":["rps"],"series":[]}"#,
+    )
+    .unwrap();
+
+    let catalog = Arc::new(MemCatalog::default());
+    let db = open_db(&dir, catalog);
+    let rec = db.metrics_recovery();
+    assert!(!rec.healthy());
+    assert_eq!(rec.orphan_sidecars_removed, 1);
+    assert!(
+        rec.issues
+            .iter()
+            .any(|issue| issue.contains("orphan metric sidecar")),
+        "{rec:?}"
+    );
+    assert!(!sidecar_path.exists());
+    assert_eq!(db.stats().segments, 0);
+}
+
+#[test]
+fn malformed_sidecar_is_reported_without_breaking_valid_segment() {
+    let _session = session();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let catalog = Arc::new(MemCatalog::default());
+    {
+        let db = open_db(&dir, Arc::clone(&catalog));
+        db.ingest_metrics(&[sample(1, "rps", 1_000, 42.0)]).unwrap();
+        db.flush_metrics().unwrap().expect("segment");
+    }
+    let metrics_dir = dir.join("metrics");
+    let sidecar_path = metrics_dir.join("seg-0000000001.ncm.sidecar");
+    std::fs::write(&sidecar_path, b"{not json").unwrap();
+
+    let db = open_db(&dir, Arc::clone(&catalog));
+    let rec = db.metrics_recovery();
+    assert!(!rec.healthy());
+    assert!(
+        rec.issues.iter().any(|issue| issue.contains("unreadable")),
+        "{rec:?}"
+    );
+    assert!(!sidecar_path.exists());
+    assert_eq!(rec.imported_orphans, 0, "the catalog row was already valid");
+    assert_eq!(db.stats().segments, 1);
+    assert_eq!(metric_points(&db, 1, "rps", 0, 5_000), 1);
 }

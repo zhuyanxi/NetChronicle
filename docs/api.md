@@ -200,6 +200,24 @@ must be created through `POST /v1/relations` before metrics can attach to it.
 Metrics are append-only and may be sent out of order; a later sample for the same
 `(series, timestamp)` replaces the earlier one.
 
+#### ACK, flush and durability
+
+`accepted` means the samples entered the in-memory hot buffer. It is **not** a synchronous
+durability acknowledgement:
+
+* Until a flush seals the buffer into a segment, acknowledged points can be lost on process
+  crash, hard kill, or storage failure. There is no metric WAL in this release.
+* With `--no-workers` or repeated `metrics.flush` failures, nothing drains the buffer
+  automatically and the loss window grows. Trigger `POST /v1/jobs/metrics.flush/run`, or let
+  graceful shutdown perform the final flush.
+* A flush keeps buffers readable and retains them through any failure before publication.
+  On success the segment file, its recovery sidecar and catalog rows are durable and the
+  segment becomes visible; retries reuse the same segment id and do not duplicate points.
+  Concurrent flushes and GC are serialised.
+* A crash after the segment file exists is reconciled at startup: recoverable segments are
+  imported (missing owner/metric rows are rebuilt from the sidecar), corrupt or unmappable
+  files are quarantined, and dangling catalog rows are removed. See `/v1/health` below.
+
 ---
 
 ## Query endpoints
@@ -443,10 +461,44 @@ for a longer backlog, replay the WAL or re-snapshot.
 ### `GET /v1/health`
 
 ```json
-{ "status": "ok", "version": "0.1.0", "worker_id": "host-1234",
-  "started_at": 1700000000000000, "commit_seq": 42,
-  "metadata_ok": true, "workers_enabled": true }
+{
+  "status": "ok",
+  "version": "0.1.0",
+  "worker_id": "host-1234",
+  "started_at": 1700000000000000,
+  "commit_seq": 42,
+  "metadata_ok": true,
+  "metrics_ok": true,
+  "metrics_reconciliation": {
+    "healthy": true,
+    "scanned_files": 1,
+    "catalog_segments": 1,
+    "valid_segments": 1,
+    "imported_orphans": 0,
+    "repaired_segment_rows": 0,
+    "removed_missing_rows": 0,
+    "removed_corrupt_rows": 0,
+    "quarantined_files": 0,
+    "sidecars_recovered": 0,
+    "orphan_sidecars_removed": 0,
+    "stale_temps_removed": 0,
+    "issues": []
+  },
+  "warnings": [],
+  "workers_enabled": true
+}
 ```
+
+`metadata_ok` is the SQLite integrity probe. `metrics_ok` is the startup metric
+reconciliation verdict: it is `false` when any corrupt/unmappable file was quarantined, a
+dangling catalog row was removed, or metadata recovery failed. `metrics_reconciliation`
+reports all counts for that startup pass, and `warnings` mirrors `issues` so simple probes can
+watch one array. `status` is `ok` only when both `metadata_ok` and `metrics_ok` are true;
+otherwise it is `degraded`. Imported/repaired segments are counted but do not by themselves
+make the response unhealthy (they were recovered cleanly).
+
+`metrics_reconciliation` is a snapshot of startup reconciliation, not a continuous validator:
+later file damage requires a restart to be detected and reconciled.
 
 ### `GET /v1/stats`
 
@@ -497,3 +549,20 @@ snapshot size and the exact `commit_seq` covered by the snapshot, for example
 `snapshot 1234 bytes at commit_seq 42`; if a commit landed after capture, the WAL is retained
 and the detail notes that instead of truncating it. Failed checkpoints leave the WAL attached
 and can be retried.
+
+`metrics.flush` seals buffered points into a new immutable segment. Buffers stay readable and
+intact until the segment file, its recovery sidecar, the metric symbols/series rows and the
+segment row are durable; a failed run can be retried without losing or duplicating points, and
+the detail reports the sealed segment id, bytes and series count. A crash between the file
+and catalog rows is recovered by startup reconciliation.
+
+`catalog.persist` upserts metric symbols/series and mirrors identities. It does not seal the
+hot buffer or write segment rows; when a flush has already written a segment file and failed
+before its catalog rows, the file plus sidecar remain for a retried flush to rewrite or for
+startup reconciliation to import.
+
+`retention.gc` removes segments whose `end` is older than the retention horizon while holding
+the metric store write lock. Reads in flight finish before the unlink, and later reads see no
+block pointing at the removed file. Catalog rows for removed segments are swept as part of the
+run (including retry after a failure); a crash between file removal and catalog cleanup leaves
+a dangling row that startup reconciliation removes and reports as degraded.

@@ -3,7 +3,7 @@
 - **生成日期**：2026-12-14
 - **依据**：2026-12-14 项目状态分析（只读审计 + 实测复现）
 - **范围**：`crates/nc-core`、`crates/nc-meta`、`crates/nc-server`、`docs/`、`examples/`、`website/` 及工程化基建
-- **状态**：P0（NC-001–NC-005）已完成；P1/P2 待办；完成时更新任务状态并附提交/PR 链接
+- **状态**：P0（NC-001–NC-005）已完成；P1 的 NC-006–NC-007 已完成（2026-12-15）；其余 P1/P2 待办；完成时更新任务状态并附提交/PR 链接
 - **规模估算**：S（≤0.5 天）、M（1–2 天）、L（3–5 天），单人估算，仅用于排序参考
 
 ## 0. 优先级与执行约定
@@ -33,8 +33,8 @@
 | 3 | NC-003 | P0 | 恢复图符号表与全部 ID 高水位 | NC-001, NC-002 | M/L | 已完成 |
 | 4 | NC-004 | P0 | 提交路径原子化、全量预校验与 WAL 失败语义 | NC-001, NC-002 | M | 已完成 |
 | 5 | NC-005 | P0 | checkpoint 原子协议、单飞互斥与失败重挂 | NC-001, NC-002, NC-004 | M | 已完成 |
-| 6 | NC-006 | P1 | 指标 ACK/flush 可见性与失败恢复 | NC-001 | M | 待办 |
-| 7 | NC-007 | P1 | 指标 segment/SQLite catalog 一致性、启动对账与 GC 安全 | NC-001, NC-006 | L | 待办 |
+| 6 | NC-006 | P1 | 指标 ACK/flush 可见性与失败恢复 | NC-001 | M | 已完成 |
+| 7 | NC-007 | P1 | 指标 segment/SQLite catalog 一致性、启动对账与 GC 安全 | NC-001, NC-006 | L | 已完成 |
 | 8 | NC-008 | P1 | 单写者目录锁、worker 租约与任务生命周期保护 | NC-001, NC-005, NC-007 | M | 待办 |
 | 9 | NC-009 | P1 | PATH 查询正确性与 metric 窗口语义 | NC-001 | M | 待办 |
 | 10 | NC-010 | P1 | DURING 端点不变量与同 `vt_from` 纠正/零长度版本 | NC-001 | S/M | 待办 |
@@ -187,7 +187,7 @@ flowchart TD
 - 新增 `test-failpoints` feature（`nc-core` / `nc-meta` / `nc-server`）与 `nc_core::failpoints` 模块，覆盖 WAL append/truncate、WAL detach/attach、snapshot save、segment write、metrics flush、GC remove、SQLite catalog 写入 hook；默认构建不编译 hook。
 - 新增测试支持：`crates/nc-core/tests/support/mod.rs`、`crates/nc-server/tests/support/mod.rs`（真实子进程、SIGKILL/SIGTERM、`/v1/health` 轮询、最小 HTTP 客户端、可重开 `MemCatalog`）。
 - 新增复现套件：`crates/nc-core/tests/durability.rs`（7 ignored + 1 通过基线）、`crates/nc-core/tests/concurrency.rs`（5 ignored）、`crates/nc-server/tests/crash_recovery.rs`（3 ignored + 1 通过基线）、`crates/nc-server/tests/regressions.rs`（4 ignored）。
-- 新增入口与说明：`./scripts/run-repro-tests.sh` 与 [testing.md](testing.md)；实现时 19 个 `#[ignore]` 复现用例全部稳定失败；NC-002–NC-005 完成后 P0 用例全部转绿，剩余 9 个 P1 复现对应 NC-006–NC-007、NC-009–NC-011。
+- 新增入口与说明：`./scripts/run-repro-tests.sh` 与 [testing.md](testing.md)；实现时 19 个 `#[ignore]` 复现用例全部稳定失败；NC-002–NC-005 完成后 P0 用例全部转绿；截至 2026-12-15，NC-006–NC-007 也已完成并移除 5 个 ignore，剩余 4 个 P1 复现对应 NC-009–NC-011。
 
 ---
 
@@ -329,7 +329,7 @@ flowchart TD
 
 ### NC-006 — 指标 ACK/flush 可见性与失败恢复 `P1`
 
-- **规模**：M ｜ **状态**：待办
+- **规模**：M ｜ **状态**：已完成（2026-12-15）
 - **依赖**：NC-001
 - **主要文件**：`crates/nc-core/src/metrics/store.rs`、`crates/nc-core/src/db.rs`、`crates/nc-server/src/api/ingest.rs`、相关文档
 
@@ -349,11 +349,20 @@ flowchart TD
 - 文档明确指标 ACK 语义与丢失窗口；新增测试通过。
 - 与 NC-007 一起完成目录一致性后，正常 flush + 重启路径保持稳定。
 
+**实施记录（2026-12-15）**：
+
+- **ACK/持久性契约**：`POST /v1/metrics` 的 ACK 仅表示进入内存热缓冲；本轮不引入指标 WAL，不承诺“ACK 即落盘”。文档明确 flush 前崩溃可丢失、`--no-workers` 或 `metrics.flush` 持续失败会扩大窗口、优雅关机会触发最终 flush；README（中英）、`docs/api.md`、`docs/architecture.md` 同步。
+- **flush 生命周期**：`MetricStore::prepare_flush` 在读锁下克隆并规范化待封存点、记录各 series 的已封存前缀长度，原 buffer 保留；文件写入失败直接返回错误并保留全部 buffer、segment id 不推进；只有 segment 文件与目录行全部持久化后 `commit_flush` 才在写锁内发布 block、drain 已封存前缀并推进 `next_segment`。写失败重试复用同一 segment id，不丢点、不重复。
+- **可见性与并发**：`range` 全程持有 metric store 读锁读取 buffer + segment，提交在写锁内原子切换，flush 期间无读空窗；flush 期间新 ingest 追加在 sealed 前缀之后并保留到下一次 flush；`Database::flush_metrics` / `persist_metric_catalog` / `gc_metrics` 由 maintenance 锁串行化，store 的 `flush_lock` 同时串行化直接 `MetricStore::flush` 与 GC。并发 flush 仅一个封存，另一个返回 `None`。
+- **失败点语义**：`METRICS_FLUSH_BEFORE`、`METRICS_FLUSH_BEFORE_WRITE`、`SEGMENT_WRITE_BEFORE` 失败保留 buffer；`SEGMENT_WRITE_AFTER` 在文件发布后失败时保留 buffer + 文件 + sidecar，供同进程重试或启动恢复；`META_SAVE_*` / `METRICS_FLUSH_AFTER` 的行为与 NC-007 的 sidecar/启动对账协议一并验证。
+- **测试**：取消 2 个 NC-006 `#[ignore]`（buffer 保留、flush 进行中并发读）；新增 2 个 concurrency（flush 中并发 ingest 完整保留、并发 flush 串行化）及 4 个 durability（写失败重试、元数据失败重试、after hook 失败状态、正常 flush+重启稳定）；README/API/架构/测试文档同步。
+- **验证**：all-features **169 passed / 4 ignored / 0 failed**，默认 **102 passed / 4 ignored / 0 failed**；剩余 4 个复现均为 NC-009–NC-011（P1 后续任务）；fmt/clippy 通过。
+
 ---
 
 ### NC-007 — 指标 segment/SQLite catalog 一致性、启动对账与 GC 安全 `P1`
 
-- **规模**：L ｜ **状态**：待办
+- **规模**：L ｜ **状态**：已完成（2026-12-15）
 - **依赖**：NC-001, NC-006
 - **主要文件**：`crates/nc-core/src/metrics/store.rs`、`crates/nc-core/src/metrics/segment.rs`、`crates/nc-core/src/db.rs`、`crates/nc-meta/src/store.rs`
 
@@ -372,6 +381,15 @@ flowchart TD
 - 每个定义的崩溃点重启后数据库自洽：要么恢复数据，要么明确隔离/报错，不静默丢已 ACK 数据、不产生悬空行。
 - GC 与读并发不产生 IO 错误；启动日志/health 可见对账结果。
 - 新增故障注入与并发测试通过；文档描述恢复策略与已知窗口。
+
+**实施记录（2026-12-15）**：
+
+- **写入顺序（可恢复）**：`flush_metrics` 采用“sidecar → segment 文件（临时→fsync→rename→父目录 fsync）→ metric symbols → series 行 → segment 行 → 内存发布 → 移除 sidecar”的顺序。sidecar（`seg-<id>.ncm.sidecar`，JSON）在 segment 文件之前原子写入，携带符号表与本次 segment 的 `(series, owner, metric)` 映射；即使 symbols/series 事务尚未落库，崩溃重启也能从 sidecar 重建 owner/指标映射并导入 segment，避免丢点或 `Relation(0)` 猜主。
+- **启动双向对账**：`Database::open` 调用 `metrics::reconcile` 扫描 `metrics/` 与 catalog：清理 `.tmp`、校验 segment 头/CRC/逐 block 解码/点数、检查 series 存在且 metric 匹配、合并 sidecar 元数据并修复缺失 symbols/series、导入有效孤儿段、修复元数据不一致的行；损坏/无法映射/文件头 id 不符/重复 id 隔离为 `*.corrupt` 并删除对应行；缺文件的目录行删除；所有已见 id（含隔离/删除行）推进 `next_segment`，后续 flush 不复用；孤儿 sidecar 移除并报错；无 catalog 时保留 segment 文件并显式报 issue。`restore_catalog` 不再静默忽略缺失/损坏/未知 series。
+- **GC 安全**：GC 在 `flush_lock` 下筛选 doomed 段，并在写锁内完成文件 unlink + 内存段/blocks 移除；`range` 全程持读锁，因此并发读不会遇到被 unlink 的文件。`Database::gc_metrics` 无论 GC 成功或失败都会在之后清理“不在内存且文件缺失”的目录行；`METRICS_GC_REMOVE_AFTER` / `META_DELETE_SEGMENT_BEFORE` 失败后可在进程内重试或由启动对账清理悬空行；移除了 `gc_metrics` 中的空循环。
+- **可观测性**：`MetricRecovery` 汇总扫描/有效段/孤儿导入/行修复/缺失行/损坏行/隔离文件/sidecar 恢复/孤儿 sidecar/清理临时文件与 issues；启动日志逐条 warn 并输出汇总；`/v1/health` 增加 `metrics_ok`、`metrics_reconciliation`、`warnings`，并在任一问题存在时将 `status` 置为 `degraded`。
+- **测试**：取消 3 个 NC-007 `#[ignore]`（GC 并发读、catalog segment/series 失败恢复）；新增 18 个 durability（sidecar 崩溃重建、无重试/重试恢复、孤儿导入/隔离、损坏/缺失对账、任意 `.ncm` 损坏扫描、series/symbol 缺失隔离、sidecar 异常、GC before/after/delete 失败与重启对账、无 catalog 报告等）、1 个 store 单测（`restore_catalog` 校验）与 2 个 HTTP 测试（损坏段降级查询仍可用、孤儿段导入后健康）；`MemCatalog` 镜像 meta failpoint 以覆盖核心故障注入。
+- **验证**：all-features **169 passed / 4 ignored / 0 failed**，默认 **102 passed / 4 ignored / 0 failed**；`./scripts/run-repro-tests.sh` 仅剩 NC-009–NC-011 共 4 个预期失败；fmt/clippy 通过；架构/API/测试文档同步。
 
 ---
 

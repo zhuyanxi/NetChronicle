@@ -124,6 +124,28 @@ The point form (`{"samples":[{"ts":...,"metrics":{...}}]}`) is accepted too; bot
 mixed in one request. Samples whose relation is unknown are **counted and reported**, never
 silently dropped — see `skipped_unknown_relations` in the response.
 
+#### Metric durability and ACK semantics
+
+`POST /v1/metrics` acknowledges samples once they are accepted into the in-memory hot buffer;
+it does **not** fsync metric data:
+
+* **Before a flush succeeds**: acknowledged points live only in memory. A process crash, hard
+  kill, or storage failure can lose everything ingested since the last successful flush.
+* **With `--no-workers` or a failing `metrics.flush` job**: nothing seals the buffer
+  automatically, so the loss window grows until a flush succeeds (trigger
+  `POST /v1/jobs/metrics.flush/run`, or flush through graceful shutdown).
+* **During a flush**: the buffer stays readable until the segment file, its recovery sidecar,
+  and the metric catalog rows are durable. Readers never see a gap, a failed write is
+  retryable without losing or duplicating points, and concurrent flushes are serialised.
+* **After a crash**: startup reconciles `metrics/*.ncm` with SQLite, imports recoverable orphan
+  segments (rebuilding missing owner metadata from the sidecar when needed), quarantines
+  corrupt/unmappable files, and removes dangling catalog rows. The result appears in startup
+  logs and `/v1/health` (`metrics_ok`, `metrics_reconciliation`, `warnings`); any issue makes
+  the health status `degraded`.
+* There is no metric WAL or synchronous-ingest durability in this release. "Acknowledged"
+  means buffered, not durable (see [docs/api.md](docs/api.md) and
+  [docs/architecture.md](docs/architecture.md)).
+
 ---
 
 ## Reading data
@@ -193,12 +215,16 @@ nc-data/
       graph.wal             append-only commit log since the snapshot
     metrics/
       seg-0000000001.ncm    immutable columnar segment (delta-of-delta + XOR + zstd)
+      seg-0000000001.ncm.sidecar
+                            transient owner/metric recovery metadata for an in-flight flush
   meta.db                   SQLite: id watermarks, identity registry, metric catalog,
                             segment catalog, job schedule, leases
 ```
 
 Graph data and metric data never enter SQLite; SQLite only holds *metadata about* them.
-An id, once handed out, is never reused — a crash can burn ids, never recycle them.
+An id, once handed out, is never reused — a crash can burn ids, never recycle them. Sidecars
+exist only while a flush is in flight (or after a crash before cleanup) and are removed once
+the segment row is durable.
 
 ---
 
@@ -269,6 +295,9 @@ This is an MVP that is honest about its edges:
 * p99 is exact and therefore decoded from raw points; no sketches.
 * No authentication. Bind to loopback or put it behind a gateway.
 * Multi-writer is not supported; the scheduler lease is advisory.
+* Metric points are buffered in memory until a flush succeeds; a crash can lose unflushed
+  points, and startup metric reconciliation may quarantine damaged segments and report a
+  degraded health status instead of serving them.
 
 See [docs/architecture.md](docs/architecture.md) for the internals and the reasoning, and
 [docs/research/00-synthesis.md](docs/research/00-synthesis.md) for the design decisions traced

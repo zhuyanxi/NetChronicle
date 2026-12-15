@@ -26,12 +26,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use crate::error::{NcError, NcResult};
 use crate::graph::store::{IdHighWater, IdKind, ID_RESERVE_BLOCK};
 use crate::metrics::gorilla::{self, Point};
-use crate::metrics::segment::{self, SegmentMeta};
+use crate::metrics::segment::{self, SegmentInfo, SegmentMeta};
+use crate::metrics::sidecar::{SidecarFile, SidecarSeries, SIDECAR_VERSION};
 use crate::model::{now_micros, EntityId, Interner, MetricId, RelationId, Tick};
 
 /// What a series is attached to.
@@ -224,6 +225,69 @@ struct MetricInner {
     next_segment: u64,
 }
 
+/// A buffer snapshot prepared for a flush.
+///
+/// The live buffers are left untouched until the segment file has been
+/// written and [`MetricStore::commit_flush`] publishes it. That keeps
+/// concurrent readers whole while the file is being written and lets a failed
+/// write leave every acknowledged point buffered for retry.
+pub(crate) struct PreparedFlush {
+    segment_id: u64,
+    start: Tick,
+    end: Tick,
+    series: Vec<(u64, u32, Vec<Point>)>,
+    /// (series id, number of leading buffer entries sealed by this flush).
+    sealed: Vec<(u64, usize)>,
+}
+
+impl PreparedFlush {
+    pub(crate) fn segment_id(&self) -> u64 {
+        self.segment_id
+    }
+}
+
+/// Result of writing the segment file for a prepared flush.
+pub(crate) enum FlushWrite {
+    /// File written and renamed normally.
+    Written(SegmentMeta),
+    /// File was renamed into place, but a post-publish hook or directory sync
+    /// reported an error. The file is durable; a direct store flush publishes
+    /// it, while the Database path keeps buffers + sidecar for retry/recovery.
+    PublishedThenFailed { meta: SegmentMeta, err: NcError },
+}
+
+fn validate_segment_meta(meta: &SegmentMeta, info: &SegmentInfo) -> NcResult<()> {
+    if meta.id != info.id {
+        return Err(NcError::Unavailable(format!(
+            "segment metadata id {} does not match file header {}",
+            meta.id, info.id
+        )));
+    }
+    if meta.start != info.start || meta.end != info.end || meta.bytes != info.bytes {
+        return Err(NcError::Unavailable(format!(
+            "segment {} metadata mismatch: catalog start/end/bytes {}/{}/{} vs file {}/{}/{}",
+            meta.id, meta.start, meta.end, meta.bytes, info.start, info.end, info.bytes
+        )));
+    }
+    let mut meta_ids = meta.series.clone();
+    meta_ids.sort_unstable();
+    let mut info_ids: Vec<u64> = info.series.iter().map(|block| block.series_id).collect();
+    info_ids.sort_unstable();
+    if info_ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(NcError::Unavailable(format!(
+            "segment {} contains duplicate series blocks",
+            meta.id
+        )));
+    }
+    if meta_ids != info_ids {
+        return Err(NcError::Unavailable(format!(
+            "segment {} series list mismatch: catalog {meta_ids:?} vs file {info_ids:?}",
+            meta.id
+        )));
+    }
+    Ok(())
+}
+
 fn alloc_series_id(g: &mut MetricInner, authority: Option<&Arc<dyn IdHighWater>>) -> NcResult<u64> {
     while g.next_series >= g.series_ceiling {
         let proposed = g.series_ceiling.saturating_add(ID_RESERVE_BLOCK);
@@ -244,6 +308,9 @@ pub struct MetricStore {
     inner: RwLock<MetricInner>,
     high_water: Option<Arc<dyn IdHighWater>>,
     compress: bool,
+    /// Serialises flush/GC operations, including direct `MetricStore::flush`
+    /// calls that bypass the `Database` catalog facade.
+    flush_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for MetricStore {
@@ -281,6 +348,7 @@ impl MetricStore {
             }),
             high_water,
             compress,
+            flush_lock: Mutex::new(()),
         }
     }
 
@@ -416,103 +484,359 @@ impl MetricStore {
         self.inner.read().buffers.values().map(|v| v.len()).sum()
     }
 
-    /// Seals every buffered point into one new segment.
+    /// Returns a guard that serialises flush/GC operations.
+    pub(crate) fn flush_guard(&self) -> MutexGuard<'_, ()> {
+        self.flush_lock.lock()
+    }
+
+    /// Fires the post-flush failpoint hook.
+    pub(crate) fn after_flush_hook() -> NcResult<()> {
+        #[cfg(feature = "test-failpoints")]
+        crate::failpoints::hit(crate::failpoints::names::METRICS_FLUSH_AFTER)
+            .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
+        Ok(())
+    }
+
+    /// Snapshots the current buffers without removing them.
     ///
-    /// Returns the new segment metadata, or None when nothing was buffered.
-    pub fn flush(&self) -> NcResult<Option<SegmentMeta>> {
+    /// Concurrent readers keep seeing the buffer while the segment file is
+    /// written. The returned [`PreparedFlush`] is consumed by
+    /// [`Self::write_flush_file`] and [`Self::commit_flush`].
+    pub(crate) fn prepare_flush(&self) -> NcResult<Option<PreparedFlush>> {
         #[cfg(feature = "test-failpoints")]
         crate::failpoints::hit(crate::failpoints::names::METRICS_FLUSH_BEFORE)
             .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
-        let mut g = self.inner.write();
+        let g = self.inner.read();
         if g.buffers.is_empty() {
             return Ok(None);
         }
-        let buffers = std::mem::take(&mut g.buffers);
-        let mut prepared: Vec<(u64, u32, Vec<Point>)> = Vec::with_capacity(buffers.len());
+        let segment_id = g.next_segment;
+        let mut prepared: Vec<(u64, u32, Vec<Point>)> = Vec::with_capacity(g.buffers.len());
+        let mut sealed: Vec<(u64, usize)> = Vec::with_capacity(g.buffers.len());
         let mut start = Tick::MAX;
         let mut end = Tick::MIN;
-        for (sid, mut points) in buffers {
+        for (sid, buffer) in g.buffers.iter() {
+            if buffer.is_empty() {
+                continue;
+            }
+            let mut points = buffer.clone();
             gorilla::normalize(&mut points);
             if points.is_empty() {
                 continue;
             }
+            let Some(meta) = g.series.get(sid) else {
+                return Err(NcError::Unavailable(format!(
+                    "buffered series {sid} has no series metadata"
+                )));
+            };
             start = start.min(points[0].ts);
             end = end.max(points[points.len() - 1].ts);
-            let metric = g.series.get(&sid).map(|m| m.key.metric.0).unwrap_or(0);
-            prepared.push((sid, metric, points));
+            prepared.push((*sid, meta.key.metric.0, points));
+            sealed.push((*sid, buffer.len()));
         }
         if prepared.is_empty() {
             return Ok(None);
         }
-        let segment_id = g.next_segment;
-        g.next_segment += 1;
-        drop(g);
+        prepared.sort_by_key(|(sid, _, _)| *sid);
+        sealed.sort_by_key(|(sid, _)| *sid);
+        Ok(Some(PreparedFlush {
+            segment_id,
+            start,
+            end,
+            series: prepared,
+            sealed,
+        }))
+    }
+
+    /// Writes the segment file for a prepared flush.
+    ///
+    /// The live buffers are untouched; a caller that gets an error before the
+    /// file is published can simply retry. If the file was renamed but a
+    /// post-publish step reported an error, the returned variant carries the
+    /// metadata so the caller can choose to publish it or leave it for startup
+    /// recovery.
+    pub(crate) fn write_flush_file(&self, prepared: &PreparedFlush) -> NcResult<FlushWrite> {
         #[cfg(feature = "test-failpoints")]
         crate::failpoints::hit(crate::failpoints::names::METRICS_FLUSH_BEFORE_WRITE)
             .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
+        let result = segment::write_segment(
+            &self.dir,
+            prepared.segment_id,
+            prepared.start,
+            prepared.end,
+            &prepared.series,
+            self.compress,
+        );
+        match result {
+            Ok(meta) => Ok(FlushWrite::Written(meta)),
+            Err(err) => {
+                let path = segment::segment_path(&self.dir, prepared.segment_id);
+                match std::fs::metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => Ok(FlushWrite::PublishedThenFailed {
+                        meta: SegmentMeta {
+                            id: prepared.segment_id,
+                            path,
+                            start: prepared.start,
+                            end: prepared.end,
+                            series: prepared.series.iter().map(|(sid, _, _)| *sid).collect(),
+                            bytes: metadata.len(),
+                        },
+                        err,
+                    }),
+                    _ => Err(err),
+                }
+            }
+        }
+    }
 
-        let meta =
-            segment::write_segment(&self.dir, segment_id, start, end, &prepared, self.compress)?;
-
+    /// Publishes a written segment and drops exactly the sealed buffer prefix.
+    ///
+    /// New points ingested while the file was being written remain buffered;
+    /// the segment and the buffer never overlap after this returns.
+    pub(crate) fn commit_flush(
+        &self,
+        prepared: &PreparedFlush,
+        meta: &SegmentMeta,
+    ) -> NcResult<()> {
         let mut g = self.inner.write();
-        for (sid, _, points) in &prepared {
-            if let Some(m) = g.series.get_mut(sid) {
-                m.blocks.push(BlockRef {
+        for (sid, _, _) in &prepared.series {
+            if !g.series.contains_key(sid) {
+                return Err(NcError::Unavailable(format!(
+                    "series {sid} disappeared while flushing"
+                )));
+            }
+        }
+        for (sid, _, points) in &prepared.series {
+            let first = points.first().map(|p| p.ts).unwrap_or(meta.start);
+            let last = points.last().map(|p| p.ts).unwrap_or(meta.end);
+            if let Some(series) = g.series.get_mut(sid) {
+                series.blocks.push(BlockRef {
                     segment: meta.id,
-                    start: points.first().map(|p| p.ts).unwrap_or(start),
-                    end: points.last().map(|p| p.ts).unwrap_or(end),
+                    start: first,
+                    end: last,
                 });
             }
         }
+        for (sid, sealed_len) in &prepared.sealed {
+            if let Some(buffer) = g.buffers.get_mut(sid) {
+                let drop_n = (*sealed_len).min(buffer.len());
+                buffer.drain(0..drop_n);
+                if buffer.is_empty() {
+                    g.buffers.remove(sid);
+                }
+            }
+        }
         g.segments.insert(meta.id, meta.clone());
-        drop(g);
-        #[cfg(feature = "test-failpoints")]
-        crate::failpoints::hit(crate::failpoints::names::METRICS_FLUSH_AFTER)
-            .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
-        Ok(Some(meta))
+        g.next_segment = g.next_segment.max(meta.id.saturating_add(1));
+        Ok(())
+    }
+
+    /// Seals every buffered point into one new segment.
+    ///
+    /// Returns the new segment metadata, or None when nothing was buffered.
+    /// Buffers stay readable and intact until the segment file is durable; a
+    /// failure before publication leaves them available for a retry.
+    pub fn flush(&self) -> NcResult<Option<SegmentMeta>> {
+        let _guard = self.flush_lock.lock();
+        let Some(prepared) = self.prepare_flush()? else {
+            return Ok(None);
+        };
+        match self.write_flush_file(&prepared)? {
+            FlushWrite::Written(meta) => {
+                self.commit_flush(&prepared, &meta)?;
+                Self::after_flush_hook()?;
+                Ok(Some(meta))
+            }
+            FlushWrite::PublishedThenFailed { meta, err } => {
+                self.commit_flush(&prepared, &meta)?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Takes a consistent snapshot of the metric symbol and series catalogs.
+    pub(crate) fn catalog_snapshot(&self) -> (Vec<String>, Vec<(u64, Owner, u32)>) {
+        let g = self.inner.read();
+        let symbols = g.interner.names().to_vec();
+        let series = g
+            .series
+            .values()
+            .map(|m| (m.id, m.key.owner, m.key.metric.0))
+            .collect();
+        (symbols, series)
+    }
+
+    /// Builds the recovery sidecar for a prepared flush.
+    pub(crate) fn sidecar_for(&self, prepared: &PreparedFlush) -> SidecarFile {
+        let g = self.inner.read();
+        let symbols = g.interner.names().to_vec();
+        let mut series = Vec::with_capacity(prepared.series.len());
+        for (sid, metric_id, _) in &prepared.series {
+            let Some(meta) = g.series.get(sid) else {
+                continue;
+            };
+            let metric = g.interner.resolve(*metric_id).unwrap_or("").to_string();
+            series.push(SidecarSeries::new(*sid, meta.key.owner, *metric_id, metric));
+        }
+        SidecarFile {
+            format: SIDECAR_VERSION,
+            segment_id: prepared.segment_id,
+            symbols,
+            series,
+        }
+    }
+
+    /// Advances the segment allocator past ids observed on disk/catalog.
+    pub fn advance_next_segment(&self, next_min: u64) {
+        let mut g = self.inner.write();
+        g.next_segment = g.next_segment.max(next_min.max(1));
     }
 
     /// Registers a segment discovered at startup.
-    pub fn register_segment(&self, meta: SegmentMeta, series: Vec<(u64, u32, Tick, Tick, u64)>) {
+    ///
+    /// Every series must already exist in the series catalog with the same
+    /// metric id; this method never invents a placeholder owner (which would
+    /// risk attributing one series' points to `Relation(0)`).
+    pub fn register_segment(
+        &self,
+        meta: SegmentMeta,
+        series: Vec<(u64, u32, Tick, Tick, u64)>,
+    ) -> NcResult<()> {
         let mut g = self.inner.write();
-        g.next_segment = g.next_segment.max(meta.id + 1);
-        for (sid, metric, s, e, count) in series {
-            let entry = g.series.entry(sid).or_insert_with(|| SeriesMeta {
-                id: sid,
-                key: SeriesKey {
-                    owner: Owner::Relation(RelationId(0)),
-                    metric: MetricId(metric),
-                },
-                first_ts: s,
-                last_ts: e,
-                points: 0,
-                blocks: Vec::new(),
-            });
-            entry.first_ts = entry.first_ts.min(s);
-            entry.last_ts = entry.last_ts.max(e);
-            entry.points += count;
-            entry.blocks.push(BlockRef {
-                segment: meta.id,
-                start: s,
-                end: e,
-            });
-            g.next_series = g.next_series.max(sid + 1);
+        if g.segments.contains_key(&meta.id) {
+            return Err(NcError::Unavailable(format!(
+                "segment {} is already registered",
+                meta.id
+            )));
+        }
+        for (sid, metric, _, _, _) in &series {
+            let Some(existing) = g.series.get(sid) else {
+                return Err(NcError::Unavailable(format!(
+                    "segment {} references unknown series {sid}",
+                    meta.id
+                )));
+            };
+            if existing.key.metric.0 != *metric {
+                return Err(NcError::Unavailable(format!(
+                    "segment {} series {sid} metric mismatch: file has {metric}, catalog has {}",
+                    meta.id, existing.key.metric.0
+                )));
+            }
+        }
+        g.next_segment = g.next_segment.max(meta.id.saturating_add(1));
+        for (sid, _, s, e, count) in series {
+            if let Some(entry) = g.series.get_mut(&sid) {
+                entry.first_ts = entry.first_ts.min(s);
+                entry.last_ts = entry.last_ts.max(e);
+                entry.points += count;
+                entry.blocks.push(BlockRef {
+                    segment: meta.id,
+                    start: s,
+                    end: e,
+                });
+            }
+            g.next_series = g.next_series.max(sid.saturating_add(1));
         }
         g.segments.insert(meta.id, meta);
+        Ok(())
     }
 
     /// Restores the catalog from sqlite at startup and seeds the series id
     /// allocator with the persisted high-water mark.
+    ///
+    /// Every segment file is re-inspected (header, CRC and payload) and every
+    /// series/metric wiring is validated before any in-memory state changes.
+    /// Missing, corrupt or unmapped segments are reported as an error instead
+    /// of being silently ignored.
     pub fn restore_catalog(
         &self,
         symbols: Vec<String>,
         series: Vec<(u64, Owner, u32)>,
         segments: Vec<SegmentMeta>,
         series_high_water: u64,
-    ) {
-        let mut g = self.inner.write();
-        g.interner = Interner::from_names(symbols);
+    ) -> NcResult<()> {
+        let mut inspected = Vec::with_capacity(segments.len());
+        for meta in segments {
+            let info = segment::inspect(&meta.path).map_err(|err| {
+                NcError::Unavailable(format!(
+                    "metric segment {} at {} is missing or corrupt: {err}",
+                    meta.id,
+                    meta.path.display()
+                ))
+            })?;
+            validate_segment_meta(&meta, &info)?;
+            inspected.push((meta, info));
+        }
+        self.restore_validated(symbols, series, inspected, series_high_water)
+    }
+
+    /// Restores an already-inspected catalog snapshot.
+    pub(crate) fn restore_validated(
+        &self,
+        symbols: Vec<String>,
+        series: Vec<(u64, Owner, u32)>,
+        segments: Vec<(SegmentMeta, SegmentInfo)>,
+        series_high_water: u64,
+    ) -> NcResult<()> {
+        let interner = Interner::from_names(symbols);
+        let mut series_rows: std::collections::BTreeMap<u64, (Owner, u32)> =
+            std::collections::BTreeMap::new();
+        let mut owner_metric: HashMap<(Owner, u32), u64> = HashMap::new();
         for (id, owner, metric) in series {
+            if interner.resolve(metric).is_none() {
+                return Err(NcError::Unavailable(format!(
+                    "series {id} references unknown metric symbol {metric}"
+                )));
+            }
+            if let Some(prev) = series_rows.insert(id, (owner, metric)) {
+                if prev != (owner, metric) {
+                    return Err(NcError::Unavailable(format!(
+                        "series {id} has conflicting catalog rows"
+                    )));
+                }
+            }
+            if let Some(prev) = owner_metric.insert((owner, metric), id) {
+                if prev != id {
+                    return Err(NcError::Unavailable(format!(
+                        "series identity {owner:?}/{metric} maps to both {prev} and {id}"
+                    )));
+                }
+            }
+        }
+        let mut segment_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for (meta, info) in &segments {
+            validate_segment_meta(meta, info)?;
+            if !segment_ids.insert(meta.id) {
+                return Err(NcError::Unavailable(format!(
+                    "duplicate segment id {} in catalog",
+                    meta.id
+                )));
+            }
+            for block in &info.series {
+                let Some(&(_, row_metric)) = series_rows.get(&block.series_id) else {
+                    return Err(NcError::Unavailable(format!(
+                        "segment {} references unknown series {} (missing from metric catalog)",
+                        meta.id, block.series_id
+                    )));
+                };
+                if row_metric != block.metric_id {
+                    return Err(NcError::Unavailable(format!(
+                        "segment {} series {} metric mismatch: file has {}, catalog has {row_metric}",
+                        meta.id, block.series_id, block.metric_id
+                    )));
+                }
+                if interner.resolve(block.metric_id).is_none() {
+                    return Err(NcError::Unavailable(format!(
+                        "segment {} series {} references unknown metric symbol {}",
+                        meta.id, block.series_id, block.metric_id
+                    )));
+                }
+            }
+        }
+
+        let mut g = self.inner.write();
+        g.interner = interner;
+        for (id, (owner, metric)) in series_rows {
             g.lookup.insert((owner, metric), id);
             g.series.entry(id).or_insert_with(|| SeriesMeta {
                 id,
@@ -525,27 +849,30 @@ impl MetricStore {
                 points: 0,
                 blocks: Vec::new(),
             });
-            g.next_series = g.next_series.max(id + 1);
+            g.next_series = g.next_series.max(id.saturating_add(1));
         }
         // Reserved-but-unpersisted series ids are burned, matching the graph
         // allocator: never hand out an id at or below the persisted high-water
         // mark, even when its series row never reached SQLite.
         g.next_series = g.next_series.max(series_high_water).max(1);
         g.series_ceiling = g.series_ceiling.max(series_high_water);
-        for meta in segments {
-            g.next_segment = g.next_segment.max(meta.id + 1);
-            let ids: Vec<u64> = meta.series.clone();
-            g.segments.insert(meta.id, meta.clone());
-            for sid in ids {
-                if let Some(m) = g.series.get_mut(&sid) {
-                    m.blocks.push(BlockRef {
+        for (meta, info) in segments {
+            g.next_segment = g.next_segment.max(meta.id.saturating_add(1));
+            for block in &info.series {
+                if let Some(series) = g.series.get_mut(&block.series_id) {
+                    series.first_ts = series.first_ts.min(block.first_ts);
+                    series.last_ts = series.last_ts.max(block.last_ts);
+                    series.points += block.count;
+                    series.blocks.push(BlockRef {
                         segment: meta.id,
-                        start: meta.start,
-                        end: meta.end,
+                        start: block.first_ts,
+                        end: block.last_ts,
                     });
                 }
             }
+            g.segments.insert(meta.id, meta);
         }
+        Ok(())
     }
 
     /// All registered segments.
@@ -572,29 +899,26 @@ impl MetricStore {
 
     /// Merged read of a series over [from, to).
     pub fn range(&self, series: u64, from: Tick, to: Tick) -> NcResult<Vec<Point>> {
-        let (blocks, buffered) = {
-            let g = self.inner.read();
-            let meta = match g.series.get(&series) {
-                Some(m) => m.clone(),
-                None => return Ok(Vec::new()),
-            };
-            let blocks: Vec<BlockRef> = meta
-                .blocks
-                .iter()
-                .filter(|b| b.start < to && b.end >= from)
-                .copied()
-                .collect();
-            let buffered = g.buffers.get(&series).cloned().unwrap_or_default();
-            let segs: Vec<SegmentMeta> = blocks
-                .iter()
-                .filter_map(|b| g.segments.get(&b.segment).cloned())
-                .collect();
-            (segs, buffered)
+        // Hold the read lock across segment file reads. GC must acquire the
+        // write lock before unlinking a segment and removing its blocks, so a
+        // reader can never observe a block whose file was unlinked underneath
+        // it; it either sees the file or no block at all.
+        let g = self.inner.read();
+        let meta = match g.series.get(&series) {
+            Some(m) => m.clone(),
+            None => return Ok(Vec::new()),
         };
+        let buffered = g.buffers.get(&series).cloned().unwrap_or_default();
+        let segs: Vec<SegmentMeta> = meta
+            .blocks
+            .iter()
+            .filter(|b| b.start < to && b.end >= from)
+            .filter_map(|b| g.segments.get(&b.segment).cloned())
+            .collect();
 
         // (ts, value, priority). Higher priority wins a duplicate timestamp.
         let mut merged: Vec<(Tick, f64, u32)> = Vec::new();
-        for seg in &blocks {
+        for seg in &segs {
             if let Some(points) = segment::read_series(seg, series)? {
                 let prio = (seg.id.min(u32::MAX as u64)) as u32;
                 for p in points {
@@ -674,13 +998,17 @@ impl MetricStore {
     ///
     /// Returns the number of segments removed and the bytes reclaimed.
     pub fn gc(&self, cutoff: Tick) -> NcResult<(usize, u64)> {
+        let _guard = self.flush_lock.lock();
         let doomed: Vec<SegmentMeta> = {
             let g = self.inner.read();
-            g.segments
+            let mut v: Vec<SegmentMeta> = g
+                .segments
                 .values()
                 .filter(|m| m.end < cutoff)
                 .cloned()
-                .collect()
+                .collect();
+            v.sort_by_key(|m| m.id);
+            v
         };
         let mut removed = 0usize;
         let mut bytes = 0u64;
@@ -688,17 +1016,26 @@ impl MetricStore {
             #[cfg(feature = "test-failpoints")]
             crate::failpoints::hit(crate::failpoints::names::METRICS_GC_REMOVE_BEFORE)
                 .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
-            segment::remove(&meta)?;
+            {
+                // Unlink and remove in-memory references while the write lock
+                // is held: readers already inside `range` finish first, and
+                // readers that start later see no block pointing at the file.
+                let mut g = self.inner.write();
+                if !g.segments.contains_key(&meta.id) {
+                    continue;
+                }
+                segment::remove(&meta)?;
+                crate::metrics::sidecar::remove(&crate::metrics::sidecar::sidecar_path(&meta.path));
+                g.segments.remove(&meta.id);
+                for m in g.series.values_mut() {
+                    m.blocks.retain(|b| b.segment != meta.id);
+                }
+            }
             #[cfg(feature = "test-failpoints")]
             crate::failpoints::hit(crate::failpoints::names::METRICS_GC_REMOVE_AFTER)
                 .map_err(|msg| NcError::Unavailable(format!("injected failure: {msg}")))?;
             bytes += meta.bytes;
             removed += 1;
-            let mut g = self.inner.write();
-            g.segments.remove(&meta.id);
-            for m in g.series.values_mut() {
-                m.blocks.retain(|b| b.segment != meta.id);
-            }
         }
         Ok((removed, bytes))
     }
@@ -853,5 +1190,71 @@ mod tests {
         assert_eq!(a.p99, 990.0);
         assert_eq!(a.p50, 500.0);
         assert!(Aggregate::of(&[]).is_none());
+    }
+
+    #[test]
+    fn restore_catalog_rejects_missing_corrupt_and_unmapped_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let metrics_dir = dir.path().join("metrics");
+        let store = MetricStore::new(&metrics_dir, None, true);
+        let owner = Owner::Relation(RelationId(9));
+        let points = vec![
+            Point {
+                ts: 100,
+                value: 1.0,
+            },
+            Point {
+                ts: 200,
+                value: 2.0,
+            },
+        ];
+        let meta =
+            segment::write_segment(&metrics_dir, 1, 100, 200, &[(7, 0, points)], true).unwrap();
+
+        let mut missing = meta.clone();
+        missing.path = metrics_dir.join("seg-0000000099.ncm");
+        assert!(
+            store
+                .restore_catalog(vec!["rps".into()], vec![(7, owner, 0)], vec![missing], 0)
+                .is_err(),
+            "a missing segment file must not be silently ignored"
+        );
+
+        let unmapped = store.restore_catalog(vec!["rps".into()], vec![], vec![meta.clone()], 0);
+        assert!(
+            unmapped.is_err(),
+            "unknown series must be rejected, not guessed"
+        );
+
+        let no_symbol = store.restore_catalog(vec![], vec![(7, owner, 0)], vec![meta.clone()], 0);
+        assert!(no_symbol.is_err(), "unknown metric symbol must be rejected");
+
+        let corrupt_path = metrics_dir.join("seg-0000000002.ncm");
+        let bytes = std::fs::read(&meta.path).unwrap();
+        let mut corrupt = bytes.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        std::fs::write(&corrupt_path, corrupt).unwrap();
+        let mut corrupt_meta = meta.clone();
+        corrupt_meta.id = 2;
+        corrupt_meta.path = corrupt_path;
+        assert!(
+            store
+                .restore_catalog(
+                    vec!["rps".into()],
+                    vec![(7, owner, 0)],
+                    vec![corrupt_meta],
+                    0
+                )
+                .is_err(),
+            "a corrupt segment file must be rejected"
+        );
+
+        store
+            .restore_catalog(vec!["rps".into()], vec![(7, owner, 0)], vec![meta], 0)
+            .unwrap();
+        assert_eq!(store.segments().len(), 1);
+        assert_eq!(store.series_count(), 1);
+        assert_eq!(store.range(7, 0, 1_000).unwrap().len(), 2);
     }
 }

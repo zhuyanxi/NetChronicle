@@ -6,7 +6,7 @@
 
 | 层 | 位置 | 运行方式 | 说明 |
 |---|---|---|---|
-| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs` | `cargo test --workspace` | 当前 99 passed + 4 ignored；必须始终通过（WAL/恢复/checkpoint 回归已计入） |
+| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs` | `cargo test --workspace` | 当前 102 passed + 4 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录回归已计入） |
 | 查询/API 缺陷复现 | `crates/nc-server/tests/regressions.rs` | `cargo test -p nc-server --test regressions -- --ignored` | 当前以 `#[ignore]` 标记，按 NC 编号等待修复 |
 | 崩溃/恢复复现 | `crates/nc-core/tests/durability.rs`、`crates/nc-server/tests/crash_recovery.rs` | 需要 `test-failpoints` feature，见下 | 写 WAL、快照、提交、目录与子进程崩溃 |
 | 并发/可见性复现 | `crates/nc-core/tests/concurrency.rs` | 需要 `test-failpoints` feature | checkpoint/flush/GC 并发与失败注入 |
@@ -23,32 +23,24 @@ cargo test --workspace
 # 2) 启用故障注入后的常规套件（跳过已知缺陷复现；应全绿）
 cargo test --workspace --all-features
 
-# 3) 运行全部已知缺陷复现（当前预期失败，用来观察/确认缺陷）
+# 3) 运行剩余已知缺陷复现（当前仅 NC-009/NC-010/NC-011 共 4 个，预期失败）
 ./scripts/run-repro-tests.sh
 ```
 
-单独运行某个复现 target：
+剩余复现均在 `regressions.rs`（`durability` / `concurrency` / `crash_recovery` 已无 `#[ignore]` 用例，随 `--all-features` 常规套件运行）：
 
 ```bash
-cargo test -p nc-core --features test-failpoints --test durability -- --ignored --test-threads=1
-cargo test -p nc-core --features test-failpoints --test concurrency -- --ignored --test-threads=1
-cargo test -p nc-server --features test-failpoints --test crash_recovery -- --ignored --test-threads=1
 cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 ```
 
-> 在对应 NC 任务完成前，上述带 `--ignored` 的命令会失败；失败信息即为缺陷证据。`./scripts/run-repro-tests.sh` 使用 `--no-fail-fast --test-threads=1` 跑完全部复现。
+> 在对应 NC 任务完成前，带 `--ignored` 的运行会失败；失败信息即为缺陷证据。`./scripts/run-repro-tests.sh` 使用 `--no-fail-fast --test-threads=1` 跑完全部剩余复现。
 
 ## 3. 已知缺陷复现矩阵
 
-截至 2026-12-15，共 9 个 `#[ignore]` 复现用例，全部失败；已修复的 NC-002 / NC-003 / NC-004 / NC-005 回归用例见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **137 passed / 9 ignored / 0 failed**。
+截至 2026-12-15，NC-002–NC-007 已修复，原有 9 个 P1 复现中的 5 个（NC-006×2、NC-007×3）已取消 `#[ignore]` 并转为回归；剩余 **4 个** `#[ignore]` 复现对应 NC-009–NC-011，均按预期失败。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **169 passed / 4 ignored / 0 failed**，默认套件为 **102 passed / 4 ignored / 0 failed**。
 
 | 任务 | 复现用例 | 文件 | 当前症状 |
 |---|---|---|---|
-| NC-006 | `metrics_flush_write_failure_keeps_buffered_points` | `crates/nc-core/tests/concurrency.rs` | 写 segment 失败后已 ACK 指标 buffer 被清空 |
-| NC-006 | `metrics_flush_inflight_points_remain_readable` | `crates/nc-core/tests/concurrency.rs` | flush 写盘期间并发读既看不到 buffer 也看不到 segment |
-| NC-007 | `metrics_gc_remove_does_not_break_concurrent_reads` | `crates/nc-core/tests/concurrency.rs` | GC 删文件后并发读返回 IO 错误 |
-| NC-007 | `catalog_segment_failure_is_recoverable` | `crates/nc-server/tests/crash_recovery.rs` | catalog 写 segment 失败后重试/重启不恢复 |
-| NC-007 | `catalog_series_failure_is_recoverable` | `crates/nc-server/tests/crash_recovery.rs` | segment 行成功、series 行失败后目录不一致 |
 | NC-009 | `path_metric_max_depth_returns_consistent_route` | `crates/nc-server/tests/regressions.rs` | 返回 `hops=2` 但 `nodes`/`edges` 是 4 跳路径 |
 | NC-010 | `during_hides_edge_after_endpoint_death` | `crates/nc-server/tests/regressions.rs` | 端点死亡后补写的边仍出现在 DURING |
 | NC-010 | `during_uses_corrected_props_for_same_valid_from` | `crates/nc-server/tests/regressions.rs` | 同 `vt_from` 纠正后 DURING 返回旧 props，history 含零长度版本 |
@@ -56,7 +48,7 @@ cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 
 尚未预置复现用例的任务（NC-008、NC-012–NC-022）在实施时应按同样格式补充测试。
 
-### 3.1 已修复回归（NC-002 / NC-003 / NC-004 / NC-005）
+### 3.1 已修复回归（NC-002–NC-007）
 
 以下用例已取消 `#[ignore]` 并进入常规 feature-gated 套件，验证 WAL 重开追加、torn-tail 截断与损坏策略：
 
@@ -110,6 +102,29 @@ NC-005 回归：
 - 快照先写唯一临时文件、fsync、rename、fsync 父目录；随后重新获取 graph 写锁，仅当 `commit_seq` 仍等于快照序号时才在锁内 detach/truncate/attach WAL。若有新提交则保留 WAL，由下次 checkpoint 清理。
 - WAL 截断使用“临时 header 文件 + fsync + rename + 父目录 fsync”替换，避免原地截断留下空/坏日志；任何错误路径都会重新 attach 日志，可重试。
 - 快照持久化先于 WAL 截断：rename 前崩溃保留旧快照与 WAL；rename 后、截断前崩溃由恢复忽略已入快照的帧；截断后崩溃仅回放快照后的提交。`CheckpointReport` 返回 `{bytes, commit_seq, wal_truncated}`。
+
+NC-006 回归（指标 ACK/flush 可见性与失败恢复）：
+
+- 取消 2 个 `#[ignore]`：`metrics_flush_write_failure_keeps_buffered_points`、`metrics_flush_inflight_points_remain_readable`（`crates/nc-core/tests/concurrency.rs`）。
+- 新增 concurrency：`metrics_flush_inflight_reads_and_ingests_are_whole`（`METRICS_FLUSH_BEFORE_WRITE` 暂停期间读完整点集、期间新 ingest 保留且不会被本次 flush drain；发布后无空窗/重复）、`concurrent_metric_flushes_are_serialized`（两线程同时 flush 仅一个封存，另一返回 `None`）。
+- 新增 durability：`metrics_flush_write_failure_retains_buffer_and_retries`、`metrics_metadata_write_failures_keep_buffers_and_retry`、`metrics_flush_after_hook_failure_keeps_durable_state`、`metrics_restart_after_flush_is_stable`。
+- 当前语义：`POST /v1/metrics` 的 ACK 仅表示进入内存热缓冲；无指标 WAL，flush 前崩溃可丢点，`--no-workers` 或 `metrics.flush` 持续失败会扩大窗口。`flush_metrics` 在准备阶段克隆并保留 buffer，直到 sidecar、segment 文件、symbols/series 行、segment 行全部持久化后才提交内存并 drain 已封存前缀；失败时 buffer 保留、segment id 不复用，重试不产生重复点；并发 flush 由 maintenance/flush 锁串行化；读路径在 flush 全程均能看到完整点集。
+
+NC-007 回归（segment/SQLite 目录一致性、启动对账与 GC 安全）：
+
+- 取消 3 个 `#[ignore]`：`metrics_gc_remove_does_not_break_concurrent_reads`（`crates/nc-core/tests/concurrency.rs`）、`catalog_segment_failure_is_recoverable` 与 `catalog_series_failure_is_recoverable`（`crates/nc-server/tests/crash_recovery.rs`）。
+- 写入顺序：sidecar（`seg-<id>.ncm.sidecar`，符号表 + owner/metric 映射）→ segment 文件（临时文件、fsync、rename、父目录 fsync）→ symbols/series → segment 行 → 发布内存 → 移除 sidecar。crash/失败点覆盖：`SEGMENT_WRITE_BEFORE`/`AFTER`、`META_SAVE_SYMBOLS_BEFORE`、`META_SAVE_SERIES_BEFORE`、`META_SAVE_SEGMENT_BEFORE`、`METRICS_FLUSH_AFTER`；无重试直接重开与同进程重试均有覆盖。
+- 新增 durability：`segment_post_publish_failure_recovers_without_retry`、`segment_post_publish_failure_retry_is_idempotent`、`catalog_segment_failure_recovers_from_orphan_without_retry`、`metrics_metadata_failure_crash_recovers_from_sidecar`、`orphan_segment_with_series_mapping_is_imported`、`orphan_segment_without_series_mapping_is_quarantined`、`segment_row_without_series_or_symbols_is_quarantined`、`corrupt_segment_is_quarantined_and_reported`、`corrupt_foreign_ncm_is_quarantined_and_reported`、`missing_segment_is_removed_and_reported`、`orphan_sidecar_is_removed_and_reported`、`malformed_sidecar_is_reported_without_breaking_valid_segment`、`catalog_persist_preserves_incomplete_flush_for_startup`、`no_catalog_metric_segments_are_reported_not_silently_dropped`。
+- 新增 GC durability：`gc_remove_before_failure_preserves_state_and_retries`、`gc_remove_after_failure_cleans_memory_and_catalog`、`gc_catalog_delete_failure_retry_cleans_row`、`gc_catalog_delete_failure_is_reconciled_on_restart`。
+- 新增单测：`metrics::store::tests::restore_catalog_rejects_missing_corrupt_and_unmapped_segments`（缺失/损坏/未知 series/未知符号均报错，不静默忽略）；`MemCatalog` 增加 `meta.*.before` failpoint 镜像及 `forget_series`/`forget_symbols` 以在核心测试中模拟 `MetaStore` 故障。
+- 新增 HTTP：`corrupt_metric_segment_degrades_health_but_keeps_queries_healthy`（损坏 segment 重启后 `/v1/health` 为 `degraded`、`metrics_ok=false`、`warnings` 非空、`quarantined_files`/`removed_corrupt_rows` 计数；`/v1/stats` 与指标查询正常返回）、`orphan_metric_segment_is_imported_and_reported_healthy`（MetaStore 下删除 segment 行模拟崩溃，重开导入孤儿段，health 为 `ok` 且 `imported_orphans=1`、查询返回数据）。
+- 当前恢复策略：
+  - 启动双向扫描 `metrics/*.ncm`、`*.ncm.sidecar` 与 catalog；`.tmp` 清理；孤儿 sidecar 移除并报 issue。
+  - 校验文件 CRC/头部/逐 block 解码/点数/尾部；series 必须已在 catalog 中有 owner 且 metric 匹配，否则隔离为 `*.corrupt` 并删除对应 segment 行，绝不创建 `Relation(0)` 占位。
+  - 有效孤儿段：优先用 catalog 的 series/symbols 映射导入；映射缺失时用 sidecar 重建 symbols/series（先 symbols 后 series）并持久化，再导入 segment 行。
+  - 缺文件/损坏/映射失败：删除 catalog 行并记录 `removed_missing_rows`/`removed_corrupt_rows`、`quarantined_files` 与 issues；`next_segment` 推进到所有已见 id（含隔离/删除行）之后，后续 flush 不会复用被隔离段的 id。
+  - GC 在写锁内 unlink 文件并移除内存引用，`range` 全程持读锁，因此并发读不会返回 IO 错误；Database 在 GC 成功或失败后都会清理“不在内存且文件已缺失”的目录行，重试与重启对账均覆盖。
+  - 启动结果写入启动日志（每个 issue warn + 汇总）并通过 `/v1/health` 的 `metrics_ok`、`metrics_reconciliation`、`warnings` 暴露；`status` 在 `metadata_ok && metrics_ok` 时为 `ok`，否则 `degraded`。
 
 ### 3.2 通过的基线用例
 
@@ -182,13 +197,20 @@ checkpoint 期间的 `wal.detach.*`、`wal.truncate.*` 与 `wal.attach.*` 均在
 
 “SQLite 事务失败”通过对应 `meta.*.before` hook 返回错误模拟；需要真实事务回滚语义时，在 `MetaStore` 内相应事务前扩展 hook。
 
+指标 flush / GC 的 hook 语义（与 NC-006/NC-007 协议对应）：
+
+- `metrics.flush.before` 在准备快照前触发；`metrics.flush.before_write` 在 sidecar 写入后、segment 文件写入前触发；`metrics.flush.after` 在 segment 行与内存发布完成、sidecar 清理后触发。前两者失败保留 buffer；`after` 失败时数据已完整持久化。
+- `segment.write.before` 在临时文件写入前触发；`segment.write.after` 在 rename + 父目录 fsync 之后触发（此时文件已存在、sidecar 已存在，但 catalog 行尚未写入）；两者失败都保留 buffer 供重试/启动恢复。
+- `metrics.gc.remove.before`（unlink 前）与 `metrics.gc.remove.after`（unlink + 内存移除后）都在 GC 串行锁内；`after` 失败时文件/内存已一致，Database 仍会清理目录行。`range` 持读锁读取文件，因此 GC 不会在其读取期间 unlink。
+- `crates/nc-core/tests/support/mod.rs` 的 `MemCatalog` 在 `test-failpoints` 下额外镜像 `meta.save_segment.before`、`meta.save_series.before`、`meta.save_symbols.before`、`meta.delete_segment.before`，供核心 durability 测试模拟 SQLite 故障；`MetaStore` 仍是生产实现。
+
 ## 5. 子进程与并发测试 helper
 
 - `crates/nc-server/tests/support/mod.rs`：
   - `AppHarness`：真实 `AppState` + axum router 的进程内测试。
   - `ServerProcess`：启动编译出的 `netchronicle` 二进制，分配空闲回环端口并轮询 `/v1/health`；支持 `kill_hard()`（SIGKILL/强杀）、`terminate_gracefully()`（SIGTERM 并等待退出）、日志捕获与 `Drop` 清理。
   - `http_get` / `http_post_json`：基于 `TcpStream` 的最小 HTTP/1.1 客户端（支持 chunked 响应），不引入额外 crate。
-- `crates/nc-core/tests/support/mod.rs`：`MemCatalog`（可跨 reopen 持久化）、事件/指标构造器、`open_db`。
+- `crates/nc-core/tests/support/mod.rs`：`MemCatalog`（可跨 reopen 持久化，镜像 meta failpoint，并提供 `forget_series`/`forget_symbols` 以构造目录缺失场景）、事件/指标构造器、`open_db`/`try_open_db`/`open_db_without_catalog`。
 
 子进程日志写入临时目录（`netchronicle-<port>.log`），启动失败时 helper 会把日志附在错误信息中；测试结束由 `TempDir` 清理。
 
@@ -204,5 +226,5 @@ checkpoint 期间的 `wal.detach.*`、`wal.truncate.*` 与 `wal.attach.*` 均在
 ## 7. CI 建议
 
 - 默认门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace`。
-- 故障注入/崩溃套件：在 P0 修复期间可单独为非阻塞 job 运行 `./scripts/run-repro-tests.sh`（预期失败）；P0 用例全部去掉 `#[ignore]` 后，将 `cargo test --workspace --all-features` 纳入必过门禁。
+- 故障注入/崩溃套件：`cargo test --workspace --all-features` 已纳入必过门禁（含已转绿的 NC-002–NC-007 回归）；剩余 4 个 `#[ignore]` 复现（NC-009–NC-011）可由 `./scripts/run-repro-tests.sh` 以非阻塞 job 观察，随对应任务完成后转绿并移出 ignore。
 - 子进程测试仅依赖本机空闲端口与 `netchronicle` 二进制，不需要外部服务；在 Linux/macOS 上通过 `kill -TERM` 验证优雅退出，非 Unix 平台由 helper 回退为强杀。
