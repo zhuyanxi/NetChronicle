@@ -1,9 +1,9 @@
 # NetChronicle 修复任务清单（Remediation Tasks）
 
-- **生成日期**：2026-12-14
-- **依据**：2026-12-14 项目状态分析（只读审计 + 实测复现）
-- **范围**：`crates/nc-core`、`crates/nc-meta`、`crates/nc-server`、`docs/`、`examples/`、`website/` 及工程化基建
-- **状态**：P0（NC-001–NC-005）已完成；P1 的 NC-006–NC-007 已完成（2026-12-15）；其余 P1/P2 待办；完成时更新任务状态并附提交/PR 链接
+- **生成日期**：2026-12-14（2026-12-15 纳入前端应用联动复核）
+- **依据**：2026-12-14 项目状态分析（只读审计 + 实测复现）；2026-12-15 前端应用（`frontend/`）审计
+- **范围**：`crates/nc-core`、`crates/nc-meta`、`crates/nc-server`、`frontend/`、`docs/`（含 `docs/frontend-api-inventory.md`）、`examples/`、`website/` 及工程化基建
+- **状态**：P0（NC-001–NC-005）已完成；P1 的 NC-006–NC-007 已完成（2026-12-15）；其余 P1/P2 待办；前端 app 已落地（2026-12-15，基于提交 `2827049` 复核）；完成时更新任务状态并附提交/PR 链接
 - **规模估算**：S（≤0.5 天）、M（1–2 天）、L（3–5 天），单人估算，仅用于排序参考
 
 ## 0. 优先级与执行约定
@@ -14,44 +14,112 @@
 | **P1** | 高风险：在错误、并发、边界场景下返回错误结果或丢数据，或明显不可扩展 | P0 之后、试点（pilot）之前完成 |
 | **P2** | 契约、配置、工程化、性能优化与文档收尾 | 试点到 v0.2 之前完成；部分可并行 |
 
-执行原则：
+### 0.1 前端应用（`frontend/`）与任务联动约定
+
+2026-12-15 起仓库包含独立前端应用 **NetChronicle Console**（[frontend/README.md](../frontend/README.md)，Topcoat v0.12.1 SSR，
+Rust 1.99 / edition 2024，独立 Cargo workspace，不在根 workspace 中）。浏览器只访问 console，
+console 服务端调用全部 17 个 `/v1` JSON 端点（后端无 CORS）；页面覆盖 `/`、`/graph`、`/traverse`、
+`/path`、`/history`、`/metrics`、`/changes`、`/write`、`/jobs`、`/api`。客户端模型/错误处理在
+`frontend/src/client/{mod,models}.rs`，页面在 `frontend/src/app/_console/*.rs`，测试在
+`frontend/tests/` + `frontend/tests/fixtures/`、`frontend/scripts/smoke_check.py` 与
+`frontend/e2e/tests/`；测试基线见 [frontend/docs/testing.md](../frontend/docs/testing.md)，后端 API 审计快照见
+[frontend-api-inventory.md](frontend-api-inventory.md)。
+
+复核基线（2026-12-15）：
+
+- 后端：默认 `cargo test --workspace` 102 passed / 4 ignored；`--all-features` 169 passed / 4 ignored。
+- 前端：74 个 Rust tests（29 unit + 15 routes + 30 pages）、`scripts/smoke.sh` 139 项 HTTP 检查、
+  Playwright E2E 44 个用例（`frontend/docs/testing.md`）。
+- 工程缺口：前端 `cargo clippy --all-targets -- -D warnings` 在 Rust 1.99 下当前有 26 个 lint；
+  前端 Rust tests/smoke/e2e 尚未接入 CI（NC-019）；`frontend/tests/fixtures` 需手工刷新。
+- 前端现有补偿/说明：`/api` 页与 README 显式提示 NC-009/NC-010/NC-011；“DURING/DIFF 无 `tx`、
+  双错误格式、OpenAPI 无 component schema、无认证/无 CORS、`--no-workers` 手动任务 pending”等
+  契约边界记录在 `frontend/README.md`、`/api` 页或 `docs/frontend-api-inventory.md`。这些必须随对应
+  任务一起消除或改写。
+
+联动规则：
+
+1. **每个任务都评估前端影响**。结论分四类：`无代码改动`、`仅回归`、`已完成适配`、`需改`（可附范围说明，
+   如轻量：脚本/文档/CI、较大、网站/文档等）；汇总见 1.1，详细动作见各任务“前端联动”与工作项/验收标准。
+2. **需改的任务同批交付前端切片**：受影响的前端模型、页面、fixtures、测试、smoke、e2e、README 与
+   `/api` 文案必须在同一任务内更新；不得只修后端而让前端继续展示旧 workaround/known issue。
+   仅回归的任务至少运行受影响的前端页面测试与 `scripts/smoke.sh`（涉及交互时跑相关 e2e spec）。
+3. **前端夹具与审计快照不是活契约**：`frontend/tests/fixtures/` 是 2026-12-15 从真实后端捕获的夹具，
+   响应形状变化时必须刷新；`docs/frontend-api-inventory.md` 是同一时期的后端 API 审计快照，
+   不自动跟随实现，由 NC-022 统一标注/更新，避免与 `docs/api.md` 冲突。
+4. **双工作区/双工具链**：后端 MSRV 1.82，前端要求 Rust 1.99（edition 2024）。根 `cargo test` /
+   `cargo clippy` / `cargo fmt` 不覆盖前端；前端统一用 `frontend/scripts/{test,smoke,e2e}.sh`
+   或 `cd frontend && cargo ...`。CI 双工具链与前端门禁由 NC-019 收口。
+5. **不新增独立前端任务编号**：前端切片随对应 NC 任务交付；跨任务 CI/安全/文档/发布分别由
+   NC-019 / NC-021 / NC-022 收口；前端自身增强（关系/metric 查询、实时更新、视觉回归等）列入 Backlog。
+
+### 0.2 执行原则
 
 1. **按编号顺序推进**：任务只依赖编号更小的任务；优先级顺序为 P0（NC-001–NC-005）→ P1（NC-006–NC-015）→ P2（NC-016–NC-022）。
 2. **测试先行**：NC-001 建立的故障注入/崩溃测试是 P0 修复的验收依据；每个 P0 缺陷先有可稳定复现的失败用例，修复后转绿。
 3. **不允许仅靠人工验证**：涉及崩溃、并发、失败路径的验收必须自动化；测试不能依赖 `sleep` 碰运气，使用 failpoint、channel、条件变量或子进程 `SIGKILL`。
 4. **契约与文档同改**：涉及 API 语义、配置、错误码、状态统计的变更，必须在同一提交内更新 `README.md`、`README.zh-CN.md`、`docs/api.md`、`docs/architecture.md` 与测试。
 5. **默认单写者**：在 NC-008 完成前，不将跨进程共享数据目录视为支持能力；该能力未实现时不得在文档/注释中暗示可用。
-6. **流程前置说明**：当前仓库没有 Git。建议在开始任何代码修改前，先执行 NC-019 中的 Git 初始化、`.gitignore` 修正与 CI 最小门禁；它按运行时风险列为 P2，但属于所有改动的工作流前置，可与 NC-001 并行启动。
+6. **流程前置说明**：Git 与 LICENSE 已落地（2026-12-15 复核）；NC-019 的剩余重点为 CI、双工具链、rustdoc、测试计数与前端门禁。它按运行时风险列为 P2，但属于所有改动的工作流前置，应尽早完成。
 7. **范围控制**：本清单只覆盖状态分析中识别的问题；compaction、t-digest、增量快照、多写者、指标事务时间等列入末尾 Backlog，不在本轮顺手扩张。
+8. **前端 app 同步**：涉及 API/CLI 契约、错误/状态字段、已知缺陷修复或页面文案的任务，必须先按 1.1 判断前端联动；标为“需改”的任务必须包含对应 `frontend/` 改动与测试，已修复缺陷不得继续在 `/api`、页面提示或 README 中作为“known issue”保留。
+9. **区分两个工作区**：不要把 `frontend/` 并入后端 workspace，也不要让前端 Rust 1.99 的需求改变后端 1.82 MSRV；前端验证走 `frontend/scripts/*`，并确保不把后端 token 暴露到浏览器（BFF 模式）。
 
 ## 1. 任务总览（按执行顺序）
 
-| 顺序 | ID | 优先级 | 任务 | 直接依赖 | 规模 | 状态 |
-|---:|---|---|---|---|---|---|
-| 1 | NC-001 | P0 | 崩溃/并发测试基座与缺陷复现用例 | — | M | 已完成 |
-| 2 | NC-002 | P0 | 修复 WAL 打开定位、torn-tail 截断与追加语义 | NC-001 | S | 已完成 |
-| 3 | NC-003 | P0 | 恢复图符号表与全部 ID 高水位 | NC-001, NC-002 | M/L | 已完成 |
-| 4 | NC-004 | P0 | 提交路径原子化、全量预校验与 WAL 失败语义 | NC-001, NC-002 | M | 已完成 |
-| 5 | NC-005 | P0 | checkpoint 原子协议、单飞互斥与失败重挂 | NC-001, NC-002, NC-004 | M | 已完成 |
-| 6 | NC-006 | P1 | 指标 ACK/flush 可见性与失败恢复 | NC-001 | M | 已完成 |
-| 7 | NC-007 | P1 | 指标 segment/SQLite catalog 一致性、启动对账与 GC 安全 | NC-001, NC-006 | L | 已完成 |
-| 8 | NC-008 | P1 | 单写者目录锁、worker 租约与任务生命周期保护 | NC-001, NC-005, NC-007 | M | 待办 |
-| 9 | NC-009 | P1 | PATH 查询正确性与 metric 窗口语义 | NC-001 | M | 待办 |
-| 10 | NC-010 | P1 | DURING 端点不变量与同 `vt_from` 纠正/零长度版本 | NC-001 | S/M | 待办 |
-| 11 | NC-011 | P1 | 变更 feed 分页游标、重启/溢出 gap 语义 | NC-001 | S/M | 待办 |
-| 12 | NC-012 | P1 | 双时态语义对齐：DURING/DIFF `tx` 支持与指标时间边界 | NC-001 | M | 待办 |
-| 13 | NC-013 | P1 | 查询结果契约：存在性、limit/truncated、确定性排序与分页 | NC-001, NC-009, NC-010, NC-012 | M | 待办 |
-| 14 | NC-014 | P1 | HTTP 错误信封与请求校验统一 | NC-001, NC-012 | M | 待办 |
-| 15 | NC-015 | P1 | 性能基准与规模测试基座 | NC-001, NC-005, NC-007, NC-009, NC-010, NC-013 | M | 待办 |
-| 16 | NC-016 | P2 | 邻接/identity/series 索引与查询路径优化 | NC-015 | L | 待办 |
-| 17 | NC-017 | P2 | CLI/配置一致性：`NC_ANCHOR_STRIDE`、`info`/`demo`、配置表 | NC-008 | S | 待办 |
-| 18 | NC-018 | P2 | 统计、OpenAPI schema 与 API 文档细节修正 | NC-001, NC-009, NC-010, NC-012, NC-013, NC-014 | M | 待办 |
-| 19 | NC-019 | P2 | 工程化基建：Git、LICENSE、CI、MSRV、rustdoc、`.gitignore` | — | S/M | 待办 |
-| 20 | NC-020 | P2 | 网站定位与示例修复（website、smoke.ps1） | NC-012, NC-014, NC-018 | S/M | 待办 |
-| 21 | NC-021 | P2 | 安全与运维补强：鉴权、CORS、超时/限流、健康检查、可观测性 | NC-008, NC-014, NC-019 | M | 待办 |
-| 22 | NC-022 | P2 | 文档一致性收尾与发布说明 | NC-012, NC-014, NC-017, NC-018, NC-019, NC-020, NC-021 | S | 待办 |
+| 顺序 | ID | 优先级 | 任务 | 直接依赖 | 规模 | 状态 | 前端联动 |
+|---:|---|---|---|---|---|---|---|
+| 1 | NC-001 | P0 | 崩溃/并发测试基座与缺陷复现用例 | — | M | 已完成 | 无代码（测试基座） |
+| 2 | NC-002 | P0 | 修复 WAL 打开定位、torn-tail 截断与追加语义 | NC-001 | S | 已完成 | 仅回归 |
+| 3 | NC-003 | P0 | 恢复图符号表与全部 ID 高水位 | NC-001, NC-002 | M/L | 已完成 | 仅回归 |
+| 4 | NC-004 | P0 | 提交路径原子化、全量预校验与 WAL 失败语义 | NC-001, NC-002 | M | 已完成 | 已完成适配 |
+| 5 | NC-005 | P0 | checkpoint 原子协议、单飞互斥与失败重挂 | NC-001, NC-002, NC-004 | M | 已完成 | 仅回归 |
+| 6 | NC-006 | P1 | 指标 ACK/flush 可见性与失败恢复 | NC-001 | M | 已完成 | 已完成适配 |
+| 7 | NC-007 | P1 | 指标 segment/SQLite catalog 一致性、启动对账与 GC 安全 | NC-001, NC-006 | L | 已完成 | 已完成适配 |
+| 8 | NC-008 | P1 | 单写者目录锁、worker 租约与任务生命周期保护 | NC-001, NC-005, NC-007 | M | 待办 | 需改 |
+| 9 | NC-009 | P1 | PATH 查询正确性与 metric 窗口语义 | NC-001 | M | 待办 | 需改 |
+| 10 | NC-010 | P1 | DURING 端点不变量与同 `vt_from` 纠正/零长度版本 | NC-001 | S/M | 待办 | 需改 |
+| 11 | NC-011 | P1 | 变更 feed 分页游标、重启/溢出 gap 语义 | NC-001 | S/M | 待办 | 需改 |
+| 12 | NC-012 | P1 | 双时态语义对齐：DURING/DIFF `tx` 支持与指标时间边界 | NC-001 | M | 待办 | 需改 |
+| 13 | NC-013 | P1 | 查询结果契约：存在性、limit/truncated、确定性排序与分页 | NC-001, NC-009, NC-010, NC-012 | M | 待办 | 需改（较大） |
+| 14 | NC-014 | P1 | HTTP 错误信封与请求校验统一 | NC-001, NC-012 | M | 待办 | 需改 |
+| 15 | NC-015 | P1 | 性能基准与规模测试基座 | NC-001, NC-005, NC-007, NC-009, NC-010, NC-013 | M | 待办 | 仅回归（可选页面基线） |
+| 16 | NC-016 | P2 | 邻接/identity/series 索引与查询路径优化 | NC-015 | L | 待办 | 仅回归 |
+| 17 | NC-017 | P2 | CLI/配置一致性：`NC_ANCHOR_STRIDE`、`info`/`demo`、配置表 | NC-008 | S | 待办 | 需改（脚本/文档） |
+| 18 | NC-018 | P2 | 统计、OpenAPI schema 与 API 文档细节修正 | NC-001, NC-009, NC-010, NC-012, NC-013, NC-014 | M | 待办 | 需改 |
+| 19 | NC-019 | P2 | 工程化基建：Git、LICENSE、CI、MSRV、rustdoc、`.gitignore` | — | S/M | 待办 | 需改（CI/工具链） |
+| 20 | NC-020 | P2 | 网站定位与示例修复（website、smoke.ps1） | NC-012, NC-014, NC-018 | S/M | 待办 | 需改（网站/文档/示例） |
+| 21 | NC-021 | P2 | 安全与运维补强：鉴权、CORS、超时/限流、健康检查、可观测性 | NC-008, NC-014, NC-019 | M | 待办 | 需改 |
+| 22 | NC-022 | P2 | 文档一致性收尾与发布说明 | NC-012, NC-014, NC-017, NC-018, NC-019, NC-020, NC-021 | S | 待办 | 需改（文档/截图/发布） |
 
 > 说明：状态分析中的 4 个 P0 问题落实为 NC-002–NC-005；NC-001 是验证这些修复所必需的测试基座，列为 P0 前置任务。
+
+### 1.1 前端联动矩阵（逐任务复核）
+
+| ID | 前端结论 | 主要路由 / 前端模块 | 必须联动内容（摘要） |
+|---|---|---|---|
+| NC-001 | 无代码改动（已有独立测试基座） | `frontend/tests`、`scripts/smoke.sh`、`scripts/e2e.sh` | 前端已有 74 Rust tests / 139 smoke / 44 e2e；由 NC-019 接入 CI，后续契约修复时刷新夹具。 |
+| NC-002 | 仅回归 | `/`、`/changes` | 重启后 WAL 恢复与 change-ring 空态提示无需改动；跑前端 smoke/e2e 重启场景。 |
+| NC-003 | 仅回归 | 种子/夹具 | 前端依赖全新 data-dir 的固定初始 ID；保持 fresh-dir 夹具，不跨重启硬编码 ID。 |
+| NC-004 | 已完成适配 | `/write` | 批量错误保留草稿、整批回滚/非幂等说明已在；NC-014 后复核错误信封与文案。 |
+| NC-005 | 仅回归 | `/jobs`、`/` | checkpoint 实际 `commit_seq`/WAL 截断已作为 `detail` 展示；回归 jobs/关机路径。 |
+| NC-006 | 已完成适配 | `/write`、`/metrics`、`/api` | ACK 缓冲与持久性文案已在；核对最终措辞，可选补 flush 失败重试说明。 |
+| NC-007 | 已完成适配 | `/`、`/api`、`client/models.rs` | `metrics_reconciliation`（含 sidecar 字段）、降级 health 与 warnings 已渲染；可选展示细分计数。 |
+| NC-008 | 需改 | `/jobs`、`client/{mod,models}.rs`、`stack.sh`、测试 | `--no-workers` 手动任务语义、run 状态/字段、锁/优雅关机说明与 jobs 测试。 |
+| NC-009 | 需改 | `/path`、`/traverse`、`/api`、测试 | 删除 NC-009 告警/规避；对齐 metric 窗口契约；更新 fixtures、e2e、README。 |
+| NC-010 | 需改 | `/graph` DURING、`/history`、`/api`、测试 | 移除 NC-010a/010b 告警与零长度兜底；按最终 DURING props/区间与 history 语义更新展示与测试。 |
+| NC-011 | 需改 | `/changes`、`/` 预览、`client/models.rs`、`/api` | 新 cursor/gap 契约、移除 NC-011 告警与大 limit 规避、resync 状态与 URL/测试同步。 |
+| NC-012 | 需改 | `/graph` DURING/DIFF、`/metrics`、`/api`、测试 | 增加 `tx` 表单/参数/展示；DIFF 快照带 tx；说明 `tx` 仅拓扑、指标无事务时间。 |
+| NC-013 | 需改（较大） | `/graph`、`/traverse`、`/path`、`/history`、client、测试 | 存在性/limit/truncated/排序/分页契约对齐；按最终契约引入分页 UI 与 URL 状态；更新夹具/e2e。 |
+| NC-014 | 需改 | `client/mod.rs`、`/graph` 校验、`/api`、测试 | 统一 JSON 错误信封（含 405/413/415/422）、错误解析/展示、表单校验对齐与旧双格式 caveat 清理。 |
+| NC-015 | 仅回归（可选页面耗时） | 关键页面 | 规模夹具下验证 console 页面不超时；可选记录页面/调用基线；无契约改动。 |
+| NC-016 | 仅回归 | 关键页面 | 优化不应改 API 契约；回归页面结果、排序/限制（按 NC-013）与夹具。 |
+| NC-017 | 需改（脚本/文档） | `stack.sh`/`dev.sh`、README、配置引用 | 对齐后端 env/默认值/`--no-workers`/retention/info/demo 说明；`/v1/stats.config` 变化才改模型。 |
+| NC-018 | 需改 | `/`、`/api`、`client/models.rs`、`/jobs`、测试/截图 | anchors/full_snapshots、OpenAPI/capabilities/path/history 契约、job run payload 统一与夹具/截图。 |
+| NC-019 | 需改（CI/工具链） | `frontend/`、CI、README/测试文档 | 双工具链（后端 1.82 / 前端 1.99）、前端 fmt/clippy/test/smoke/e2e 门禁、fixture 刷新与计数。 |
+| NC-020 | 需改（网站/文档/示例） | `website/`、`examples/`、README | 复用现有 console；website/README 增加 console 入口，修复 smoke.ps1，不再另立 UI 任务。 |
+| NC-021 | 需改 | `client/`、`/`、`/api`、`stack.sh`、文档/测试 | BFF token/401/403、可配置超时与 429/408、健康/就绪/`/metrics` 展示、部署安全文档与测试。 |
+| NC-022 | 需改（文档/截图/发布） | README/zh、`frontend/README.md`、`frontend/docs/`、截图 | 全量收口、移除已修复缺陷 caveat、刷新计数/截图/链接、发布门禁包含前端。 |
 
 ## 2. 依赖关系图与并行建议
 
@@ -148,7 +216,15 @@ flowchart TD
 - **指标加固链**：NC-001 → NC-006 → NC-007 → NC-008。
 - **查询契约链**：NC-001 → NC-009 / NC-010 / NC-012 → NC-013 / NC-014 → NC-018 → NC-020 / NC-022。
 - **性能链**：NC-015 → NC-016。
-- **可并行**：NC-019（Git/CI/许可证）、NC-011（changes feed）、NC-017（CLI 配置）可与相邻波次并行；NC-019 建议最早启动。
+- **可并行**：NC-019（CI/双工具链/前端门禁/文档计数）、NC-011（changes feed）、NC-017（CLI 配置）可与相邻波次并行；NC-019 建议最早启动。
+
+**前端联动批次（与后端任务同批交付，不单独排到末尾）**：
+
+- **已完成适配，复核即可**：NC-004、NC-006、NC-007。
+- **仅回归**：NC-002、NC-003、NC-005、NC-015、NC-016；NC-001 的前端测试基座由 NC-019 接入门禁。
+- **需改前端**：NC-008（`--no-workers`/job 生命周期）、NC-009（移除 PATH 告警）、NC-010（DURING/history 语义）、NC-011（changes cursor/gap）、NC-012（DURING/DIFF `tx`）、NC-013（存在性/limit/truncated/排序/分页）、NC-014（统一错误与校验）、NC-018（anchors/OpenAPI/capabilities/job payload）、NC-021（BFF 鉴权/超时/健康）。
+- **轻量联动**：NC-017（启动脚本/配置文档）、NC-019（双工作区 CI/工具链/夹具门禁）、NC-020（website/examples 链接到现有 console）、NC-022（文档/截图/发布收口）。
+- **同步节奏**：NC-009/010/011 完成时立即删除前端对应 workaround 与告警；NC-012/013/014 确定契约后刷新 `frontend/tests/fixtures/` 与 mock；NC-018/021 完成后统一更新 `/api` 页与 README，再由 NC-022 生成截图与发布说明。
 
 ## 3. P0 — 发布阻断（NC-001–NC-005）
 
@@ -157,6 +233,7 @@ flowchart TD
 - **规模**：M ｜ **状态**：已完成
 - **依赖**：无
 - **主要文件**：`crates/nc-core/tests/`、`crates/nc-server/tests/`、测试辅助模块；可能为故障注入新增 Cargo feature 或内部 hook
+- **前端联动（2026-12-15 复核）**：**无代码改动**。前端已有独立测试基座（`frontend/tests` 74 Rust tests、`frontend/scripts/smoke.sh` 139 项检查、`frontend/e2e` 44 个 Playwright 用例），但不属于根 Cargo workspace；其 CI 接入、夹具刷新与测试计数由 NC-019/NC-022 收口。后续后端复现转绿时同步更新前端 fixtures 与断言（见 NC-009/010/011）。
 
 **问题**：现有 85 个测试主要覆盖顺序 happy path，没有崩溃注入、并发 checkpoint/flush/GC、重启后再写入、失败后恢复等测试；导致 WAL、checkpoint、提交原子性等问题长期未被发现。
 
@@ -196,6 +273,7 @@ flowchart TD
 - **规模**：S ｜ **状态**：已完成
 - **依赖**：NC-001
 - **主要文件**：`crates/nc-core/src/graph/wal.rs`、`crates/nc-core/src/db.rs`、`crates/nc-core/tests/`（新增 durability 用例）
+- **前端联动（2026-12-15 复核）**：**仅回归，无代码改动**。前端 `/`、`/changes` 已按“重启后 change ring 为空但 `commit_seq > 0` 需 resync”提示；WAL 恢复修复不改变任何响应字段或路由，`frontend/scripts/smoke.sh`/相关 e2e 覆盖真实栈重启，作为回归验证即可。
 
 **问题**：`WalWriter::open` 打开已有 WAL 后未定位到 EOF，首次 `append` 从偏移 0 覆盖 magic/旧帧；`scan()` 返回的 `valid_bytes` 未用于截断坏尾。实测：写入 → `kill -9` → 重启 → 写入 → `kill -9` 后，第三次启动报 `corrupt wal record at seq 0: bad magic header`。
 
@@ -228,6 +306,7 @@ flowchart TD
 - **规模**：M/L ｜ **状态**：已完成
 - **依赖**：NC-001, NC-002
 - **主要文件**：`crates/nc-core/src/graph/wal.rs`、`crates/nc-core/src/graph/mod.rs`、`crates/nc-core/src/graph/store.rs`、`crates/nc-core/src/db.rs`、`crates/nc-core/src/metrics/store.rs`
+- **前端联动（2026-12-15 复核）**：**仅回归，无代码改动**。前端种子与夹具依赖全新 data-dir 的确定性初始 ID（`frontend/README.md` 已写明；重启后新 ID 从 4097/8193 起）。保持 fresh-dir 夹具约定，不得把前端测试改为跨重启硬编码 ID；符号/高水位修复不改变 API 形状。
 
 **问题**：WAL op 只携带数值 `kind`/`rel_type`，`apply_op` 从不重建 interner，恢复流程也未补齐符号表；graph 的 kind/type 名字只存在于 snapshot。实测 WAL-only 恢复后所有 kind/type 为空、按 `kind+key` 查询 404，随后写入 `service:s` 时旧 `pod:p` 被错标为 `service` 并产生重复实体。另：`apply_op` 不回填 `next_entity`/`next_relation`，series 高水位启动时未加载；`alloc_range` 在 reserve 失败前已推进 ceiling，可能导致 ID 未持久化即被使用。
 
@@ -262,6 +341,7 @@ flowchart TD
 - **规模**：M ｜ **状态**：已完成
 - **依赖**：NC-001, NC-002
 - **主要文件**：`crates/nc-core/src/graph/store.rs`、`crates/nc-core/src/graph/chain.rs`、`crates/nc-server/src/api/ingest.rs`、相关测试
+- **前端联动（2026-12-15 复核）**：**已完成适配**。`/write` 已展示后端批量校验错误并保留草稿，说明中写明 `auto_create_entities:false` 缺失端点整批回滚、props 全量替换、图写入非幂等；NC-014 统一错误信封后复核错误面板与文案即可，无本轮强制代码改动。
 
 **问题**：`commit` 先逐个 `apply_op`，全部成功后才 `log.append`。`valid_to < valid_from` 直到 `VersionChain::insert` 才失败，API 未预校验；失败批次会留下已应用节点/幽灵实体、推进 `commit_seq`、跳过 WAL。实测随后为该幽灵节点建关系并写 WAL，`kill -9` 后启动直接失败：`relation 1 references unknown source 1`。同样，`log.append` 失败也会留下不可恢复的内存状态。
 
@@ -295,6 +375,7 @@ flowchart TD
 - **规模**：M ｜ **状态**：已完成
 - **依赖**：NC-001, NC-002, NC-004
 - **主要文件**：`crates/nc-core/src/db.rs`、`crates/nc-core/src/graph/snapshot.rs`、`crates/nc-core/src/metrics/segment.rs`、`crates/nc-server/src/workers/mod.rs`、`crates/nc-server/src/main.rs`
+- **前端联动（2026-12-15 复核）**：**仅回归，无代码改动**。`/jobs` 已把 `graph.checkpoint` 的 `detail`（实际 `commit_seq`/WAL 是否截断）作为自由文本展示，概览显示 WAL 大小；`frontend/scripts/smoke.sh` 与 e2e 已覆盖 checkpoint 运行与重启，作为回归验证即可。
 
 **问题**：`checkpoint_graph` 在 capture 后释放读锁，再写盘、`detach_log`、`truncate`、`attach_log`：期间提交可能被截断、或在 detach 窗口跳过 WAL 仍返回成功；`truncate()` 失败会提前返回并永久遗留 detached 日志。固定临时文件 `snapshot.tmp` 与多入口（worker、手动任务、关机流程）可并发触发 checkpoint。
 
@@ -332,6 +413,7 @@ flowchart TD
 - **规模**：M ｜ **状态**：已完成（2026-12-15）
 - **依赖**：NC-001
 - **主要文件**：`crates/nc-core/src/metrics/store.rs`、`crates/nc-core/src/db.rs`、`crates/nc-server/src/api/ingest.rs`、相关文档
+- **前端联动（2026-12-15 复核）**：**已完成适配**。前端 `/write`、`/metrics`、`/api` 与 `frontend/README.md` 已明确“Metrics ACK is buffered, not durable：accepted 只进入内存热缓冲，flush/优雅关机后持久，硬杀可丢，`--no-workers` 不自动 flush”。无字段/路由变更；保留这些文案并在 NC-006 最终文档定稿时核对措辞（可选在 `/api` 补充 flush 失败保留 buffer/重试说明）。
 
 **问题**：指标 ACK 只写入内存 buffer，flush 前崩溃即丢失（实测 `kill -9` 后 1 条已 ACK 点丢失）；`flush()` 先 `mem::take` 再写文件，写失败会永久丢弃已 ACK 点；写文件期间并发读既看不到 buffer 也看不到新 segment。
 
@@ -365,6 +447,7 @@ flowchart TD
 - **规模**：L ｜ **状态**：已完成（2026-12-15）
 - **依赖**：NC-001, NC-006
 - **主要文件**：`crates/nc-core/src/metrics/store.rs`、`crates/nc-core/src/metrics/segment.rs`、`crates/nc-core/src/db.rs`、`crates/nc-meta/src/store.rs`
+- **前端联动（2026-12-15 复核）**：**已完成适配**。`frontend/src/client/models.rs` 的 `Health.metrics_reconciliation` 已包含全部字段（含 `sidecars_recovered`/`orphan_sidecars_removed` 默认值），概览展示 scanned/valid/imported/quarantined 与 startup warnings，降级 health 渲染与测试已覆盖（`frontend/tests/routes.rs`、健康夹具）；`/api` 页展示 warnings。无不兼容改动；可选在概览补充 sidecar/repaired/missing 细分计数（非必需，若做归入 NC-022 文案/截图）。
 
 **问题**：segment 文件先 fsync/rename 落盘，随后目录行、series、symbols 在独立事务中写入；启动只加载 catalog、不扫描目录对账；GC 先删文件后删内存/目录行；缺文件/孤儿段/悬空 catalog 行没有恢复策略，可能导致 ACK 数据不可见、孤儿累积、查询 503 或跨 series 污染。
 
@@ -397,7 +480,8 @@ flowchart TD
 
 - **规模**：M ｜ **状态**：待办
 - **依赖**：NC-001, NC-005, NC-007
-- **主要文件**：`crates/nc-server/src/state.rs`、`crates/nc-core/src/db.rs`、`crates/nc-meta/src/jobs.rs`、`crates/nc-server/src/workers/mod.rs`、`crates/nc-server/src/main.rs`、`crates/nc-server/src/api/admin.rs`
+- **主要文件**：`crates/nc-server/src/state.rs`、`crates/nc-core/src/db.rs`、`crates/nc-meta/src/jobs.rs`、`crates/nc-server/src/workers/mod.rs`、`crates/nc-server/src/main.rs`、`crates/nc-server/src/api/admin.rs`、`frontend/src/app/_console/jobs.rs`、`frontend/src/client/{mod,models}.rs`、`frontend/tests/pages.rs`、`frontend/scripts/{stack.sh,smoke_check.py}`、`frontend/README.md`
+- **前端联动（2026-12-15 复核）**：**需改**。前端 `/jobs`、概览 jobs 区和客户端轮询依赖 `--no-workers` 及 job run 响应/状态契约：① 若 `--no-workers` 手动任务改为同步返回结果或明确 409/503，更新 `RunJobResponse`/`run_job`/`wait_for_run`、`/jobs` 提交流程、flash/超时文案与当前“workers disabled — manual runs stay pending”提示；② 若 run 增加 lease/fencing/终态/字段，更新 `JobRun`/`JobDetail` 模型、终态集合、状态样式与 run history，并清理 `wait_for_run_via_list` 兜底/陈旧注释；③ `stack.sh`/`dev.sh`/README 说明单写者锁启动失败、优雅关机等待与 worker 开关；④ jobs mock 测试、smoke、e2e 同步。
 
 **问题**：数据目录没有进程锁，但代码/注释按“多进程共享 SQLite、任意进程 claim”描述；两个进程共享目录会双写 WAL/segment 并互相 truncate。Worker 租约固定 15s 且无续租/fencing，长 flush/checkpoint 可能被再次 claim 并发执行；`complete`/`fail` 不校验 owner/lease；关机未等待在途任务；`--no-workers` 下手动任务永远 `pending`。
 
@@ -410,12 +494,14 @@ flowchart TD
 5. `--no-workers` 手动任务语义：同步执行并返回结果，或返回明确错误（如 409/503）；更新 CLI help、API 文档与测试，禁止静默排队。
 6. 调度器 lease 获取改为原子操作（SQLite 事务/条件 upsert），消除 SELECT→UPDATE 跨进程 TOCTOU。
 7. 测试：双 `AppState` 同目录启动失败；长任务续租/不可重入；stale worker 提交被拒；SIGTERM 等待在途任务；workers 关闭时手动触发行为。
+8. 前端联动（与后端同批）：按最终 `--no-workers` 与 lease/状态契约更新 `frontend/src/client/{mod,models}.rs`、`frontend/src/app/_console/jobs.rs`、`frontend/scripts/stack.sh`、jobs 页面测试/fixtures、smoke、e2e 与 `frontend/README.md`/`/api` 文案。
 
 **验收标准**：
 
 - 同一数据目录同时只允许一个写进程；第二实例失败信息清晰。
 - 无租约过期重入、无 stale worker 覆盖完成状态、关机无在途任务竞争。
 - `--no-workers` 手动任务行为与 help/docs 一致；新增测试通过。
+- 前端 `/jobs` 在 workers 关闭、锁冲突/优雅关机、run 状态变化下与后端最终语义一致；相关前端 Rust 测试、smoke 与 e2e jobs 用例通过。
 
 ---
 
@@ -423,7 +509,8 @@ flowchart TD
 
 - **规模**：M ｜ **状态**：待办
 - **依赖**：NC-001
-- **主要文件**：`crates/nc-core/src/query/engine.rs`、`crates/nc-server/src/api/query.rs`、`README.md`、`docs/api.md`
+- **主要文件**：`crates/nc-core/src/query/engine.rs`、`crates/nc-server/src/api/query.rs`、`README.md`、`docs/api.md`、`frontend/src/app/_console/{path,traverse,api}.rs`、`frontend/tests/pages.rs`、`frontend/tests/fixtures/`、`frontend/e2e/tests/03-query.spec.mjs`、`frontend/README.md`
+- **前端联动（2026-12-15 复核）**：**需改**。`/path` 当前检测 `hops != edges.len()` 并显示“known NC-009 defect”告警（`path.rs`、`tests/pages.rs`、e2e），README/`/api` 也写入该 caveat；修复后必须移除告警与“避免 max_depth/按 route 边数显示”的规避，改按一致字段展示。同时按最终窗口契约同步 `/path` 与 `/traverse` 的 metric 窗口校验/默认值/说明（当前前端在 metric 模式要求非空窗口；若后端改为 4xx 校验或定义默认，前端表单校验与错误展示必须一致，不得静默退化）。同步更新 fixtures、e2e、smoke、README 与 `/api` caveat。
 
 **问题**：`weight=metric` + `max_depth` 下 Dijkstra 只按节点保存最优成本，且过期堆条目仍会展开并覆盖前驱；实测返回 `cost=11, hops=2` 但 `nodes` 5 个/`edges` 4 条，真正的 2 跳路径未返回。另：无 `window` 时默认 `(at,at)` 使所有边成本回退 1.0，静默退化为 hop 权重，而 README/docs 的 metric path 示例均未传 `window`。
 
@@ -434,11 +521,13 @@ flowchart TD
 3. 同步检查 `traverse` 的 metric predicate 在缺失窗口时的默认行为，避免只返回起点。
 4. 更新 README 与 API 文档示例（补齐 `window`），并说明 `max_depth` 与 metric 权重的语义。
 5. 测试：构造 `max_depth` 反例并断言返回真实可行 2 跳路径；路径字段自洽；缺失窗口的 4xx/既定行为；无样本边；无 metric 的 hop 路径回归。
+6. 前端联动：移除 `/path` 的 NC-009 检测/告警与旧规避，按最终契约更新窗口校验/表单/说明、`PathRequest`/`PathResponse`（若字段变化）、fixtures、pages/e2e/smoke 与 README/`/api`；同步 `traverse` metric 窗口行为。
 
 **验收标准**：
 
 - 原反例不再返回矛盾结果；返回路径与 cost/hops/nodes/edges 一致且满足深度约束。
 - metric 权重不再静默退化；文档示例可直接得到加权结果；新增测试通过。
+- 前端 `/path` 不再显示 NC-009 告警/规避，字段与窗口校验和后端一致；相关前端测试、fixtures、e2e 与文档同步并通过。
 
 ---
 
@@ -446,7 +535,8 @@ flowchart TD
 
 - **规模**：S/M ｜ **状态**：待办
 - **依赖**：NC-001
-- **主要文件**：`crates/nc-core/src/query/engine.rs`、`crates/nc-core/src/graph/chain.rs`、`crates/nc-core/src/api/query.rs`、相关文档
+- **主要文件**：`crates/nc-core/src/query/engine.rs`、`crates/nc-core/src/graph/chain.rs`、`crates/nc-core/src/api/query.rs`、相关文档、`frontend/src/app/_console/{graph,history,api}.rs`、`frontend/tests/pages.rs`、`frontend/tests/fixtures/`、`frontend/e2e/tests/{02-graph,03-query}.spec.mjs`、`frontend/README.md`
+- **前端联动（2026-12-15 复核）**：**需改**。`/graph` 的 DURING 页以“最早重叠版本/旧 props”解释 NC-010 现象并链接 AS OF window end；`/history` 对零长度版本显示 badge/warning 与“known issue NC-010b”说明（`history.rs`、pages/e2e 断言）。修复后按 NC-010 最终契约（DURING 返回的 `props`/`valid_from`/`valid_to` 是原始区间还是窗口裁剪、零长度版本是否从 history 消失或如何展示）更新表格列/说明、移除或改写 NC-010a/010b caveat，并同步 `/api`、README、fixtures、smoke/e2e。
 
 **问题**：实测关系在端点删除后补写（`valid_from=1500`，A 于 2000 删除）：AS OF 2500 正确隐藏，但 DURING `[2500,3000)` 仍返回该边，因为只在 `view.vt_from` 检查端点。另一实测：同一 `vt_from` 的后续纠正产生 `[t,t)` 零长度 `present` 版本，DURING 返回旧 props，history 同时展示两个 present 版本。
 
@@ -456,11 +546,13 @@ flowchart TD
 2. 处理零长度版本：`intervals_in` 跳过 `start >= end` 的版本，或明确其展示语义；DURING 选择窗口内正长度的 `present` 版本；AS OF、DURING、history 对同 `vt_from` 纠正的解读一致。
 3. 明确 DURING 返回的 `props` 与 `valid_from`/`valid_to` 语义（原始区间还是窗口裁剪），写入 API 文档。
 4. 测试：补写边且端点死亡；同 `vt_from` 纠正；多段存在/缺失；窗口边界（半开区间）。
+5. 前端联动：更新 `/graph` DURING 与 `/history` 的语义解释/列展示，移除 NC-010a/010b 告警与零长度兜底（或按最终契约保留必要防御），更新前端测试/fixtures/smoke/e2e、README 与 `/api` caveats。
 
 **验收标准**：
 
 - 上述两个实测反例返回正确结果；DURING 不再出现窗口内不存在的端点关系或陈旧 props。
 - history 无意外零长度 present 版本（或按文档明确展示）；新增测试通过。
+- 前端 `/graph`/`/history` 按最终 DURING/history 语义展示，不再保留 NC-010a/010b known-issue 提示；相关测试、夹具与文档同步通过。
 
 ---
 
@@ -468,7 +560,8 @@ flowchart TD
 
 - **规模**：S/M ｜ **状态**：待办
 - **依赖**：NC-001
-- **主要文件**：`crates/nc-core/src/graph/store.rs`、`crates/nc-server/src/api/query.rs`、`docs/api.md`
+- **主要文件**：`crates/nc-core/src/graph/store.rs`、`crates/nc-server/src/api/query.rs`、`docs/api.md`、`frontend/src/app/_console/{changes,api}.rs`、`frontend/src/app/_console.rs`（概览预览）、`frontend/src/client/{mod,models}.rs`、`frontend/tests/`、`frontend/e2e/tests/04-ops.spec.mjs`、`frontend/README.md`
+- **前端联动（2026-12-15 复核）**：**需改**。前端 `/changes` 与概览 changes 预览消费 `since`/`next_since`/`count`，当前为规避 NC-011 显示“Pagination caveat (NC-011)”、100000-limit 重试与空环警告。须按最终光标/gap 契约更新：`ChangesResponse`/`Change` 模型与 `ApiClient::changes`；`/changes` 的 URL/链接/follow/next/snapshot 逻辑与 resync 状态；概览 `since=0&limit=6` 预览；移除 NC-011 警告与大 limit 规避，改为 `gap`/`oldest_cursor`/ring reset 提示；若 `since` 被版本化或替换为 opaque cursor，更新全部链接、fixtures/mock、smoke/e2e。`/api`、README 与 `docs/frontend-api-inventory.md` 标注同步。
 
 **问题**：实测一个 commit 含 3 个事件，`limit=2` 返回前两条且 `next_since=1`；下一次 `since=1` 返回空，第 3 条永久丢失。feed 仅在内存环形缓冲中：重启清空、溢出无 gap/truncated 信号。
 
@@ -478,11 +571,13 @@ flowchart TD
 2. 重启/环形缓冲溢出时返回明确信号（如 `gap: true`、`oldest_cursor`、`truncated`），让客户端区分“无变更”和“已丢失”；更新 API 文档中的轮询方法。
 3. 修正 `next_since`/`next_cursor` 的命名与空结果行为；与 NC-013 的通用分页命名保持一致。
 4. 测试：commit 内多次分页遍历完整无重；重启后 gap 信号；溢出/`since` 过旧；limit 边界。
+5. 前端联动：按最终 cursor/gap 契约更新 `/changes`、概览预览、客户端模型与 URL/状态；移除 NC-011 告警与大 limit 规避，新增 gap/resync 展示；刷新 fixtures、测试、smoke、e2e 与 README/`/api`。
 
 **验收标准**：
 
 - 任意 `limit` 下持续轮询可拿到全部未丢失事件，无跳过、无重复。
 - 重启/溢出不会静默丢事件；客户端可检测 gap；文档更新；新增测试通过。
+- 前端 `/changes` 不再依赖“大 limit 绕过 NC-011”，能按新光标/gap 契约正确分页与提示 resync；相关 Rust 测试、fixtures、smoke、e2e 通过。
 
 ---
 
@@ -490,7 +585,8 @@ flowchart TD
 
 - **规模**：M ｜ **状态**：待办
 - **依赖**：NC-001
-- **主要文件**：`crates/nc-core/src/query/engine.rs`、`crates/nc-core/src/graph/chain.rs`、`crates/nc-server/src/api/dto.rs`、`crates/nc-server/src/api/query.rs`、`README.md`、`docs/architecture.md`、`docs/api.md`
+- **主要文件**：`crates/nc-core/src/query/engine.rs`、`crates/nc-core/src/graph/chain.rs`、`crates/nc-server/src/api/dto.rs`、`crates/nc-server/src/api/query.rs`、`README.md`、`docs/architecture.md`、`docs/api.md`、`frontend/src/client/mod.rs`、`frontend/src/app/_console/{graph,metrics,api}.rs`、`frontend/tests/`、`frontend/e2e/tests/02-graph.spec.mjs`、`frontend/README.md`
+- **前端联动（2026-12-15 复核）**：**需改**。`/graph` 的 DURING/DIFF 当前没有 `tx` 输入且 `DuringQuery`/`DiffQuery` 不带 `tx`；需增加可选 Belief (tx) 表单与查询参数，将 `tx` 传入 DURING 与 DIFF（DIFF 的 before/after AS OF 快照也应带同一 `tx` 以保证比较一致），展示响应中的 `tx`，并在响应模型新增字段时同步更新。`/metrics`、`/api` 与 README 前端的 caveat 必须说明“`tx` 只作用于拓扑；指标为有效时间/latest-wins、无 transaction time”，同步更新 `/api`/README/inventory 中“DURING/DIFF 不支持 `tx`”的旧说明（若有）并新增 `tx` 功能；更新 fixtures、测试、smoke/e2e。
 
 **问题**：`README` 称 “Every answer is bitemporal”，但 DURING、DIFF 没有 `tx` 参数；指标样本没有 commit 序号，`as_of?tx=N&metrics=true`、TRAVERSE/PATH 的 `tx` 只过滤拓扑，指标仍取最新。
 
@@ -500,12 +596,14 @@ flowchart TD
 2. 明确指标面的时间语义：指标为有效时间、latest-wins、无 transaction time；`tx` 仅作用于拓扑。更新 README、API、架构文档，避免组合语义误解。
 3. 若产品要求指标 bitemporal（样本 commit 序号、查询与存储设计），另立设计/Epic 放入 Backlog，本轮不实现。
 4. 测试：DURING/DIFF 在旧 `tx` 下的历史信念；`tx` 与指标窗口组合的预期行为；现有 AS OF/TRAVERSE/PATH `tx` 回归。
+5. 前端联动：为 `/graph` DURING/DIFF 增加 `tx` 表单/查询/响应展示；DIFF 快照带 `tx`；更新 `/metrics` 与 `/api`/README 的指标时间边界说明；刷新 fixtures、测试、smoke/e2e。
 
 **验收标准**：
 
 - DURING/DIFF 的 `tx` 行为与 API 文档一致，并有测试覆盖。
 - README “Every answer is bitemporal” 等表述改为精确描述；架构/API 文档说明指标时间边界。
 - 无指标事务时间方面的隐含承诺；Backlog 中记录扩展入口。
+- 前端 `/graph` 可对 DURING/DIFF 指定并显示 `tx`，DIFF 快照一致；清理“DURING/DIFF 无 tx”旧 caveat，相关页面测试/fixtures/e2e 通过。
 
 ---
 
@@ -513,7 +611,8 @@ flowchart TD
 
 - **规模**：M ｜ **状态**：待办
 - **依赖**：NC-001, NC-009, NC-010, NC-012
-- **主要文件**：`crates/nc-core/src/query/engine.rs`、`crates/nc-server/src/api/query.rs`、`crates/nc-server/src/state.rs`、`docs/api.md`
+- **主要文件**：`crates/nc-core/src/query/engine.rs`、`crates/nc-server/src/api/query.rs`、`crates/nc-server/src/state.rs`、`docs/api.md`、`frontend/src/client/{mod,models}.rs`、`frontend/src/app/_console/{graph,traverse,path,history,api}.rs`、`frontend/tests/`、`frontend/tests/fixtures/`、`frontend/e2e/tests/`、`frontend/README.md`
+- **前端联动（2026-12-15 复核）**：**需改（较大）**。前端当前以单页 `limit` 展示为主、默认按 id 排序，并对 `truncated` 假阳性、非存在 start/dst 与 `{id}` 选择器、`limit=0` 等做了本地说明/规避。后端确定存在性/limit/truncated/排序/分页契约后，前端必须：① 更新模型与 mock（含新增 cursor/next 字段；若响应字段改名）；② 对最终提供分页的端点（按实现范围：AS OF/DURING/TRAVERSE，可能含 history）在 `/graph`、`/traverse` 等页实现分页控件与 URL 状态，保持 shareable/reload-safe；③ 对齐 `truncated`/limit 计数语义，移除“等于 limit 也会 true”的提示与手工提高 limit 的规避；④ 对齐缺失 start/dst、`src==dst`、by-id 校验的 404/空结果/错误展示与本地预校验；⑤ 更新 README/`/api` 中“不稳定排序/无分页”等说明、fixtures、smoke/e2e；排序按后端稳定顺序或保留 UI 按 id 展示均可，但测试需断言确定性。
 
 **问题**：实测 `at=-5`（S 尚不存在）查询 `S→S` 返回 `found=true`；TRAVERSE 把不存在的起点放进结果；`{id}` 选择器绕过存在性检查；`limit` 对节点、边分别截断，正好等于 limit 时 `truncated` 即为 true；无 cursor/offset，HashMap 顺序不确定，截断结果不可复现。
 
@@ -524,12 +623,14 @@ flowchart TD
 3. 输出确定性：节点/边按稳定键排序（如 id）；提供 cursor 或 offset 分页并文档化；与 NC-011 的游标命名/格式统一。
 4. 评估 `limit` 上限/最小值与 0 值行为；核对 `state.limit()` 的 clamp 规则与文档一致。
 5. 测试：不存在 start/dst；by-id 校验；exact-fit limit；超过 limit 的节点/边一致性；重复请求排序稳定；分页遍历完整无重。
+6. 前端联动：按最终存在性/limit/truncated/排序/分页契约更新模型、表单/分页控件、URL 状态、空/错状态与本地校验；清理旧假阳性/无分页 caveat；刷新 fixtures、测试、smoke、e2e 与 README/`/api`。
 
 **验收标准**：
 
 - 查询结果与文档契约一致；不存在实体不产生 `found=true` 或虚假结果。
 - `truncated`/limit 无误报漏报；同一请求结果顺序稳定；分页可完整遍历。
 - `as_of`、`during`、`traverse`、`path`、`history` 均覆盖；新增测试通过。
+- 前端相关页面按最终契约展示结果/分页/错误，不再保留“exact-fit truncated”“无分页/不稳定排序”等旧规避；相关前端测试、fixtures、e2e 与文档同步通过。
 
 ---
 
@@ -537,7 +638,8 @@ flowchart TD
 
 - **规模**：M ｜ **状态**：待办
 - **依赖**：NC-001, NC-012
-- **主要文件**：`crates/nc-server/src/api/error.rs`、`crates/nc-server/src/api/mod.rs`、`crates/nc-server/src/api/query.rs`、`crates/nc-server/src/api/ingest.rs`、`docs/api.md`
+- **主要文件**：`crates/nc-server/src/api/error.rs`、`crates/nc-server/src/api/mod.rs`、`crates/nc-server/src/api/query.rs`、`crates/nc-server/src/api/ingest.rs`、`docs/api.md`、`frontend/src/client/mod.rs`、`frontend/src/components/mod.rs`、`frontend/src/app/_console/{graph,api}.rs`、`frontend/tests/`、`frontend/scripts/smoke_check.py`、`frontend/README.md`
+- **前端联动（2026-12-15 复核）**：**需改**。前端 `ApiClient` 当前同时兼容 JSON 信封与 Axum extractor 纯文本错误（405/413/415/422），且 `/graph` 的 `metrics=true` 缺 from/to 时选择不发送 overlay 而非报错。统一错误后应：简化错误解析/模型（若错误信封新增字段如 details/field），确保所有状态码都渲染 JSON 错误面板并正确镜像状态；按最终契约把 `metrics=true` 缺/非法窗口、traverse/path/history/step 等校验改为显式 4xx 或前端预校验并保持文案一致；删除或改写 `/api`/README 的旧错误格式说明（若有），并同步 `docs/frontend-api-inventory.md` 的审计标注；更新 mock 错误夹具、pages/routes 测试、smoke/e2e。
 
 **问题**：`docs/api.md` 承诺所有失败返回 `{error:{code,message}}`，但实测 malformed JSON 400、类型错误 422、缺 content-type 415、缺 query 400、405 空 body 均为 plain text/空响应；`as_of?metrics=true` 缺 from/to 返回 200 且 `metrics:null`（文档说 required）；多处 `from>=to` 未校验。
 
@@ -548,11 +650,13 @@ flowchart TD
 3. 确保 handler 内部错误与 extractor 错误的状态码/文案风格一致；避免泄露不必要内部细节（存储错误仍应可诊断）。
 4. 与 NC-009/NC-012 协调 window 契约，避免重复/冲突校验。
 5. 测试：malformed JSON、类型错误、缺 content-type、缺 query、非法 path 参数、过大 body、405、未知字段、各 window 边界；全部断言 JSON 信封与状态码。
+6. 前端联动：统一后简化 `ApiClient` 错误解析与展示、覆盖 405/413/415/422；对齐 `/graph` overlay 与各表单的窗口/参数校验；清理旧双格式 caveat；更新 fixtures/测试/smoke/e2e/README。
 
 **验收标准**：
 
 - 所有已列失败场景返回统一 JSON 信封与正确 HTTP 状态码；文档承诺成立。
 - 必要参数/window/step 校验齐全；新增测试通过；`docs/api.md` 错误表更新。
+- 前端对所有错误状态均显示统一错误面板并镜像状态码，表单校验/overlay 行为与后端一致；旧错误格式 caveat/文档说明移除或更新，相关前端测试/smoke/e2e 通过。
 
 ---
 
@@ -560,7 +664,8 @@ flowchart TD
 
 - **规模**：M ｜ **状态**：待办
 - **依赖**：NC-001, NC-005, NC-007, NC-009, NC-010, NC-013
-- **主要文件**：`benches/` 或 `crates/*/benches/`、`docs/performance.md`（新增）、README 状态说明
+- **主要文件**：`benches/` 或 `crates/*/benches/`、`docs/performance.md`（新增）、README 状态说明、`frontend/docs/testing.md`（可选基线记录）
+- **前端联动（2026-12-15 复核）**：**仅回归（可选页面基线）**。NC-015 不改 API 契约，不要求前端代码改动；在规模夹具上验证 console 关键页（`/`、`/graph`、`/traverse`、`/path`、`/metrics`）不触发 `ApiClient` 15s 超时，并可在性能文档记录 console 页面/后端调用耗时基线（overview 最多 5 个服务端调用、diff 3 个）。若规模查询接近超时，交由 NC-021 引入可配置超时；不新增前端 benchmark 框架（见 Backlog）。
 
 **问题**：项目没有 benchmark；测试数据均为个位数/几十节点；README 的“tens of thousands of entities”只基于部分扫描的推断。`adjacency()` 每跳扫描全部邻接 bucket（最坏 O(V·E)），`as_of?metrics=true` 每条边扫描全部 series 并逐边解码 segment，`entity_id`/`find_series` 线性扫描 interner。
 
@@ -571,12 +676,14 @@ flowchart TD
 3. 将基线写入文档（`docs/performance.md` 或 `benches/README.md`），标注最差路径（邻接扫描、series 查找、逐边指标解码等），作为 NC-016 优化依据。
 4. 增加短时 smoke benchmark（或 `#[ignore]` 的规模测试），可在 CI/手动运行；完整 benchmark 手动执行。
 5. README 中性能相关表述改为引用真实基线或明确“待测”。
+6. 前端联动（回归/可选）：在规模夹具上跑 console 关键页面，确认不超时且结果仍正确；可选记录页面延迟基线。无需前端契约改动。
 
 **验收标准**：
 
 - 一键运行 benchmark 并产出可复现报告；基线数据入库。
 - 明确列出声量增长下的瓶颈与目标阈值；NC-016 有可量化对比基准。
 - 新增 benchmark 不改变现有测试语义。
+- 规模夹具下 console 关键页面可正常加载、不超时（结果记录于性能文档或测试说明；不新增前端契约变更）。
 
 ---
 
@@ -586,7 +693,8 @@ flowchart TD
 
 - **规模**：L ｜ **状态**：待办
 - **依赖**：NC-015
-- **主要文件**：`crates/nc-core/src/graph/store.rs`、`crates/nc-core/src/query/engine.rs`、`crates/nc-core/src/metrics/store.rs`、相关测试/benchmark
+- **主要文件**：`crates/nc-core/src/graph/store.rs`、`crates/nc-core/src/query/engine.rs`、`crates/nc-core/src/metrics/store.rs`、相关测试/benchmark、`frontend/tests/`（回归）
+- **前端联动（2026-12-15 复核）**：**仅回归，无代码改动**。索引/查询优化不应改变 API 契约；验证优化前后 console 关键页结果/顺序/限制（由 NC-013 定义）一致，运行 `frontend/scripts/test.sh` 与相关 smoke/e2e；若页面耗时瓶颈在 BFF 而非后端，另行列入 Backlog。
 
 **问题**：基于代码审计与 NC-015 量化的查询热点；当前 `out_adj`/`in_adj` 为 `HashMap<(node, rel_type), Vec<RelationId>>`，`adjacency()` 每次遍历全部 key 过滤 `k.0 == node`；owner→series、kind/key→entity 也存在线性扫描。
 
@@ -597,11 +705,13 @@ flowchart TD
 3. 优化 `as_of?metrics=true`：批量按需聚合、减少重复解码；在结果未截断前避免对不需要的边做工作。
 4. 如 benchmark 证明版本链扫描是主瓶颈，再评估每实体存在区间索引（interval index）或等价结构。
 5. 用 NC-015 benchmark 对比优化前后；补充语义回归与内存占用说明；文档更新复杂度/限制。
+6. 前端回归：确认关键页面结果、排序/限制（按 NC-013 契约）与 fixtures 一致；不需要改前端代码。
 
 **验收标准**：
 
 - NC-015 基线中的目标场景达到明确提升（在基准文档中定义阈值），如 TRAVERSE/PATH 在 10k 边上显著下降。
 - 现有语义测试（含历史边、删除边）全部通过；无新增竞态/内存泄漏；文档说明取舍。
+- 前端关键页在优化后结果与限制语义一致，测试/smoke 回归通过。
 
 ---
 
@@ -609,7 +719,8 @@ flowchart TD
 
 - **规模**：S ｜ **状态**：待办
 - **依赖**：NC-008
-- **主要文件**：`crates/nc-server/src/main.rs`、`crates/nc-server/src/config.rs`、`README.md`、`README.zh-CN.md`
+- **主要文件**：`crates/nc-server/src/main.rs`、`crates/nc-server/src/config.rs`、`README.md`、`README.zh-CN.md`、`frontend/scripts/{stack.sh,dev.sh,seed-canonical.py}`、`frontend/README.md`、`frontend/src/app/_console/{jobs,api}.rs`
+- **前端联动（2026-12-15 复核）**：**需改（轻量：脚本/文档）**。`frontend/scripts/stack.sh`、`dev.sh`、`seed-canonical.py` 与 `frontend/README.md` 直接启动/配置后端（`netchronicle serve`、`NC_RETENTION_DAYS=0`、默认 workers），需与 NC-017 修正后的 flag/env 优先级、`NC_*` 配置名/默认值/非法值行为、`--no-workers` 语义以及 `info`/`demo` 副作用同步；`/jobs`、`/api` 中 retention/配置说明也随之核对。若 `/v1/stats.config` 增加/改名配置字段，更新 `frontend/src/client/models.rs` 的 `EngineConfig` 与概览展示。无业务模型大改，但需跑 stack/smoke 验证。
 
 **问题**：实测 `NC_ANCHOR_STRIDE=16 netchronicle serve` 仍使用 8（clap 默认值覆盖 env）；README 配置表缺少多个 `NC_*` 变量；`info` 会隐式创建数据目录/job 行；`demo` 复用目录时非幂等、`--windows` 无上限；`NC_WORKERS` 非法值被当作 false。
 
@@ -620,11 +731,13 @@ flowchart TD
 3. 补齐配置文档：README/README.zh 配置表覆盖 `NC_CHANGE_RING`、`NC_COMPRESS_METRICS`、`NC_WORKER_CONCURRENCY`、`NC_CATALOG_PERSIST_SECS`、`NC_RETENTION_SECS`、`NC_WAL_SYNC` 等，注明默认值与限制。
 4. `info`：不隐式创建目录/写入 job（或提供 `--create` 语义）；`demo`：明确空目录/复用目录行为，限制 `--windows` 上限，输出与 README 一致。
 5. 测试：flag/env/default 优先级；非法 env；README 配置表与 `ServerConfig` 字段核对；CLI 回归。
+6. 前端联动：核对/更新 `frontend/scripts/{stack.sh,dev.sh,seed-canonical.py}` 的启动参数与 env 说明、`frontend/README.md` 的配置/retention/`--no-workers` 文案以及 `jobs.rs`/`api.rs` 的配置提示；若 `/v1/stats.config` 形状变化则更新前端模型与概览；跑 console stack/smoke 验证。
 
 **验收标准**：
 
 - `NC_ANCHOR_STRIDE=16` 在 `serve` 下生效；非法配置有可观察反馈。
 - `info`/`demo` 不再有未文档化的副作用；配置表完整准确；测试通过。
+- 前端启动脚本、README 与配置/retention/`--no-workers` 文案与后端最终配置一致；stack/smoke 通过。
 
 ---
 
@@ -632,7 +745,8 @@ flowchart TD
 
 - **规模**：M ｜ **状态**：待办
 - **依赖**：NC-001, NC-009, NC-010, NC-012, NC-013, NC-014
-- **主要文件**：`crates/nc-core/src/graph/chain.rs`、`crates/nc-server/src/api/admin.rs`、`crates/nc-server/src/api/openapi.rs`、`crates/nc-server/src/api/dto.rs`、`docs/api.md`、`README.md`
+- **主要文件**：`crates/nc-core/src/graph/chain.rs`、`crates/nc-server/src/api/admin.rs`、`crates/nc-server/src/api/openapi.rs`、`crates/nc-server/src/api/dto.rs`、`docs/api.md`、`README.md`、`frontend/src/client/models.rs`、`frontend/src/app/_console.rs`、`frontend/src/app/_console/{api,jobs}.rs`、`frontend/tests/{routes.rs,pages.rs}`、`frontend/tests/fixtures/{stats.json,capabilities.json,jobs.json}`、`frontend/docs/screenshots/`、`frontend/README.md`
+- **前端联动（2026-12-15 复核）**：**需改**。① `anchors`/`anchor_ratio` 修正或新增 `full_snapshots` 后，更新 `Stats` 模型、概览“N anchors · X% full snapshots”提示（当前 `frontend/tests/routes.rs` 断言 `18 anchors · 90.0% full snapshots`）与 `stats.json` 夹具/截图，避免把 Absent 标记继续称为 full snapshots；② OpenAPI 有真实 schema、capabilities 补 job/docs、路径 `{rel_id}`/`{id}` 统一、history 默认窗口调整后，更新 `/api` 页（删除“OpenAPI lacks component schemas”“read list omits jobs”等旧 caveat、端点表/文案）、模型与测试；③ 若 `GET /v1/jobs/{name}` 的 run 对象补齐 `job`/`worker`/`queued_at` 与 `/v1/jobs` 一致，删除 `jobs.rs` 的 `wait_for_run_via_list` 兜底与陈旧注释，否则保留并改注原因；④ history 页当前显式发送 `from=0/to=now`，确认新默认下仍显式发送，不依赖服务端时钟；⑤ 刷新 fixtures/smoke/e2e/截图与 README。
 
 **问题**：`anchors`/`anchor_ratio` 把 Absent 消失标记计为 full snapshot（demo 的 16 anchors 实际只有 13 个完整快照）；OpenAPI 请求/响应体全为 `Value`，没有字段/必填/枚举 schema；history 默认 `to=now+1`、路由 `{rel_id}` 与文档 `{id}`、capabilities 未列 job 端点等细节不一致。
 
@@ -643,36 +757,41 @@ flowchart TD
 3. API 文档细节：统一 `{rel_id}`/`{id}`；明确 history 默认窗口（改代码为 `to=now` 或改文档）；capabilities 补充 job/自身端点或注明范围；与 NC-009/010/012/013/014 的契约同步。
 4. 检查所有 endpoint 示例请求/响应可解析且与实现一致。
 5. 测试：stats anchors 单测；OpenAPI 结构测试；docs 示例/字段对照。
+6. 前端联动：更新 `Stats`/`Capabilities` 等模型、概览 anchors/full_snapshots 展示、`/api` 页 OpenAPI/capabilities/端点路径/默认窗口文案、job run payload 兜底清理，以及 fixtures、tests、smoke/e2e、截图与 README。
 
 **验收标准**：
 
 - `/api-doc/openapi.json` 对核心端点包含真实字段 schema 与错误模型；Swagger 可用。
 - `anchors` 语义与文档一致，demo 数字同步；文档细节无矛盾；测试通过。
+- 前端概览/`/api`/jobs 按新统计、OpenAPI、capabilities 与 run payload 契约展示，旧 anchors/“无 schema/端点缺失”等 caveat 移除；fixtures、测试与截图同步通过。
 
 ---
 
 ### NC-019 — 工程化基建：Git、LICENSE、CI、MSRV、rustdoc、`.gitignore` `P2`
 
 - **规模**：S/M ｜ **状态**：待办（建议最早并行启动）
-- **依赖**：无（流程上建议在其他代码任务前完成 Git/CI 最小集）
-- **主要文件**：仓库根、`.github/workflows/`（新增）、`.gitignore`、`LICENSE`（新增）、`README.md`、`README.zh-CN.md`、`crates/*/lib.rs`、`Cargo.toml`
+- **依赖**：无（Git/LICENSE 已落地；流程上建议在其他代码任务前完成 CI/前端门禁最小集）
+- **主要文件**：仓库根、`.github/workflows/`（新增）、`.gitignore`、`LICENSE`、`README.md`、`README.zh-CN.md`、`crates/*/lib.rs`、`Cargo.toml`、`frontend/Cargo.toml`、`frontend/scripts/`、`frontend/tests/`、`frontend/README.md`、`frontend/docs/testing.md`
+- **前端联动（2026-12-15 复核）**：**需改（CI/工具链）**。前端是独立 Cargo workspace（edition 2024，Rust 1.99，Topcoat 0.12.1），后端根 workspace MSRV 为 1.82；当前根 CI/命令不覆盖前端。前端 74 Rust tests、139 smoke checks、44 Playwright tests 未入 CI；且 `cd frontend && cargo clippy --all-targets -- -D warnings` 在 Rust 1.99 下报 26 个 lint（`collapsible_if` 等），需先清理或暂以 `cargo check` 过渡。`frontend/tests/fixtures` 依赖手工刷新，需要 fixture/契约门禁。
 
-**问题**：仓库无 `.git`；无 `LICENSE` 文件；无 CI、无 MSRV 验证、无 benchmark/崩溃测试门禁；`.gitignore` 漏掉默认数据目录 `./netchronicle-data`；README 测试数 84 与实测 85 不符；`cargo doc` 有 3 个 intra-doc 链接警告。
+**问题**：Git 与 Apache-2.0 `LICENSE` 已于 2026-12-15 落地；当前无 CI、无 MSRV 验证、无 benchmark/崩溃测试门禁；根 `.gitignore` 已含默认数据目录，但需核对前端产物（`frontend/target`、`frontend/e2e/node_modules` 已由 `frontend/.gitignore` 覆盖）；README 测试数 84 与当前后端默认 102（all-features 169）及前端 74 不符；`cargo doc` 仍有 3 个 intra-doc 链接警告。前端独立 workspace 与后端 1.82 MSRV 不同（需 Rust 1.99），尚不在根 CI/命令中，smoke/e2e 未纳入门禁。
 
 **工作项**：
 
-1. 初始化 Git（由项目所有者决定远端/提交策略）；提交当前基线作为对照；`.gitignore` 增加 `/netchronicle-data`、常见 IDE/OS 条目。
-2. 添加 Apache-2.0 `LICENSE` 与必要 NOTICE；核对 `Cargo.toml` repository/authors/description。
-3. 建立 CI（GitHub Actions 或等价）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo doc --workspace --no-deps`（修完警告后可 `RUSTDOCFLAGS=-D warnings`）、`cargo test --release` 可选、`--locked` 校验。
-4. MSRV：固定/验证 Rust 1.82 可构建（含依赖兼容性检查）；若无法满足，调整 `rust-version` 并记录决策；增加 `rust-toolchain.toml` 或 CI toolchain 固定。
-5. 修正 3 个 rustdoc 链接警告；README/zh 测试数改为准确值或去掉硬编码；可选接入 `cargo-deny`（advisory/license）。
-6. 增加基础 PR/Issue 模板与提交规范（可选）。
+1. 核对 Git 远端/提交策略与当前基线；`.gitignore` 已含 `/netchronicle-data`、常见 IDE/OS 与 `frontend` 产物忽略，确认 `frontend/Cargo.lock`、`frontend/e2e/package-lock.json` 等应跟踪；补基础 PR/Issue 模板与提交规范（可选）。
+2. 核对已落地的 Apache-2.0 `LICENSE` 与必要 NOTICE；核对各 `Cargo.toml` repository/authors/description。
+3. 建立 CI（GitHub Actions 或等价）：后端 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace --all-features`、`cargo doc --workspace --no-deps`（修完警告后可 `RUSTDOCFLAGS=-D warnings`）、`--locked` 校验；可选 `cargo test --release`、`cargo-deny`。
+4. MSRV/工具链：固定/验证后端 Rust 1.82 与依赖兼容性；前端单独验证 Rust 1.99（edition 2024）；不要用根 `rust-toolchain.toml` 强制 1.99 而破坏后端 MSRV；可用 CI matrix 或 `frontend/rust-toolchain.toml`，记录决策。
+5. 修正 3 个 rustdoc 链接警告；README/zh 测试数改为准确值或去掉硬编码（当前后端默认 102 / all-features 169、前端 74；如保留数字需说明命令）；`frontend/docs/testing.md` 与 `frontend/README.md` 同步。
+6. 前端 CI 门禁：独立 job 执行 `cd frontend && cargo fmt --all -- --check`、清理 26 个 Rust 1.99 clippy lint 后执行 `cargo clippy --all-targets -- -D warnings`、`cargo test`；`scripts/bundle.sh` 后运行 `scripts/smoke.sh`（需 Python 3 与后端二进制）；Playwright e2e（Node + Chrome）作为独立/定时 job 或明确手动门禁；缓存两层 Cargo target 与 npm。
+7. 前端契约夹具门禁：定义 `frontend/tests/fixtures/` 刷新流程/检查（避免夹具长期偏离后端）；后端契约任务合入时要求运行前端 Rust 测试；e2e/截图可按门禁或人工执行；记录已知缺口（跨浏览器、视觉回归、负载测试）。
 
 **验收标准**：
 
-- Git 历史/CI 可运行；`fmt`、`clippy`、`test`、`doc` 门禁通过；`cargo doc` 无警告。
-- `LICENSE`/`.gitignore`/README 数字正确；MSRV 结论明确并记录。
-- 后续所有任务可基于 Git 提交/PR 评审。
+- Git 历史/CI 可运行；后端 `fmt`、`clippy`、`test`（默认 + all-features）、`doc` 门禁通过；`cargo doc` 无警告。
+- `LICENSE`/`.gitignore`/README 数字正确；双工具链（后端 1.82 / 前端 1.99）结论明确并记录。
+- 前端独立 workspace 纳入 CI：fmt、Rust tests、清理后的 clippy、smoke 通过；Playwright e2e 的门禁/定时/手动策略明确并记录；fixture 刷新流程有约定。
+- 后续所有任务可基于 Git 提交/PR 评审，并同时看到后端与前端门禁结果。
 
 ---
 
@@ -680,27 +799,26 @@ flowchart TD
 
 - **规模**：S/M ｜ **状态**：待办
 - **依赖**：NC-012, NC-014, NC-018
-- **主要文件**：`website/`、`examples/smoke.ps1`、`examples/sweep.json`、`examples/README.md`、`README.md`、`README.zh-CN.md`
+- **主要文件**：`website/`、`examples/smoke.ps1`、`examples/sweep.json`、`examples/README.md`、`README.md`、`README.zh-CN.md`、`frontend/README.md`（链接/文案）、`frontend/scripts/{dev.sh,stack.sh}`（文档引用）
+- **前端联动（2026-12-15 复核）**：**需改（网站/文档/示例；console 本体复用）**。现有 `frontend/` 已是完整 Topcoat 控制台（10 个页面、覆盖 17 个 JSON 端点、`scripts/dev.sh|stack.sh|smoke.sh|e2e.sh` 可一键启动/验证），因此 NC-020 不再采用“方案 B 另立前端任务/新建 UI”；website 保持纯静态，只需更新定位、启动说明与到 console 的入口链接；`examples/smoke.ps1` 与 console 的 139 项 smoke 互补，需在 README 说明各自适用场景。不要重复实现 UI 或改动 console 业务代码。
 
-**问题**：`website/` 是纯静态文档/落地页，仅通过相对路径 `fetch` 读取 Markdown，画布/时间轴为硬编码演示帧，未调用 API，且 README/docs 未说明如何启动；`nc-server` 没有静态路由。`examples/smoke.ps1` 的 `rps >= 200` 高于 `sweep.json` 所有 rps（最大 174），指标 TRAVERSE 实际只演示到起点；脚本无断言、无就绪等待。
+**问题**：`website/` 是纯静态文档/落地页，仅通过相对路径 `fetch` 读取 Markdown，画布/时间轴为硬编码演示帧，未调用 API，且 README/docs 未说明如何启动、也未链接现有 `frontend/` 控制台；`nc-server` 没有静态路由。`examples/smoke.ps1` 的 `rps >= 200` 高于 `sweep.json` 所有 rps（实测最高约 158），指标 TRAVERSE 实际只演示到起点；脚本无断言、无就绪等待。
 
 **工作项**：
 
-1. 与项目所有者确认 website 定位：
-   - 方案 A（最小）：保持纯静态，补明确的本地启动方式（从仓库根目录起 HTTP 服务）与 README 链接，修复相对路径/文档链接检查；
-   - 方案 B（如需真实 API）：评估并实现 `nc-server` 可选静态托管或独立前端接入真实 `/v1` 接口，另立 UI 任务，不在本次顺手扩张。
+1. 更新 website 定位：保持纯静态，但补明确本地启动方式（从仓库根目录起 HTTP 服务）、修复相对路径/文档链接，并把现有 `frontend/` console 作为“完整交互界面”入口写入 website 与 README（`cd frontend && ./scripts/dev.sh` 或 `scripts/stack.sh up`）。不再计划另立 UI 任务；如后续希望 website 嵌入真实数据，归入 Backlog。
 2. 修复 `smoke.ps1`：
    - `rps` 阈值改为能命中 `sweep.json` 的值（从 `api-7d9` 出发建议 `>= 130`，恰好只保留一条边，可与无过滤结果对比；以实际数据计算为准）；验证 metric TRAVERSE 确实跨边；
    - 增加断言（如 AS OF/DIFF 计数、PATH found/hops、TRAVERSE 结果）并在失败时退出非零；
    - 增加服务就绪等待；可选提供 bash/curl 等价脚本，便于非 PowerShell 环境；
-3. 核对 `examples/README.md` 与实际运行输出；记录一次完整运行结果；检查所有文档/示例链接。
-4. 若 demo 输出/示例数值受 NC-018 影响，同步更新。
+3. 核对 `examples/README.md`、`frontend/README.md` 与实际运行输出：说明 `examples/smoke.ps1`（API-only smoke）与 `frontend/scripts/smoke.sh`/`e2e.sh`（完整 UI 回归）的分工、`NC_RETENTION_DAYS=0` 与 canonical seed 用法；记录一次完整运行结果；检查所有文档/示例/website 链接。
+4. 若 demo 输出/示例数值受 NC-018 影响，同步更新 website/README/examples 中的示例数字与 anchors 说明。
 
 **验收标准**：
 
-- website 的定位和启动方式有明确文档；所有站内/文档链接有效。
+- website 的定位、启动方式与现有 console 入口有明确文档；不再宣称没有前端或计划另立 UI；所有站内/文档链接有效。
 - `smoke.ps1` 在全新数据目录上可运行、断言有效、metric TRAVERSE 不再空演示；示例数据与文档一致。
-- 若选择方案 B，有独立后续任务，不阻塞本任务完成。
+- console 的 smoke/e2e 仍作为前端回归入口（本任务不修改 console 业务代码）；website 与 console 的入口/分工说明一致。
 
 ---
 
@@ -708,9 +826,10 @@ flowchart TD
 
 - **规模**：M ｜ **状态**：待办
 - **依赖**：NC-008, NC-014, NC-019
-- **主要文件**：`crates/nc-server/src/config.rs`、`crates/nc-server/src/api/mod.rs`、`crates/nc-server/src/api/admin.rs`、`crates/nc-server/src/main.rs`、文档
+- **主要文件**：`crates/nc-server/src/config.rs`、`crates/nc-server/src/api/mod.rs`、`crates/nc-server/src/api/admin.rs`、`crates/nc-server/src/main.rs`、文档、`frontend/src/client/{mod,models}.rs`、`frontend/src/app/_console.rs`、`frontend/src/app/_console/{api,jobs}.rs`、`frontend/scripts/stack.sh`、`frontend/tests/`、`frontend/README.md`
+- **前端联动（2026-12-15 复核）**：**需改**。前端是后端唯一的浏览器入口（服务端 BFF）：① 后端启用可选 bearer token 时，console 需通过服务端环境变量（如 `NC_API_TOKEN`，不得下发到浏览器）附带 `Authorization`，并正确渲染 401/403；更新 `stack.sh` 与 README 部署/配置说明；若 console 暴露到非回环，需明确由反向代理/会话保护或增加可选 console 登录，并为 console 写操作表单加 CSRF/Origin/SameSite 防护。② CORS 若改为可配置，console BFF 模式不受影响；若支持浏览器直连，仅更新 `/api` 说明/部署文档，不把 token 放进浏览器。③ 超时/限流/请求上限：`ApiClient` 的连接(3s)/请求(15s)超时与 job 5s 等待应可配置，并处理 408/429/413/503（含 `Retry-After` 提示）与更长查询；表单 limit/body 校验对齐后端上限。④ 若新增 liveness/readiness、健康字段或 `/metrics`，更新 `Health` 模型、概览健康卡、`/api` 端点表与 mock fixtures；否则保持兼容并更新认证/CORS caveat。⑤ `/api` 页当前写死“所有端点未鉴权、无 CORS”，需按配置/模式更新；测试覆盖 401/403/429/超时/503 与 auth-enabled smoke/e2e。
 
-**问题**：当前无鉴权、CORS、限流、请求超时；`/v1/health` 仅执行 SQLite `SELECT 1`，不检查 WAL/snapshot/segment 完整性；无结构化访问日志/运行指标/Prometheus 指标。默认回环与“无鉴权”虽在文档中声明，但暴露到网络前缺少基本防护。
+**问题**：当前无鉴权、CORS、限流、请求超时；`/v1/health` 仅执行 SQLite `SELECT 1`，不检查 WAL/snapshot/segment 完整性；无结构化访问日志/运行指标/Prometheus 指标。默认回环与“无鉴权”虽在文档中声明，但暴露到网络前缺少基本防护。前端 console 及 `scripts/stack.sh` 当前假设后端完全无鉴权，`/api` 页与 README 也把“无鉴权/无 CORS”作为固定事实；后端一旦启用 token/限流/新健康端点，BFF 客户端、错误处理与文档必须同步。
 
 **工作项**：
 
@@ -720,11 +839,13 @@ flowchart TD
 4. 可观测性：结构化访问日志、基础运行指标（请求量/延迟/错误率、query 时长、job 执行、存储指标）；可选 `/metrics`（Prometheus 文本）。
 5. 运维文档：备份/恢复、单写者约束、保留策略、磁盘满/损坏处理、升级步骤。
 6. 测试：鉴权开关/拒绝、CORS、超时/限流、健康检查故障注入、日志/指标输出。
+7. 前端/BFF 联动：为 console 增加服务端 token 配置与 401/403/408/429/503 处理；可配置客户端超时与 job 等待；按新健康/liveness/readiness/`/metrics` 更新模型、概览与 `/api` 端点表；更新 `stack.sh`、README 部署/安全拓扑与 `/api` caveat；补 mock/auth smoke/e2e 测试。若 console 非回环暴露，明确反向代理认证或可选 console 登录方案，并为写操作表单加 CSRF/Origin/SameSite 防护，不把后端 token 暴露给浏览器。
 
 **验收标准**：
 
 - 安全与资源限制可通过配置启用，默认值与文档一致；未启用时行为兼容。
 - 健康检查能发现存储异常；运维文档覆盖备份/恢复与常见故障；新增测试通过。
+- 前端 BFF 在启用鉴权/限流/新健康端点的模式下能正确认证/展示错误与 health/readiness，默认未启用时行为兼容；`stack.sh`、README、`/api` 与 mock/auth 测试同步通过。
 
 ---
 
@@ -732,9 +853,10 @@ flowchart TD
 
 - **规模**：S ｜ **状态**：待办
 - **依赖**：NC-012, NC-014, NC-017, NC-018, NC-019, NC-020, NC-021
-- **主要文件**：`README.md`、`README.zh-CN.md`、`docs/api.md`、`docs/architecture.md`、`docs/performance.md`、发布说明（新增）
+- **主要文件**：`README.md`、`README.zh-CN.md`、`docs/api.md`、`docs/architecture.md`、`docs/performance.md`、发布说明（新增）、`frontend/README.md`、`frontend/docs/testing.md`、`frontend/src/app/_console/api.rs`、`frontend/docs/screenshots/`、`docs/frontend-api-inventory.md`
+- **前端联动（2026-12-15 复核）**：**需改（文档/截图/发布）**（应在 NC-008–NC-014 的前端切片落地后收口）。需把前端应用纳入收口：① 根 README/zh 与发布说明加入 console 入口、测试命令/计数、支持边界（ACK、单写者、指标无事务时间、鉴权/CORS 模式、分页/游标兼容）；② 更新 `frontend/README.md`、`frontend/docs/testing.md`、`/api` 页（endpoint 表、known caveats、错误格式、认证/CORS、OpenAPI、anchors/full_snapshots），移除已修复的 NC-009/010/011 workaround 与旧计数；③ 重新生成受 UI/数据展示变化影响的 `frontend/docs/screenshots/` 并人工审阅；④ `docs/frontend-api-inventory.md` 标注为 2026-12-15 审计快照或更新其过时契约/缺陷状态，避免与 `docs/api.md` 冲突；⑤ 链接检查覆盖 `frontend/`；发布 gate 记录后端与 `frontend/scripts/test.sh`、`smoke.sh`（以及 e2e 环境/结果）。
 
-**问题**：分析中发现 README/docs 存在多处过度声明或与实现失配（双时态、84 tests、配置表、错误信封、PATH window、history 默认值、metrics 窗口、网站/示例未提及等）；各修复合并后需统一收口。
+**问题**：分析中发现 README/docs 存在多处过度声明或与实现失配（双时态、84 tests、配置表、错误信封、PATH window、history 默认值、metrics 窗口、网站/示例未提及等）；引入前端后，根 README 与 `frontend/README.md`/`frontend/docs/testing.md` 的测试计数、已知缺陷/caveat、截图与审计快照（`docs/frontend-api-inventory.md`）也会随 NC-009–NC-021 过期；各修复合并后需统一收口。
 
 **工作项**：
 
@@ -743,11 +865,13 @@ flowchart TD
 3. 增加“运维/恢复”章节或独立文档，描述备份、目录布局、故障恢复、监控与 retention。
 4. 执行文档链接检查与示例命令 smoke；确保 README 中英文一致（可加检查脚本/CI）。
 5. 发布前检查清单：P0 全绿、P1 关闭、CI 通过、文档无冲突、性能基线可复现。
+6. 前端文档/证据收口：更新根 README/zh、`frontend/README.md`、`frontend/docs/testing.md`、`/api` 页与 `docs/frontend-api-inventory.md`（标注审计快照/更新缺陷状态）；移除已修复 NC-009/010/011 的提示与 workaround，记录 NC-008/012/013/014/018/021 引入的新契约与已知限制；重生成截图并审阅；链接检查覆盖 frontend；发布说明与 gate 包含前端测试/smoke（及 e2e 环境/结果）。
 
 **验收标准**：
 
 - README/README.zh/docs 与实现无已知冲突；所有示例可运行；链接检查通过。
 - 发布说明明确支持边界与升级/恢复注意事项；发布 gate 有记录。
+- 前端 README/docs/`/api`/截图与当前 UI/API 一致，已修复缺陷不再以 known issue 出现；前端测试/smoke（及约定的 e2e）结果记录在发布 gate 中。
 
 ---
 
@@ -755,18 +879,20 @@ flowchart TD
 
 对每个任务：
 
-- [ ] 代码实现完成，保持现有风格和 `#![forbid(unsafe_code)]` 约束。
+- [ ] 后端代码实现完成，保持现有风格和 `#![forbid(unsafe_code)]` 约束；前端改动保持 `frontend/` 的服务端渲染/无 JS 降级与现有风格。
 - [ ] 新增/更新的自动化测试通过，且能覆盖对应问题的失败路径或边界。
-- [ ] `cargo test --workspace` 全绿；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
-- [ ] 相关文档/示例/OpenAPI 已同步更新。
+- [ ] 后端 `cargo test --workspace` 与 `cargo test --workspace --all-features` 全绿；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- [ ] 1.1 中标注“需改”的任务（含轻量/较大/领域子类）：受影响的前端模型、页面、fixtures、测试、smoke、e2e、README 与 `/api` 文案已同步；已修复缺陷的 workaround/known-issue 提示已移除或按新契约改写。
+- [ ] 前端验证：`cd frontend && ./scripts/test.sh` 全绿；涉及真实栈/页面跑 `./scripts/smoke.sh`；涉及交互/布局跑相关 `./scripts/e2e.sh`（无 Chrome 的 CI 环境需记录为人工或定时任务）；受影响截图与测试计数同步。
+- [ ] 相关文档/示例/OpenAPI 与 `frontend/README.md`、`frontend/docs/testing.md` 已同步更新；`docs/frontend-api-inventory.md` 的审计快照状态已标注/更新。
 - [ ] 无新增 flaky 测试（禁止用长 sleep 掩盖竞态）；并发/崩溃测试可重复。
 - [ ] 不引入未在 Backlog 说明的功能扩张。
 
 阶段性 Gate：
 
 - **Gate P0**：NC-001–NC-005 完成，P0 回归用例全绿，单机崩溃/并发/重启恢复测试通过，文档明确 ACK 与恢复语义 → 可考虑内部试点。
-- **Gate P1**：NC-006–NC-015 完成，指标持久性/对账、单写者/worker、查询正确性、API 契约与性能基线就绪 → 可进入小规模试点。
-- **Gate P2**：NC-016–NC-022 完成，性能优化、工程化、安全运维、文档与示例收口 → 可评估 v0.2 发布。
+- **Gate P1**：NC-006–NC-015 完成，指标持久性/对账、单写者/worker、查询正确性、API 契约与性能基线就绪；NC-008–NC-014 的前端契约/页面切片同步，NC-009/010/011 的旧 workaround 清除，`frontend/scripts/test.sh` + `smoke.sh` 通过 → 可进入小规模试点。
+- **Gate P2**：NC-016–NC-022 完成，性能优化、工程化（含前端 CI/双工具链）、安全运维、文档与示例收口；NC-018/021 的前端切片同步，截图/测试计数/发布说明包含前端，发布 gate 记录 `frontend/scripts/test.sh`+`smoke.sh`（及约定的 e2e）→ 可评估 v0.2 发布。
 
 ## 7. 验证命令（建议纳入本地与 CI）
 
@@ -774,11 +900,18 @@ flowchart TD
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo test --workspace --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo run -- demo --data-dir "$(mktemp -d)/nc-demo"
+
+# 前端（frontend/ 是独立 Cargo workspace，需要 Rust 1.99；后端 MSRV 1.82）
+(cd frontend && cargo fmt --all -- --check)
+(cd frontend && cargo test)            # 74 Rust tests（mock backend）
+(cd frontend && ./scripts/smoke.sh)    # 真实栈 HTTP smoke（139 checks，需 Python 3 + 后端二进制）
+(cd frontend && ./scripts/e2e.sh)      # Playwright 44 tests（需 Node + Chrome；可作独立/定时 job）
 ```
 
-崩溃/并发专项测试在 NC-001 中提供独立入口（例如 `cargo test --workspace --features test-failpoints` 或专用脚本）；benchmark 在 NC-015 中提供独立入口。
+崩溃/并发专项测试在 NC-001 中提供独立入口（当前已通过 `--all-features` 纳入常规套件）；benchmark 在 NC-015 中提供独立入口。前端 `cargo clippy --all-targets -- -D warnings` 当前在 Rust 1.99 下有 26 个 lint，NC-019 清理后再纳入必过门禁；`frontend/e2e` 需要 Node/Chrome，若 CI 不装浏览器则保留为定时/人工门禁并在测试文档记录。
 
 ## 8. Backlog（本轮不做，需另行设计/排期）
 
@@ -789,7 +922,12 @@ cargo run -- demo --data-dir "$(mktemp -d)/nc-demo"
 | 近似分位数 | t-digest/直方图，替代长窗口 p99 全量解码 |
 | 增量快照与分层存储 | 大图/大指标量下的非全量 snapshot、冷热分层 |
 | 多写者/分布式 | 分区、复制、WAL 分段；本轮只强制单写者 |
-| 完整控制台 | 将 website 扩展为真正调用 API 的可视化控制台；NC-020 仅处理定位与最小修复 |
+| website 与 console 整合 | 统一静态站与 `frontend/` 控制台的品牌/导航/入口，评估将真实数据或 console 片段嵌入 website；NC-020 仅处理链接、定位与示例修复 |
+| 前端实时更新 | SSE/WebSocket/长轮询与后台变化通知、live 更新；当前 `/changes` 为显式 follow + URL 状态，无后台轮询 |
+| 前端查询/体验增强 | 关系/metric catalog 查询、实体/关系 lookup、表格分页/排序/虚拟滚动、全局搜索、审计时间轴等；依赖后端新增查询端点（NC-013 只处理基础结果契约/分页） |
+| 前端质量补强 | Firefox/Safari 跨浏览器自动化、视觉回归、可访问性审计、前端负载/性能基准；当前仅 Chrome E2E + HTTP smoke + Rust 测试 |
+| 控制台发布与部署打包 | release asset bundle 分发、容器/反向代理配置模板、升级/回滚方案、控制台自身会话/RBAC；NC-019/021/022 只覆盖最小 CI/安全/文档 |
+| website 真实数据演示 | 当前 website 为静态演示帧；如需真实 API 数据，另立设计或复用 console |
 | 企业级认证与多租户 | RBAC、SSO、审计；NC-021 只做基础可选鉴权与资源保护 |
 | 在线 schema 迁移 | `MetaStore` 版本升级机制；当前仅 `CREATE TABLE IF NOT EXISTS` |
 
