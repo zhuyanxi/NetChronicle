@@ -384,11 +384,19 @@ across a parser, a planner and an executor.
 | `as_of` | per-chain binary search on `vt_from`, then walk back for `commit_seq` | O(chains · log versions) |
 | `during` | per-chain interval scan for overlap with the window | O(chains · versions in window) |
 | `diff` | two `as_of` reads per chain, then a property diff | O(chains · log versions) |
-| `traverse` | BFS over append-only adjacency, chain check + metric predicate per hop | O(reached · degree) |
-| `path` | Dijkstra; hop weight, or the edge's aggregated metric as weight | O(E log V) within the depth bound |
+| `traverse` | BFS over append-only adjacency, chain check + metric predicate per hop (metric predicate requires a non-empty window) | O(reached · degree) |
+| `path` | Dijkstra over `(node, hops)` states; hop weight, or the edge's aggregated metric over a required non-empty window | O(E · max_depth · log(V · max_depth)) |
 
 Metric predicates are evaluated through a per-query cache keyed by relation id, because a
 traversal typically tests the same edge once but a fan-in node can be reached from many paths.
+
+`path` keeps the hop count in its search state instead of collapsing states by node: within
+`max_depth`, the cheapest way to reach a node may need more hops than a more expensive way, and
+only the latter can still reach the destination inside the bound. Stale heap entries are skipped
+and the predecessor map is keyed by `(node, hops)`, so reconstruction always produces the route
+whose edge weights sum to `cost` (`hops == edges.length`, `nodes.length == hops + 1`). Metric
+weights and metric predicates require a non-empty window; missing telemetry costs `1.0` per edge
+in `path` and negative aggregates clamp to `0.0`, while `traverse` excludes edges without samples.
 
 ## 5. Concurrency
 

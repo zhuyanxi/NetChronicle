@@ -6,8 +6,8 @@
 
 | 层 | 位置 | 运行方式 | 说明 |
 |---|---|---|---|
-| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs` | `cargo test --workspace` | 当前默认 113 passed + 4 ignored；`--all-features` 186 passed + 4 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录/调度租约回归已计入） |
-| 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 76 Rust tests + 140 smoke checks + 44 Playwright tests；详见 `frontend/docs/testing.md`，CI 接入见 NC-019 |
+| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs`、`regressions.rs` | `cargo test --workspace` | 当前默认 119 passed + 3 ignored；`--all-features` 192 passed + 3 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录/调度租约/PATH 回归已计入） |
+| 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 76 Rust tests + 145 smoke checks + 44 Playwright tests；详见 `frontend/docs/testing.md`，CI 接入见 NC-019 |
 | 查询/API 缺陷复现 | `crates/nc-server/tests/regressions.rs` | `cargo test -p nc-server --test regressions -- --ignored` | 当前以 `#[ignore]` 标记，按 NC 编号等待修复 |
 | 崩溃/恢复复现 | `crates/nc-core/tests/durability.rs`、`crates/nc-server/tests/crash_recovery.rs` | 需要 `test-failpoints` feature，见下 | 写 WAL、快照、提交、目录与子进程崩溃 |
 | 并发/可见性复现 | `crates/nc-core/tests/concurrency.rs` | 需要 `test-failpoints` feature | checkpoint/flush/GC 并发与失败注入 |
@@ -24,7 +24,7 @@ cargo test --workspace
 # 2) 启用故障注入后的常规套件（跳过已知缺陷复现；应全绿）
 cargo test --workspace --all-features
 
-# 3) 运行剩余已知缺陷复现（当前仅 NC-009/NC-010/NC-011 共 4 个，预期失败）
+# 3) 运行剩余已知缺陷复现（当前仅 NC-010/NC-011 共 3 个，预期失败）
 ./scripts/run-repro-tests.sh
 ```
 
@@ -38,18 +38,17 @@ cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 
 ## 3. 已知缺陷复现矩阵
 
-截至 2026-12-16，NC-002–NC-008 已修复，原有 9 个 P1 复现中的 5 个（NC-006×2、NC-007×3）已取消 `#[ignore]` 并转为回归；剩余 **4 个** `#[ignore]` 复现对应 NC-009–NC-011，均按预期失败。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **186 passed / 4 ignored / 0 failed**，默认套件为 **113 passed / 4 ignored / 0 failed**；前端见 `frontend/docs/testing.md`（76 Rust tests + 140 smoke checks + 44 e2e）。
+截至 2026-12-16，NC-002–NC-009 已修复，原有 9 个 P1 复现中的 6 个（NC-006×2、NC-007×3、NC-009×1）已取消 `#[ignore]` 并转为回归；剩余 **3 个** `#[ignore]` 复现对应 NC-010–NC-011，均按预期失败。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **192 passed / 3 ignored / 0 failed**，默认套件为 **119 passed / 3 ignored / 0 failed**；前端见 `frontend/docs/testing.md`（76 Rust tests + 145 smoke checks + 44 e2e）。
 
 | 任务 | 复现用例 | 文件 | 当前症状 |
 |---|---|---|---|
-| NC-009 | `path_metric_max_depth_returns_consistent_route` | `crates/nc-server/tests/regressions.rs` | 返回 `hops=2` 但 `nodes`/`edges` 是 4 跳路径 |
 | NC-010 | `during_hides_edge_after_endpoint_death` | `crates/nc-server/tests/regressions.rs` | 端点死亡后补写的边仍出现在 DURING |
 | NC-010 | `during_uses_corrected_props_for_same_valid_from` | `crates/nc-server/tests/regressions.rs` | 同 `vt_from` 纠正后 DURING 返回旧 props，history 含零长度版本 |
 | NC-011 | `changes_feed_pagination_does_not_drop_commit_siblings` | `crates/nc-server/tests/regressions.rs` | `limit` 截断 commit 中间时，下一页丢失同 commit 剩余事件 |
 
 尚未预置复现用例的任务（NC-012–NC-022）在实施时应按同样格式补充测试。
 
-### 3.1 已修复回归（NC-002–NC-008）
+### 3.1 已修复回归（NC-002–NC-009）
 
 以下用例已取消 `#[ignore]` 并进入常规 feature-gated 套件，验证 WAL 重开追加、torn-tail 截断与损坏策略：
 
@@ -138,6 +137,17 @@ NC-008 回归（单写者目录锁、worker 租约与任务生命周期保护）
   - `nc-core` 新增 3 个 `dir_lock` 单测（互斥/释放、陈旧锁回收、损坏锁回收）与 `database_directory_lock_rejects_a_second_engine`（engine 目录锁）。
   - `nc-server/tests/http.rs` 更新 jobs 同步语义并新增 `second_app_state_on_same_data_dir_fails_until_released`；`tests/crash_recovery.rs` 新增 6 个测试：`directory_lock_rejects_second_server_and_reclaims_after_sigkill`、`server_no_workers_manual_run_reports_terminal_result`、`no_workers_manual_flush_is_synchronous_and_records_failures`、`worker_heartbeat_prevents_reentrant_long_job`、`shutdown_drains_inflight_job_and_stops_claiming`、`restart_expires_orphaned_runs_and_fences_stale_worker`。
   - 前端：`/jobs` 消费 `queued:false` 同步响应并更新 workers-disabled 文案；`/api` 增加单写者/手动任务说明；新增 2 个 page 测试（同步成功不轮询、同步失败 error flash）；`stack.sh` 支持 `NC_NO_WORKERS=1`、锁错误提示与 20s 优雅退出等待；smoke **140/140**、Playwright **44/44**。
+
+NC-009 回归（PATH 正确性与 metric 窗口语义）：
+
+- **Dijkstra 修正**：`QueryEngine::path` 的搜索状态从 `node` 改为 `(node, hops)`，同节点/同跳数保留最低成本；弹出时跳过 stale heap 条目；前驱表按 `(node, hops)` 记录 `(前驱状态, 边)`，重建后保证 `cost` 为返回边权重之和、`hops == edges.len()`、`nodes.len() == hops + 1`，且 `max_depth` 只限制跳数不会丢失“更贵但更短”的可行路线。
+- **窗口契约**：`weight=metric` 的 PATH 与带 metric 谓词的 TRAVERSE 要求非空 `window`（`from < to`）；缺失窗口或空/倒置窗口返回 `400 invalid_argument`（`weight=metric requires a non-empty window` / `metric predicate requires a non-empty window` / `window must be non-empty: from < to`），不再用空 `[at,at)` 静默退化。引擎层同样校验，直接调用 `QueryEngine` 也不会退化。
+- **权重策略**：metric PATH 中 series 缺失、窗口内无样本或聚合非有限值按 `1.0` 计费，负聚合值钳制为 `0.0`；TRAVERSE 中无样本边不通过谓词。README/API 文档示例补齐 `window` 并说明 `max_depth` 与上述策略。
+- **测试**：
+  - 取消 `nc-server/tests/regressions.rs` 中 NC-009 `#[ignore]`：`path_metric_max_depth_returns_consistent_route`（max_depth=3 返回真实 `S→X→D`，hops=2/cost=11/nodes=3/edges=2）。
+  - `nc-core/tests/engine.rs` 新增 3 个：`metric_path_respects_max_depth_with_consistent_fields`（限深 2 跳 vs 放宽后 4 跳链、字段自洽）、`metric_path_missing_samples_cost_one_and_negative_weights_clamp_to_zero`（无窗口样本/无 series 计 1.0、负值钳 0）、`metric_queries_require_a_non_empty_window`（PATH/TRAVERSE 缺失与空窗口报错、hop/non-metric 路径无窗口仍可用）；并强化 `path_finds_shortest_route` 的字段一致性断言。
+  - `nc-server/tests/http.rs` 新增 2 个：`metric_queries_require_non_empty_windows`（4 类 400 + 无 metric 路径回归）、`metric_path_costs_missing_samples_as_one_and_traverse_skips_them`（HTTP 级 cost=6 与字段一致性、TRAVERSE 跳过无样本边）。
+  - 前端：移除 `/path` 的 NC-009 检测/告警/旧规避文案；`/path` 缺失/倒置窗口本地校验与后端 400 回显测试；`/traverse` 更新 metric 窗口说明；`/api` 移除 NC-009 caveat，新增 “Metric windows” 说明并移除 badge 中的 NC-009；fixtures 增加 `hops == edges.length` 一致性断言；`03-query.spec.mjs` 验证 metric 无窗口本地拒绝且不再出现旧告警，`04-ops.spec.mjs`/smoke 更新 API 页断言与 metric 无窗口检查。
 
 ### 3.2 通过的基线用例
 
@@ -240,5 +250,5 @@ checkpoint 期间的 `wal.detach.*`、`wal.truncate.*` 与 `wal.attach.*` 均在
 ## 7. CI 建议
 
 - 默认门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace`。
-- 故障注入/崩溃套件：`cargo test --workspace --all-features` 已纳入必过门禁（含已转绿的 NC-002–NC-008 回归）；剩余 4 个 `#[ignore]` 复现（NC-009–NC-011）可由 `./scripts/run-repro-tests.sh` 以非阻塞 job 观察，随对应任务完成后转绿并移出 ignore。
+- 故障注入/崩溃套件：`cargo test --workspace --all-features` 已纳入必过门禁（含已转绿的 NC-002–NC-009 回归）；剩余 3 个 `#[ignore]` 复现（NC-010–NC-011）可由 `./scripts/run-repro-tests.sh` 以非阻塞 job 观察，随对应任务完成后转绿并移出 ignore。
 - 子进程测试仅依赖本机空闲端口与 `netchronicle` 二进制，不需要外部服务；在 Linux/macOS 上通过 `kill -TERM` 验证优雅退出，非 Unix 平台由 helper 回退为强杀。

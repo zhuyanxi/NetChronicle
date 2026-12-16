@@ -142,6 +142,10 @@ def main():
         "Path finder", "No route found", "no route found", "api-7d9",
     ], name="GET /path (no route at K12)")
 
+    page_check(base, "/path?src=container%3Adocker%3A%2F%2Fapi-7d9&dst=container%3Adocker%3A%2F%2Fdb-1&weight=metric&metric=latency_p99", [
+        "Check the query fields", "weight = metric requires a non-empty window",
+    ], status=400, name="GET /path metric without window")
+
     page_check(base, "/history?kind=container&key=docker%3A%2F%2Fapi-7d9&from=1705314600000000&to=1705315200000000", [
         "Entity history", "docker://api-7d9", "present", "absent", "restarted",
     ], name="GET /history api-7d9")
@@ -170,7 +174,7 @@ def main():
 
     page_check(base, "/api", [
         "API reference", "Capabilities", "Swagger", "OpenAPI", "/v1/query/traverse",
-        "Endpoint reference", "17 endpoints", "Single writer",
+        "Endpoint reference", "17 endpoints", "Single writer", "Metric windows",
     ], name="GET /api")
 
     page_check(base, "/does-not-exist", [

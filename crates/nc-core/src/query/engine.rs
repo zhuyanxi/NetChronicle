@@ -253,6 +253,11 @@ pub enum PathWeight {
     /// Fewest hops.
     Hops,
     /// Lowest sum of an aggregated metric across the path.
+    ///
+    /// Requires a non-empty [`TimeContext::window`]. An edge whose series is
+    /// absent, has no samples in the window, or aggregates to a non-finite
+    /// value costs 1.0; negative aggregates are clamped to 0.0 so a path cost
+    /// is never negative.
     Metric {
         /// Metric name.
         metric: String,
@@ -266,13 +271,13 @@ pub enum PathWeight {
 pub struct PathResult {
     /// True when a path exists.
     pub found: bool,
-    /// Number of edges on the path.
+    /// Number of edges on the path (`edges.len()`, `nodes.len() - 1`).
     pub hops: usize,
-    /// Total cost under the chosen weight.
+    /// Total cost under the chosen weight, the sum of the returned edges' steps.
     pub cost: f64,
-    /// Vertex ids from source to destination.
+    /// Vertex ids from source to destination (`hops + 1` entries).
     pub nodes: Vec<u64>,
-    /// Edge ids along the path.
+    /// Edge ids along the path (`hops` entries), from the same route as `nodes`.
     pub edges: Vec<u64>,
 }
 
@@ -592,7 +597,8 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Breadth-first walk restricted to a temporal instant and optional metric
-    /// predicate.
+    /// predicate. A metric predicate requires a non-empty window; an edge with
+    /// no samples in that window never passes the predicate.
     #[allow(clippy::too_many_arguments)]
     pub fn traverse(
         &self,
@@ -608,7 +614,8 @@ impl<'a> QueryEngine<'a> {
             .at
             .or_else(|| ctx.window.map(|(_, to)| to))
             .ok_or_else(|| NcError::Invalid("traverse requires a timestamp".into()))?;
-        let window = ctx.window.unwrap_or((at, at));
+        let window = metric_window(ctx.window, metric_filter.is_some(), "metric predicate")?
+            .unwrap_or((at, at));
         let mut out = TraversalResult::default();
         let mut metric_cache: HashMap<u64, Option<f64>> = HashMap::new();
 
@@ -711,7 +718,44 @@ impl<'a> QueryEngine<'a> {
         Some(pred.agg.apply(&agg))
     }
 
+    /// Per-edge step cost used by metric-weighted PATH.
+    ///
+    /// Missing series, no samples in the window and non-finite aggregates cost
+    /// 1.0 ("missing telemetry"); negative aggregates clamp to 0.0.
+    fn metric_weight(
+        &self,
+        relation: u64,
+        metric: &str,
+        agg: AggKind,
+        window: (Tick, Tick),
+    ) -> f64 {
+        let owner = Owner::Relation(crate::model::RelationId(relation));
+        let value = self
+            .metrics
+            .find_series(owner, metric)
+            .and_then(|sid| {
+                self.metrics
+                    .aggregate(sid, window.0, window.1)
+                    .ok()
+                    .flatten()
+            })
+            .map(|a| agg.apply(&a))
+            .filter(|v| v.is_finite())
+            .map(|v| v.max(0.0));
+        value.unwrap_or(1.0)
+    }
+
     /// Shortest path between two vertices under a temporal context.
+    ///
+    /// The search state is `(node, hops)`: within `max_depth`, reaching the same
+    /// node with more hops at a lower cost can be the only way to reach the
+    /// destination at all, so states are not collapsed by node alone. Stale
+    /// heap entries are skipped, and reconstruction follows the predecessor
+    /// chain keyed by `(node, hops)`, guaranteeing that `cost`, `hops`, `nodes`
+    /// and `edges` describe one actual route.
+    ///
+    /// `weight=metric` requires a non-empty window and never silently falls
+    /// back to hop weighting. Hop weighting ignores the window.
     #[allow(clippy::too_many_arguments)]
     pub fn path(
         &self,
@@ -727,9 +771,14 @@ impl<'a> QueryEngine<'a> {
             .at
             .or_else(|| ctx.window.map(|(_, to)| to))
             .ok_or_else(|| NcError::Invalid("path requires a timestamp".into()))?;
-        let window = ctx.window.unwrap_or((at, at));
+        let window = metric_window(
+            ctx.window,
+            matches!(weight, PathWeight::Metric { .. }),
+            "weight=metric",
+        )?
+        .unwrap_or((at, at));
         let mut result = PathResult::default();
-        let mut metric_cache: HashMap<u64, Option<f64>> = HashMap::new();
+        let mut metric_cache: HashMap<u64, f64> = HashMap::new();
 
         self.graph.read(|g| {
             let rel_ids: Option<HashSet<u32>> = if rel_types.is_empty() {
@@ -767,31 +816,46 @@ impl<'a> QueryEngine<'a> {
                 }
             }
 
-            type Link = Option<(u64, u64)>;
+            // State is (node, hops); each entry stores the cheapest known cost
+            // for that state and the predecessor state plus edge that achieved
+            // it. Keeping hops in the key preserves routes that reach a node
+            // more expensively but within a tighter hop budget.
+            type StateKey = (u64, u8);
+            type Link = (StateKey, u64);
             let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
-            let mut best: HashMap<u64, (f64, u8, Link)> = HashMap::new();
+            let mut best: HashMap<StateKey, (f64, Option<Link>)> = HashMap::new();
+            let start = (src, 0u8);
             heap.push(Entry {
                 cost: 0.0,
                 node: src,
                 hops: 0,
             });
-            best.insert(src, (0.0, 0, None));
+            best.insert(start, (0.0, None));
 
             while let Some(Entry { cost, node, hops }) = heap.pop() {
+                let state = (node, hops);
+                match best.get(&state) {
+                    Some((known, _)) if *known < cost => continue,
+                    Some(_) => {}
+                    None => continue,
+                }
                 if node == dst {
+                    let mut nodes = vec![dst];
+                    let mut edges: Vec<u64> = Vec::new();
+                    let mut cur = state;
+                    while let Some((prev, edge)) = best.get(&cur).and_then(|(_, link)| *link) {
+                        edges.push(edge);
+                        nodes.push(prev.0);
+                        cur = prev;
+                    }
+                    debug_assert_eq!(cur, start, "predecessor chain must reach the source");
+                    nodes.reverse();
+                    edges.reverse();
+                    debug_assert_eq!(nodes.len(), hops as usize + 1);
+                    debug_assert_eq!(edges.len(), hops as usize);
                     result.found = true;
                     result.cost = cost;
                     result.hops = hops as usize;
-                    let mut nodes = vec![dst];
-                    let mut edges: Vec<u64> = Vec::new();
-                    let mut cur = dst;
-                    while let Some((_, _, Some((prev, edge)))) = best.get(&cur).copied() {
-                        edges.push(edge);
-                        nodes.push(prev);
-                        cur = prev;
-                    }
-                    nodes.reverse();
-                    edges.reverse();
                     result.nodes = nodes;
                     result.edges = edges;
                     break;
@@ -811,49 +875,57 @@ impl<'a> QueryEngine<'a> {
                     }
                     let step = match weight {
                         PathWeight::Hops => 1.0,
-                        PathWeight::Metric { metric, agg } => match metric_cache.get(&rel_id) {
-                            Some(Some(v)) => *v,
-                            Some(None) => 1.0,
-                            None => {
-                                let owner = Owner::Relation(crate::model::RelationId(rel_id));
-                                let v = self
-                                    .metrics
-                                    .find_series(owner, metric)
-                                    .and_then(|sid| {
-                                        self.metrics
-                                            .aggregate(sid, window.0, window.1)
-                                            .ok()
-                                            .flatten()
-                                    })
-                                    .map(|a| agg.apply(&a))
-                                    .map(|v| v.max(0.0));
-                                metric_cache.insert(rel_id, v);
-                                v.unwrap_or(1.0)
-                            }
-                        },
+                        PathWeight::Metric { metric, agg } => *metric_cache
+                            .entry(rel_id)
+                            .or_insert_with(|| self.metric_weight(rel_id, metric, *agg, window)),
                     };
                     let next = if rec.src.0 == node {
                         rec.dst.0
                     } else {
                         rec.src.0
                     };
+                    let next_hops = hops + 1;
                     let new_cost = cost + step;
-                    let better = match best.get(&next) {
-                        Some((c, h, _)) => new_cost < *c || (new_cost == *c && hops + 1 < *h),
+                    let next_state = (next, next_hops);
+                    let better = match best.get(&next_state) {
+                        Some((known, _)) => new_cost < *known,
                         None => true,
                     };
                     if better {
-                        best.insert(next, (new_cost, hops + 1, Some((node, rel_id))));
+                        best.insert(next_state, (new_cost, Some((state, rel_id))));
                         heap.push(Entry {
                             cost: new_cost,
                             node: next,
-                            hops: hops + 1,
+                            hops: next_hops,
                         });
                     }
                 }
             }
         });
         Ok(result)
+    }
+}
+
+/// Validates a query window for metric aggregation.
+///
+/// A provided window must be half-open and non-empty. `required` is true when
+/// the query's metric semantics would otherwise silently degrade (metric PATH
+/// weight or a TRAVERSE metric predicate); omitting it then returns an error
+/// instead of using an empty `[at, at)` window.
+fn metric_window(
+    window: Option<(Tick, Tick)>,
+    required: bool,
+    required_by: &str,
+) -> NcResult<Option<(Tick, Tick)>> {
+    match window {
+        Some((from, to)) if from >= to => Err(NcError::Invalid(
+            "window must be non-empty: from < to".into(),
+        )),
+        Some(window) => Ok(Some(window)),
+        None if required => Err(NcError::Invalid(format!(
+            "{required_by} requires a non-empty window"
+        ))),
+        None => Ok(None),
     }
 }
 

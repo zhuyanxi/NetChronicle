@@ -272,7 +272,7 @@ fn resolve_one(db: &nc_core::Database, s: &EntitySelector) -> Result<u64, ApiErr
     path = "/v1/query/traverse",
     tag = "Queries",
     summary = "Traverse the graph as it existed at a given time",
-    description = "Breadth-first traversal supports direction, hop limits, relation filters and optional metric predicates.",
+    description = "Breadth-first traversal supports direction, hop limits, relation filters and optional metric predicates. A metric predicate requires a non-empty window.",
     request_body(
         content = Value,
         content_type = "application/json",
@@ -295,7 +295,14 @@ pub async fn post_traverse(
     let now = st.now_micros();
     let at = crate::api::dto::resolve_opt(&req.at, now)?;
     let window = match &req.window {
-        Some(w) => Some((w.from.resolve(now)?, w.to.resolve(now)?)),
+        Some(w) => {
+            let from = w.from.resolve(now)?;
+            let to = w.to.resolve(now)?;
+            if from >= to {
+                return Err(ApiError::bad_request("window must be non-empty: from < to"));
+            }
+            Some((from, to))
+        }
         None => None,
     };
     let dir = direction(&req.direction)?;
@@ -314,6 +321,11 @@ pub async fn post_traverse(
             value: m.value,
         }),
     };
+    if predicate.is_some() && window.is_none() {
+        return Err(ApiError::bad_request(
+            "metric predicate requires a non-empty window",
+        ));
+    }
 
     let db = st.db.clone();
     let starts = resolve_selectors(&db, &req.start)?;
@@ -353,12 +365,12 @@ pub async fn post_traverse(
     path = "/v1/query/path",
     tag = "Queries",
     summary = "Find a least-cost path between two entities",
-    description = "Path weight can be hop count or an aggregate of a relation metric.",
+    description = "Path weight can be hop count or an aggregate of a relation metric over a non-empty window; max_depth bounds the number of hops. Metric weight treats missing telemetry as cost 1.0 and clamps negative aggregates to 0.0.",
     request_body(
         content = Value,
         content_type = "application/json",
         description = "Source, destination and path options",
-        example = json!({"src":{"kind":"container","key":"docker://api-7d9"},"dst":{"kind":"container","key":"docker://db-1"},"at":"2024-01-15T10:35:00Z","max_depth":8,"direction":"out","rel_types":["calls"],"weight":"metric","metric":"latency_p99","agg":"avg"})
+        example = json!({"src":{"kind":"container","key":"docker://api-7d9"},"dst":{"kind":"container","key":"docker://db-1"},"at":"2024-01-15T10:35:00Z","window":{"from":"2024-01-15T10:30:00Z","to":"2024-01-15T10:40:00Z"},"max_depth":8,"direction":"out","rel_types":["calls"],"weight":"metric","metric":"latency_p99","agg":"avg"})
     ),
     responses(
         (status = 200, description = "Cheapest path or found=false", body = Value),
@@ -373,7 +385,14 @@ pub async fn post_path(
     let now = st.now_micros();
     let at = crate::api::dto::resolve_opt(&req.at, now)?;
     let window = match &req.window {
-        Some(w) => Some((w.from.resolve(now)?, w.to.resolve(now)?)),
+        Some(w) => {
+            let from = w.from.resolve(now)?;
+            let to = w.to.resolve(now)?;
+            if from >= to {
+                return Err(ApiError::bad_request("window must be non-empty: from < to"));
+            }
+            Some((from, to))
+        }
         None => None,
     };
     let dir = direction(&req.direction)?;
@@ -388,6 +407,11 @@ pub async fn post_path(
                 .metric
                 .clone()
                 .ok_or_else(|| ApiError::bad_request("weight=metric requires metric"))?;
+            if window.is_none() {
+                return Err(ApiError::bad_request(
+                    "weight=metric requires a non-empty window",
+                ));
+            }
             PathWeight::Metric {
                 metric,
                 agg: agg(&req.agg, AggKind::Avg)?,

@@ -2,8 +2,10 @@
 //!
 //! Supports hop-count weighting (`weight=hops`) and metric weighting
 //! (`weight=metric`, with a metric, aggregation and non-empty window). The page
-//! validates its inputs, detects the known NC-009 hops/route disagreement, and
-//! renders the resolved route as a graph plus a step-by-step table.
+//! validates its inputs and renders the resolved route as a graph plus a
+//! step-by-step table. The backend guarantees that `hops`, `cost`, `nodes` and
+//! `edges` describe the same route (`hops == edges.len()` and
+//! `nodes.len() == hops + 1`), so the summary and step table always agree.
 
 use std::collections::HashMap;
 
@@ -109,7 +111,6 @@ struct PathPrepared {
     weight_label: String,
     cost_note: String,
     constraints: String,
-    nc009: bool,
     snapshot_error: Option<String>,
     as_of_href: String,
     traverse_href: String,
@@ -297,7 +298,7 @@ fn parse_params(query: &PathQuery, now: i64) -> (PathParams, Option<String>) {
         }
         if window.is_none() && wfrom_raw.is_empty() && wto_raw.is_empty() {
             set_error(
-                "weight = metric requires a non-empty window: set Window from and Window to with from earlier than to. Without samples every edge costs 1.0."
+                "weight = metric requires a non-empty window: set Window from and Window to with from earlier than to."
                     .to_string(),
             );
         }
@@ -479,16 +480,13 @@ fn prepare_path(data: &PathLoaded, params: &PathParams) -> PathPrepared {
     let cost_note = if metric_mode {
         match params.window {
             Some((from, to)) => format!(
-                "Metric-weighted: cost is the sum of per-edge {} ({}) over the window [{}, {}); an edge with no samples in the window costs 1.0 (missing telemetry).",
+                "Metric-weighted: cost is the sum of per-edge {} ({}) over the window [{}, {}); an edge with no samples in the window or no series costs 1.0 (missing telemetry), and negative aggregates clamp to 0.0.",
                 params.metric_input,
                 params.agg_input,
                 format_ts(from),
                 format_ts(to)
             ),
-            None => {
-                "Metric-weighted: a metric window is required; without one every edge costs 1.0."
-                    .to_string()
-            }
+            None => "Metric-weighted: a non-empty metric window is required.".to_string(),
         }
     } else {
         "Hop-weighted: cost equals the number of edges (each edge costs 1.0).".to_string()
@@ -556,7 +554,6 @@ fn prepare_path(data: &PathLoaded, params: &PathParams) -> PathPrepared {
         }
     }
 
-    let nc009 = response.found && response.hops as usize != response.edges.len();
     let snapshot_error = data
         .snapshot_error
         .as_ref()
@@ -804,7 +801,6 @@ fn prepare_path(data: &PathLoaded, params: &PathParams) -> PathPrepared {
         weight_label,
         cost_note,
         constraints,
-        nc009,
         snapshot_error,
         as_of_href,
         traverse_href,
@@ -973,7 +969,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <option value="hops" selected=(params.weight == "hops")>"hops — fewest edges"</option>
                             <option value="metric" selected=(params.weight == "metric")>"metric — lowest aggregated edge metric"</option>
                         </select>
-                        <span class="field-hint">"Metric weighting needs a metric name and a window; edges without samples cost 1.0."</span>
+                        <span class="field-hint">"Metric weighting needs a metric name and a non-empty window; edges without samples cost 1.0 and negative aggregates clamp to 0.0."</span>
                     </div>
                 </div>
 
@@ -1036,7 +1032,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <span class="field-hint">"Exclusive end; must be later than window from."</span>
                         </div>
                     </div>
-                    <p class="form-note">"Metric weight requires a metric name and a non-empty window. Without a window the engine charges 1.0 per edge, which silently degrades to hop count; edges with no samples in the window are also charged 1.0."</p>
+                    <p class="form-note">"Metric weight requires a metric name and a non-empty window (both are validated here and by the backend). Edges with no samples in the window or no series at all are charged 1.0; negative aggregates clamp to 0.0."</p>
                 </fieldset>
 
                 <div class="form-actions">
@@ -1081,9 +1077,6 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <span class="badge badge-lime">(format!("AS OF {}", prep.as_of_label))</span>
                             if let Some(tx) = prep.tx {
                                 <span class="badge badge-info">(format!("tx {tx}"))</span>
-                            }
-                            if prep.nc009 {
-                                <span class="badge badge-warn">"hops vs route length disagree"</span>
                             }
                         </div>
                         <div class="row wrap">
@@ -1138,22 +1131,6 @@ async fn page(cx: &Cx) -> Result<impl View> {
                     </div>
 
                     <p class="form-note">(prep.cost_note.as_str())</p>
-
-                    if prep.nc009 {
-                        <div class="alert alert-warn" role="alert">
-                            (icon(Icon::Alert))
-                            <div class="alert-body">
-                                <p class="alert-title">"hops vs route length disagree; route is approximate (known metric-weighted path issue)"</p>
-                                <p>
-                                    "The engine reported "
-                                    (prep.hops)
-                                    " hop(s) but returned "
-                                    (prep.route_edges)
-                                    " edge(s) in the route. This is the known NC-009 defect: when max_depth binds during metric-weighted search, the summary can describe the optimal route while the nodes and edges describe a different chain. The step table below renders the returned route; treat the summary as approximate and derive displayed hop count from the route edges."
-                                </p>
-                            </div>
-                        </div>
-                    }
 
                     if let Some(message) = &prep.snapshot_error {
                         <div class="alert alert-warn" role="status">
@@ -1266,7 +1243,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <ul class="small">
                                 <li>"An endpoint may not be live at this instant (deleted, not created yet, or hidden by the belief commit tx)."</li>
                                 <li>"Direction, relation types or max_depth may exclude the only route. The current constraints are: "(prep.constraints.as_str())</li>
-                                <li>"For weight = metric, the window must be set and contain samples; missing samples cost 1.0, so they do not block a route, but without a window every edge costs 1.0 and the result matches hop weighting."</li>
+                                <li>"For weight = metric, a non-empty window is required; missing samples or a missing series cost 1.0 so they do not block a route, and negative aggregates clamp to 0.0."</li>
                             </ul>
                             <div class="empty-actions">
                                 <a class="btn" href=(prep.as_of_href.as_str())>

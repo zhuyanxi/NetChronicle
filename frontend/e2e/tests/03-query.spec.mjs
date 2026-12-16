@@ -149,7 +149,8 @@ test.describe("path finder", () => {
     await expect(cell("Route edges")).toContainText("2");
     await expect(cell("Weight")).toContainText("metric latency_p99");
     await expect(page.locator(".form-note").filter({ hasText: "Metric-weighted" })).toContainText("latency_p99");
-    // No NC-009 warning for this consistent route.
+    // The backend guarantees hops/nodes/edges describe one route; the old
+    // inconsistency warning no longer exists.
     await expect(page.locator(".badge-warn").filter({ hasText: "hops vs route length disagree" })).toHaveCount(0);
 
     const svg = page.locator("svg.graph-svg");
@@ -223,6 +224,17 @@ test.describe("path finder", () => {
     );
     expect(noMetric.status()).toBe(400);
     await expect(page.locator(".alert-warn")).toContainText("weight = metric requires a metric name");
+
+    const noWindow = await page.goto(
+      `/path?${q({
+        src: "container:docker://api-7d9",
+        dst: "container:docker://db-1",
+        weight: "metric",
+        metric: "latency_p99",
+      })}`,
+    );
+    expect(noWindow.status()).toBe(400);
+    await expect(page.locator(".alert-warn")).toContainText("weight = metric requires a non-empty window");
   });
 
   test("the failover route at K17 goes through api-8c1", async ({ page }) => {

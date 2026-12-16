@@ -100,13 +100,13 @@ const ENDPOINTS: [Endpoint; 17] = [
     Endpoint {
         method: "POST",
         path: "/v1/query/traverse",
-        purpose: "Breadth-first traversal with optional metric predicate",
+        purpose: "Breadth-first traversal with optional metric predicate (requires a non-empty window)",
         shortcut: Some(("/traverse", "Traverse")),
     },
     Endpoint {
         method: "POST",
         path: "/v1/query/path",
-        purpose: "Cheapest path by hops or aggregated metric weight",
+        purpose: "Cheapest path by hops or aggregated metric weight (metric weight requires a non-empty window)",
         shortcut: Some(("/path", "Path finder")),
     },
     Endpoint {
@@ -403,9 +403,9 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         <div class="card-head">
                             <div class="card-head-text">
                                 <h2 class="card-title" id="api-design-notes-title">"Design notes and known caveats"</h2>
-                                <p class="card-desc">"Operational semantics the console compensates for, including the NC-009, NC-010 and NC-011 mitigations."</p>
+                                <p class="card-desc">"Operational semantics and known caveats, including the NC-010 and NC-011 mitigations."</p>
                             </div>
-                            <span class="badge badge-warn">"NC-009 · NC-010 · NC-011"</span>
+                            <span class="badge badge-warn">"NC-010 · NC-011"</span>
                         </div>
                         <div class="card-body">
                             <dl class="kv">
@@ -421,8 +421,8 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 <dd>"GET /v1/changes reads an in-memory ring that resets on backend restart and excludes metric ingestion. Reconcile next_since with health.commit_seq; an empty ring while commit_seq > 0 means resync from AS OF and entity history."</dd>
                                 <dt>"Writes and metrics"</dt>
                                 <dd>"Entity and relation writes are not idempotent (retries append versions) and upserts replace the whole props map; props must be flat scalars. Metric ACK means buffered, not durable until metrics.flush or graceful shutdown; unknown relation identities are skipped and counted in skipped_unknown_relations."</dd>
-                                <dt>"NC-009"</dt>
-                                <dd>"A metric-weighted path with a binding max_depth can return hops/cost inconsistent with nodes/edges. The path finder compares hops with edges.length and flags mismatches; avoid binding max_depth in metric mode."</dd>
+                                <dt>"Metric windows"</dt>
+                                <dd>"POST /v1/query/path with weight=metric and POST /v1/query/traverse with a metric predicate require a non-empty window (from < to); missing windows are rejected with 400 rather than falling back to hop weighting. Metric PATH treats missing samples or an absent series as cost 1.0 and clamps negative aggregates to 0.0, and always reports hops == edges.length with nodes.length == hops + 1. In TRAVERSE, edges without samples never pass the predicate."</dd>
                                 <dt>"NC-010"</dt>
                                 <dd>"DURING can return an edge whose endpoints are dead throughout the window (010a), and same-valid_from corrections leave zero-length stale versions (010b). The graph and history views cross-check endpoint presence and hide or mark zero-length versions; compare DURING with AS OF at the window end or use history for authoritative state."</dd>
                                 <dt>"NC-011"</dt>

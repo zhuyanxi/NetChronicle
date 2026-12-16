@@ -417,6 +417,321 @@ fn path_finds_shortest_route() {
     assert_eq!(r.hops, 2);
     assert_eq!(r.nodes.len(), 3);
     assert_eq!(r.edges.len(), 2);
+    assert_eq!(r.cost, 2.0);
+    assert_eq!(r.hops, r.edges.len());
+    assert_eq!(r.nodes.len(), r.hops + 1);
+    assert_eq!(r.nodes.first(), Some(&a.0));
+    assert_eq!(r.nodes.last(), Some(&d.0));
+}
+
+#[test]
+fn metric_path_respects_max_depth_with_consistent_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cat) = open(tmp.path());
+    let keys = ["S", "A", "B", "X", "D"];
+    let entities: Vec<EntityEvent> = keys
+        .iter()
+        .map(|key| ent("container", key, 1_000, &[]))
+        .collect();
+    db.ingest_graph(
+        &entities,
+        &[
+            rel("S", "A", "e", 1_000, &[]),
+            rel("A", "B", "e", 1_000, &[]),
+            rel("B", "X", "e", 1_000, &[]),
+            rel("S", "X", "e", 1_000, &[]),
+            rel("X", "D", "e", 1_000, &[]),
+        ],
+    )
+    .unwrap();
+    let eid = |key: &str| {
+        db.graph()
+            .entity_id(&EntityRef::new("container", key))
+            .unwrap()
+            .0
+    };
+    let rid = |src: &str, dst: &str| {
+        db.graph()
+            .relation_id(
+                db.graph()
+                    .entity_id(&EntityRef::new("container", src))
+                    .unwrap(),
+                db.graph()
+                    .entity_id(&EntityRef::new("container", dst))
+                    .unwrap(),
+                "e",
+            )
+            .unwrap()
+            .0
+    };
+    let ids: HashMap<&str, u64> = keys.iter().map(|key| (*key, eid(key))).collect();
+    let edges = [
+        ("S", "A", 1.0),
+        ("A", "B", 1.0),
+        ("B", "X", 1.0),
+        ("S", "X", 10.0),
+        ("X", "D", 1.0),
+    ];
+    let samples: Vec<MetricSample> = edges
+        .iter()
+        .map(|(src, dst, value)| MetricSample {
+            owner: Owner::Relation(nc_core::RelationId(rid(src, dst))),
+            metric: "w".into(),
+            ts: 1_000,
+            value: *value,
+        })
+        .collect();
+    db.ingest_metrics(&samples).unwrap();
+
+    let engine = db.query();
+    let weight = PathWeight::Metric {
+        metric: "w".into(),
+        agg: AggKind::Avg,
+    };
+    let ctx = TimeContext {
+        at: Some(5_000),
+        window: Some((0, 10_000)),
+        tx: None,
+    };
+    let bounded = engine
+        .path(ids["S"], ids["D"], ctx, 3, Direction::Out, &[], &weight)
+        .unwrap();
+    assert!(bounded.found);
+    assert_eq!(bounded.hops, 2);
+    assert_eq!(bounded.cost, 11.0);
+    assert_eq!(
+        bounded.nodes,
+        vec![ids["S"], ids["X"], ids["D"]],
+        "the depth-limited route must be S->X->D"
+    );
+    assert_eq!(bounded.edges, vec![rid("S", "X"), rid("X", "D")]);
+    assert_eq!(bounded.hops, bounded.edges.len());
+    assert_eq!(bounded.nodes.len(), bounded.hops + 1);
+
+    // Without the binding depth limit the cheaper 4-hop chain wins.
+    let wider = engine
+        .path(ids["S"], ids["D"], ctx, 5, Direction::Out, &[], &weight)
+        .unwrap();
+    assert!(wider.found);
+    assert_eq!(wider.hops, 4);
+    assert_eq!(wider.cost, 4.0);
+    assert_eq!(
+        wider.nodes,
+        vec![ids["S"], ids["A"], ids["B"], ids["X"], ids["D"]]
+    );
+    assert_eq!(
+        wider.edges,
+        vec![rid("S", "A"), rid("A", "B"), rid("B", "X"), rid("X", "D")]
+    );
+    assert_eq!(wider.hops, wider.edges.len());
+    assert_eq!(wider.nodes.len(), wider.hops + 1);
+}
+
+#[test]
+fn metric_path_missing_samples_cost_one_and_negative_weights_clamp_to_zero() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cat) = open(tmp.path());
+    db.ingest_graph(
+        &[
+            ent("container", "S", 1_000, &[]),
+            ent("container", "A", 1_000, &[]),
+            ent("container", "B", 1_000, &[]),
+            ent("container", "C", 1_000, &[]),
+        ],
+        &[
+            rel("S", "A", "e", 1_000, &[]),
+            rel("A", "B", "e", 1_000, &[]),
+            rel("S", "C", "e", 1_000, &[]),
+            rel("C", "B", "e", 1_000, &[]),
+            rel("S", "B", "e", 1_000, &[]),
+        ],
+    )
+    .unwrap();
+    let eid = |key: &str| {
+        db.graph()
+            .entity_id(&EntityRef::new("container", key))
+            .unwrap()
+            .0
+    };
+    let rid = |src: &str, dst: &str| {
+        db.graph()
+            .relation_id(
+                db.graph()
+                    .entity_id(&EntityRef::new("container", src))
+                    .unwrap(),
+                db.graph()
+                    .entity_id(&EntityRef::new("container", dst))
+                    .unwrap(),
+                "e",
+            )
+            .unwrap()
+            .0
+    };
+    db.ingest_metrics(&[
+        // Negative aggregate: clamped to 0.0.
+        MetricSample {
+            owner: Owner::Relation(nc_core::RelationId(rid("S", "A"))),
+            metric: "w".into(),
+            ts: 1_000,
+            value: -5.0,
+        },
+        // Series with no samples inside the query window [0, 10_000): cost 1.0.
+        MetricSample {
+            owner: Owner::Relation(nc_core::RelationId(rid("A", "B"))),
+            metric: "w".into(),
+            ts: 50_000,
+            value: 7.0,
+        },
+        MetricSample {
+            owner: Owner::Relation(nc_core::RelationId(rid("S", "C"))),
+            metric: "w".into(),
+            ts: 1_000,
+            value: 2.0,
+        },
+        MetricSample {
+            owner: Owner::Relation(nc_core::RelationId(rid("S", "B"))),
+            metric: "w".into(),
+            ts: 1_000,
+            value: 10.0,
+        },
+    ])
+    .unwrap();
+
+    let engine = db.query();
+    let weight = PathWeight::Metric {
+        metric: "w".into(),
+        agg: AggKind::Avg,
+    };
+    let ctx = TimeContext {
+        at: Some(5_000),
+        window: Some((0, 10_000)),
+        tx: None,
+    };
+    let r = engine
+        .path(eid("S"), eid("B"), ctx, 5, Direction::Out, &[], &weight)
+        .unwrap();
+    assert!(r.found);
+    assert_eq!(r.hops, 2);
+    // S->A costs max(-5, 0) = 0; A->B has no samples in the window so costs 1;
+    // C->B has no series at all so S->C->B costs 2 + 1 = 3; direct costs 10.
+    assert_eq!(r.cost, 1.0);
+    assert_eq!(r.nodes, vec![eid("S"), eid("A"), eid("B")]);
+    assert_eq!(r.edges, vec![rid("S", "A"), rid("A", "B")]);
+    assert_eq!(r.hops, r.edges.len());
+    assert_eq!(r.nodes.len(), r.hops + 1);
+}
+
+#[test]
+fn metric_queries_require_a_non_empty_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cat) = open(tmp.path());
+    db.ingest_graph(
+        &[
+            ent("container", "a", 1_000, &[]),
+            ent("container", "b", 1_000, &[]),
+        ],
+        &[rel("a", "b", "calls", 1_000, &[])],
+    )
+    .unwrap();
+    let a = db
+        .graph()
+        .entity_id(&EntityRef::new("container", "a"))
+        .unwrap();
+    let b = db
+        .graph()
+        .entity_id(&EntityRef::new("container", "b"))
+        .unwrap();
+    let engine = db.query();
+    let weight = PathWeight::Metric {
+        metric: "w".into(),
+        agg: AggKind::Avg,
+    };
+
+    let err = engine
+        .path(
+            a.0,
+            b.0,
+            TimeContext::at(1_500),
+            3,
+            Direction::Out,
+            &[],
+            &weight,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("weight=metric requires a non-empty window"),
+        "{err}"
+    );
+    let empty = TimeContext {
+        at: Some(1_500),
+        window: Some((1_000, 1_000)),
+        tx: None,
+    };
+    let err = engine
+        .path(a.0, b.0, empty, 3, Direction::Out, &[], &weight)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("window must be non-empty"),
+        "{err}"
+    );
+
+    let pred = MetricPredicate {
+        metric: "w".into(),
+        agg: AggKind::Avg,
+        op: CmpOp::Gte,
+        value: 0.0,
+    };
+    let err = engine
+        .traverse(
+            &[a.0],
+            TimeContext::at(1_500),
+            2,
+            Direction::Out,
+            &[],
+            Some(&pred),
+            100,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("metric predicate requires a non-empty window"),
+        "{err}"
+    );
+    let err = engine
+        .traverse(&[a.0], empty, 2, Direction::Out, &[], Some(&pred), 100)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("window must be non-empty"),
+        "{err}"
+    );
+
+    // Hop-weighted paths and non-metric traversals still work without a window.
+    let hops = engine
+        .path(
+            a.0,
+            b.0,
+            TimeContext::at(1_500),
+            3,
+            Direction::Out,
+            &[],
+            &PathWeight::Hops,
+        )
+        .unwrap();
+    assert!(hops.found);
+    assert_eq!(hops.hops, 1);
+    let walked = engine
+        .traverse(
+            &[a.0],
+            TimeContext::at(1_500),
+            2,
+            Direction::Out,
+            &[],
+            None,
+            100,
+        )
+        .unwrap();
+    assert_eq!(walked.nodes.len(), 2);
 }
 
 #[test]

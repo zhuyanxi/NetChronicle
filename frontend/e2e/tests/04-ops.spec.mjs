@@ -277,9 +277,9 @@ test.describe("API reference", () => {
     await expect(page.locator("main")).toContainText("Bitemporal");
     await expect(page.locator("main")).toContainText("half_open");
     await expect(page.locator("main")).toContainText("Design notes and known caveats");
-    await expect(page.locator("main")).toContainText("NC-009");
     await expect(page.locator("main")).toContainText("NC-010");
     await expect(page.locator("main")).toContainText("NC-011");
+    await expect(page.locator("main")).toContainText("Metric windows");
     await expect(page.locator("main")).toContainText("retention.gc");
     await expect(page.locator("main")).toContainText("NC_RETENTION_DAYS=0");
 

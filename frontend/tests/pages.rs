@@ -151,7 +151,7 @@ async fn traverse_validates_inputs_but_still_renders_the_form() {
             .all(|path| path != "/v1/query/traverse")
     );
 
-    // Inverted metric window is rejected locally (the backend would not).
+    // Inverted metric window is rejected locally (the backend validates it too).
     let uri = format!(
         "/traverse?start={}&at={}&wfrom={}&wto={}&metric=rps&value=180",
         enc("container:docker://api-7d9"),
@@ -251,6 +251,10 @@ async fn path_metric_weight_scenario_p2_renders_route_and_steps() {
     assert!(path_request.body.contains("\"metric\":\"latency_p99\""));
     assert!(path_request.body.contains("2024-01-15T10:30:00Z"));
     assert!(path_request.body.contains("2024-01-15T10:35:00Z"));
+    assert!(
+        !response.body.contains("NC-009") && !response.body.contains("hops vs route length"),
+        "the fixed PATH must not show the old NC-009 warning"
+    );
 }
 
 #[tokio::test]
@@ -301,16 +305,43 @@ async fn path_not_found_renders_empty_state_and_validation_errors_render_400() {
     let response = app.get(&uri).await;
     assert_eq!(response.status, StatusCode::BAD_REQUEST);
     assert_contains(&response.body, &["Metric window must be non-empty"]);
+
+    // Metric weight without a window is rejected locally and never reaches the
+    // backend (which also answers 400 for a missing window).
+    let before = app
+        .backend
+        .paths()
+        .iter()
+        .filter(|path| *path == "/v1/query/path")
+        .count();
+    let uri = format!(
+        "/path?src={}&dst={}&weight=metric&metric=latency_p99",
+        enc("container:docker://api-7d9"),
+        enc("container:docker://db-1")
+    );
+    let response = app.get(&uri).await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_contains(
+        &response.body,
+        &["weight = metric requires a non-empty window"],
+    );
+    let after = app
+        .backend
+        .paths()
+        .iter()
+        .filter(|path| *path == "/v1/query/path")
+        .count();
+    assert_eq!(after, before, "local validation must not call the backend");
 }
 
 #[tokio::test]
-async fn path_flags_the_nc009_hops_vs_route_length_disagreement() {
+async fn path_mirrors_backend_metric_window_rejection() {
     let app = TestApp::with_handler(|request| {
         if request.path == "/v1/query/path" {
-            // hops/cost describe a 2-hop route while nodes/edges describe a
-            // 5-node, 4-edge route (the NC-009 shape).
-            return MockResponse::ok(
-                r#"{"as_of":1705314750000000,"tx":null,"found":true,"hops":2,"cost":11.0,"nodes":[1,2,3,4,5],"edges":[1,2,3,5]}"#,
+            return MockResponse::error(
+                400,
+                "invalid_argument",
+                "window must be non-empty: from < to",
             );
         }
         canonical_handler(request)
@@ -324,15 +355,18 @@ async fn path_flags_the_nc009_hops_vs_route_length_disagreement() {
         enc(K10)
     );
     let response = app.get(&uri).await;
-    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
     assert_contains(
         &response.body,
         &[
-            "hops vs route length disagree",
-            "known metric-weighted path issue",
-            "NC-009",
-            "4 edge(s) in the route",
+            "The backend rejected the request",
+            "window must be non-empty",
+            "Retry",
         ],
+    );
+    assert!(
+        !response.body.contains("NC-009") && !response.body.contains("hops vs route length"),
+        "the old NC-009 warning must not be rendered for backend errors"
     );
 }
 
@@ -1147,9 +1181,10 @@ async fn api_page_renders_capabilities_endpoints_and_caveats() {
             "/v1/query/path",
             "Endpoint reference",
             "Design notes and known caveats",
-            "NC-009",
             "NC-010",
             "NC-011",
+            "Metric windows",
+            "hops == edges.length",
             "retention.gc",
             "No CORS",
             "Single writer",

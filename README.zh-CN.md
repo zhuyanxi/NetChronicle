@@ -149,11 +149,13 @@ curl -X POST localhost:8080/v1/query/traverse -H 'content-type: application/json
   "metric": { "name": "rps", "agg": "avg", "op": ">=", "value": 100 }
 }'
 
-# PATH（按测得的延迟加权，而不是按跳数加权）
+# PATH（按测得的延迟加权，而不是按跳数加权；metric 权重需要窗口）
 curl -X POST localhost:8080/v1/query/path -H 'content-type: application/json' -d '{
   "src": { "kind": "container", "key": "docker://api-7d9" },
   "dst": { "kind": "container", "key": "docker://db-1" },
   "at": "2024-01-15T10:35:00Z",
+  "window": { "from": "2024-01-15T10:30:00Z", "to": "2024-01-15T10:40:00Z" },
+  "max_depth": 8,
   "weight": "metric", "metric": "latency_p99", "agg": "avg"
 }'
 
@@ -162,6 +164,11 @@ curl 'localhost:8080/v1/relations/7/metrics?name=rps&from=0&to=1800000000000000&
 ```
 
 所有时间戳均为 **自 Unix 纪元以来的微秒数**；为方便使用，所有支持时间戳的地方也都接受 RFC 3339 字符串和 `now`。完整参考见 [docs/api.md](docs/api.md)。
+
+`weight=metric` 的 `PATH` 与带 metric 谓词的 `TRAVERSE` 都要求非空 `window`（`from < to`）；
+缺失或倒置窗口会返回 400，不会静默退化为按跳数加权。`PATH` 中无样本或无 series 的边按 1.0
+计费，负聚合值钳制为 0.0；返回的 `cost`、`hops`、`nodes`、`edges` 始终描述同一条路径
+（`hops == edges.length`、`nodes.length == hops + 1`），`max_depth` 是跳数上限。
 
 ---
 

@@ -169,11 +169,13 @@ curl -X POST localhost:8080/v1/query/traverse -H 'content-type: application/json
   "metric": { "name": "rps", "agg": "avg", "op": ">=", "value": 100 }
 }'
 
-# PATH, weighted by measured latency instead of hop count
+# PATH, weighted by measured latency instead of hop count (metric weight needs a window)
 curl -X POST localhost:8080/v1/query/path -H 'content-type: application/json' -d '{
   "src": { "kind": "container", "key": "docker://api-7d9" },
   "dst": { "kind": "container", "key": "docker://db-1" },
   "at": "2024-01-15T10:35:00Z",
+  "window": { "from": "2024-01-15T10:30:00Z", "to": "2024-01-15T10:40:00Z" },
+  "max_depth": 8,
   "weight": "metric", "metric": "latency_p99", "agg": "avg"
 }'
 
@@ -183,6 +185,13 @@ curl 'localhost:8080/v1/relations/7/metrics?name=rps&from=0&to=1800000000000000&
 
 All timestamps are **microseconds since the Unix epoch**; RFC 3339 strings and `now` are
 accepted everywhere for convenience. Full reference: [docs/api.md](docs/api.md).
+
+`PATH` with `weight=metric` and `TRAVERSE` with a metric predicate require a non-empty
+`window` (`from < to`); a missing or inverted window is a 400 and never silently degrades to
+hop weighting. In `PATH`, an edge with no samples or no series costs 1.0 and negative
+aggregates clamp to 0.0; the returned `cost`, `hops`, `nodes` and `edges` always describe one
+route (`hops == edges.length`, `nodes.length == hops + 1`), and `max_depth` bounds the number
+of hops.
 
 ---
 

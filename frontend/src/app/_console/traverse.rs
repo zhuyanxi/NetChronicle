@@ -1,5 +1,7 @@
 //! `/traverse` — temporal breadth-first traversal with an optional metric
-//! predicate.
+//! predicate. A metric predicate requires a non-empty aggregation window; this
+//! page defaults the window to the last hour and validates that `from < to`
+//! before calling the backend (which also rejects missing or empty windows).
 //!
 //! Everything is driven by query parameters so a traversal is shareable and
 //! reloadable. The page validates its own inputs (a friendly 400 instead of a
@@ -1052,7 +1054,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <span class="field-hint">"Required when a metric name is set. Edges with no samples in the window never pass."</span>
                         </div>
                     </div>
-                    <p class="form-note">"Edges are followed only when the edge is live at the valid instant and its aggregate over the window passes. The window defaults to the last hour; for historical data set both window bounds explicitly."</p>
+                    <p class="form-note">"Edges are followed only when the edge is live at the valid instant and its aggregate over the window passes. A metric predicate requires a non-empty window (the backend rejects missing or inverted windows). This form defaults the window to the last hour; for historical data set both window bounds explicitly."</p>
                 </fieldset>
 
                 <div class="form-actions">
@@ -1084,7 +1086,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             "Enter a start selector (kind:key) above to walk the graph. The walk reads the graph as it was at the valid instant and follows live edges according to direction, depth, relation types and the optional metric predicate over its window."
                         </p>
                         <p class="empty-body">
-                            "Without a metric name every live edge matching the filters is followed. With a metric name the window is required for samples to match (the default is the last hour)."
+                            "Without a metric name every live edge matching the filters is followed. With a metric name a non-empty window is required for samples to match; this form defaults it to the last hour."
                         </p>
                         <div class="empty-actions">
                             <a class="btn" href="/graph">

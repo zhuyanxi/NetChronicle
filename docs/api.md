@@ -322,17 +322,22 @@ satisfy a predicate over a window.
 | field | default | meaning |
 |-------|---------|---------|
 | `start` | required | one or more selectors |
-| `at` | now | the valid instant the walk uses |
-| `window` | `[at, at)` | window the metric predicate aggregates over |
+| `at` | now | the valid instant the walk uses (set it explicitly for historical data) |
+| `window` | none | aggregation window `[from, to)`; required and non-empty (`from < to`) when `metric` is set; a provided window is validated even without `metric` |
 | `tx` | latest | transaction time |
-| `max_depth` | 3 | hop bound |
+| `max_depth` | 3 | hop bound (`0` returns only the start vertices; `u8`) |
 | `direction` | `out` | `out`, `in` or `both` |
 | `rel_types` | all | relation types to follow |
-| `metric` | none | a hop is only taken if the edge's aggregate passes |
+| `metric` | none | a hop is only taken if the edge's aggregate over `window` passes |
 | `limit` | 1000 | result cap |
 
 Aggregations: `avg`, `sum`, `max`, `min`, `count`, `p99`.
 Operators: `&gt;`, `&gt;=`, `&lt;`, `&lt;=` (also `gt`, `gte`, `lt`, `lte`).
+
+When `metric` is set, a missing `window` or an empty/inverted window (`from >= to`) is
+`400 invalid_argument`; the engine no longer falls back to the empty `[at, at)` window (which
+would silently leave only the start vertices in the result). Edges with no samples in the
+window never satisfy the predicate. The response's `as_of` is the resolved `at` value.
 
 ```json
 {
@@ -350,13 +355,16 @@ Operators: `&gt;`, `&gt;=`, `&lt;`, `&lt;=` (also `gt`, `gte`, `lt`, `lte`).
 
 ### `POST /v1/query/path`
 
-Cheapest route between two vertices under a temporal constraint.
+Cheapest route between two vertices under a temporal constraint. `max_depth` is a hop bound:
+only routes with at most that many edges are considered.
 
 ```json
 {
   "src": { "kind": "container", "key": "a" },
   "dst": { "kind": "container", "key": "d" },
   "at": "2024-01-15T10:35:00Z",
+  "window": { "from": "2024-01-15T10:30:00Z", "to": "2024-01-15T10:40:00Z" },
+  "tx": null,
   "max_depth": 8,
   "direction": "out",
   "rel_types": ["calls"],
@@ -368,8 +376,15 @@ Cheapest route between two vertices under a temporal constraint.
 
 | field | default | meaning |
 |-------|---------|---------|
+| `src`, `dst` | required | source and destination entity selectors |
 | `weight` | `hops` | `hops` or `metric` (Dijkstra over the aggregated metric) |
 | `metric`, `agg` | | required when `weight` is `metric` |
+| `window` | none | metric aggregation window `[from, to)`; required and non-empty (`from < to`) when `weight` is `metric`; any provided window is validated |
+| `max_depth` | 8 | hop bound (`u8`); the search only considers routes with at most this many edges |
+| `at` | now | valid instant the route is evaluated at |
+| `direction` | `out` | `out`, `in` or `both` |
+| `rel_types` | all | relation types to follow |
+| `tx` | latest | transaction-time belief |
 
 ```json
 { "as_of": 1700000000000000, "tx": null,
@@ -377,8 +392,22 @@ Cheapest route between two vertices under a temporal constraint.
   "nodes": [1, 3, 9], "edges": [7, 11] }
 ```
 
-When `weight` is `metric`, an edge with no samples is treated as cost 1.0 so that missing
-telemetry cannot make a path artificially cheap.
+Contract:
+
+* `weight=metric` requires a non-empty `window`; a missing window is `400 invalid_argument`
+  (`weight=metric requires a non-empty window`) and never silently falls back to hop weighting.
+  A provided window with `from >= to` is `400` (`window must be non-empty: from < to`).
+* The search state is `(node, hops)`: a more expensive arrival at a node with fewer hops is kept,
+  so a binding `max_depth` does not discard the only route within the hop budget. Stale heap
+  entries are skipped.
+* Per-edge cost is the aggregated metric over the window. A missing series, no samples in the
+  window, or a non-finite aggregate costs `1.0`; negative aggregates clamp to `0.0`, so path cost
+  is never negative and missing telemetry cannot make a route artificially cheap.
+* `cost`, `hops`, `nodes` and `edges` always describe one actual route: `cost` is the sum of the
+  returned edges' steps, `hops == edges.length`, and `nodes.length == hops + 1`. For
+  `found: false` the response is `hops: 0, cost: 0.0, nodes: [], edges: []`.
+* Equal-cost routes prefer fewer hops; combinations with equal cost and equal hops keep the
+  first discovered predecessor (edge ids follow adjacency order).
 
 ### `GET /v1/entities/{kind}/{key}/history`
 

@@ -6,7 +6,7 @@ Chrome. Commands are reproducible from a clean checkout.
 
 ```bash
 ./scripts/test.sh     # cargo test: 29 unit + 47 integration tests
-./scripts/smoke.sh    # real stack, HTTP smoke: 140/140 checks
+./scripts/smoke.sh    # real stack, HTTP smoke: 145/145 checks
 ./scripts/e2e.sh      # real stack, Playwright: 44/44 tests (00-screenshots … 04-ops)
 ```
 
@@ -16,8 +16,8 @@ Chrome. Commands are reproducible from a clean checkout.
 |---|---|---|---|
 | Rust unit | `cargo test --lib` | **29 passed** | Time/prop/parse helpers, theme redirect safety, graph layout determinism/bounds, chart geometry, canonical seed payloads/timeline/shortcut links |
 | Rust in-process routes | `cargo test --test routes` | **15 passed** | Shell + overview, hashed assets & immutable cache headers, security headers, 404 inside shell, backend-unreachable 502, degraded health, theme cookie lifecycle, AS OF/DURING/DIFF + validation + backend errors |
-| Rust in-process pages | `cargo test --test pages` | **32 passed** | Traverse, path (incl. NC-009), history, metrics (raw/step/404/picker), changes (cursor/NC-011/empty ring), write (all batches, invalid JSON, backend error, seed order, PRG), jobs (async run-now/PRG, sync `--no-workers` success/failure without polling, workers-disabled warning, missing selection), API reference |
-| HTTP smoke | `./scripts/smoke.sh` | **140/140 checks** | Fresh real stack: every page, validation, assets, theme POST, real write persistence, draft preservation, job run flash, backend state |
+| Rust in-process pages | `cargo test --test pages` | **32 passed** | Traverse (incl. metric-window validation), path (metric/hop routes, local window validation, backend window-error mirroring, no stale NC-009 warning), history, metrics (raw/step/404/picker), changes (cursor/NC-011/empty ring), write (all batches, invalid JSON, backend error, seed order, PRG), jobs (async run-now/PRG, sync `--no-workers` success/failure without polling, workers-disabled warning, missing selection), API reference |
+| HTTP smoke | `./scripts/smoke.sh` | **145/145 checks** | Fresh real stack: every page, validation (incl. metric PATH without window), assets, theme POST, real write persistence, draft preservation, job run flash, backend state |
 | Browser E2E | `./scripts/e2e.sh` | **44/44 tests** | Real browser flows across every page, real writes verified through the backend, mobile modal nav, keyboard/labels/tables, graph pan/zoom, chart hover, clipboard copy, screenshots + zero console errors |
 | Formatting | `cargo fmt --check` | **clean** | Standard rustfmt; Topcoat `view!` bodies are preserved as tokens |
 | Compiler | `cargo check --message-format=short` | **0 errors, 0 warnings** | Clean build of lib, binary and tests |
@@ -44,8 +44,11 @@ Notable coverage details:
 
 * **Status mirroring** — backend 400/404/503 and an unreachable backend produce the same HTTP status
   from the console, a styled error panel with the backend code/message, and a `Retry` link.
-* **NC-009** — a synthetic path response with `hops: 2` but 4 route edges must render the warning
-  ("hops vs route length disagree; route is approximate") and the "4 edge(s) in the route" note.
+* **Metric windows** — `/path` with `weight=metric` rejects a missing window locally without
+  calling the backend, rejects an inverted window locally, and mirrors backend 400 window errors
+  with the engine message and `Retry`. `/traverse` rejects an inverted window locally (the backend
+  also answers 400 for missing/empty metric windows). Fixtures assert `hops == edges.length` and
+  `nodes.length == hops + 1`, and the old NC-009 warning/wording is gone from the page and `/api`.
 * **NC-011** — a 2-event page over a 20-event feed triggers the pagination caveat and the
   100000-limit retry link; an empty feed with `commit_seq > 0` triggers the ring-reset warning.
 * **Write studio** — all three batch types round-trip through PRG redirects with structured flash
@@ -68,15 +71,15 @@ fresh data dir, seed, random free ports), sources the generated `env.sh`, runs
 `scripts/smoke_check.py`, and tears the stack down in an EXIT trap. Checks include:
 
 * every page (including guidance states `GET /traverse`, `/path`, `/history`, `/metrics`), headings
-  and key content; 400 validation (bad limit, missing selectors, inverted window, bad timestamp);
-  404 inside the shell; unreachable/validation error panels;
+  and key content; 400 validation (bad limit, missing selectors, inverted window, metric weight
+  without a window, bad timestamp); 404 inside the shell; unreachable/validation error panels;
 * hashed asset URLs served with `Cache-Control: public, max-age=31536000, immutable`; security
   headers on pages; theme POST → cookie → dark markup; theme `next` sanitization;
 * real writes: seed canonical scenario, entity batch persist verified through
   `GET /v1/entities/container/e2e-smoke/history`, invalid JSON draft preservation, job run →
   303 → flash; final health/stats/topology/metrics assertions.
 
-Result of the last run: **140/140 smoke checks passed — SMOKE OK**.
+Result of the last run: **145/145 smoke checks passed — SMOKE OK**.
 
 ## Browser E2E
 
@@ -88,10 +91,10 @@ baseURL from `E2E_BASE_URL`, backend URL from `E2E_BACKEND_URL`). Specs:
 | `00-screenshots.spec.mjs` | 2 | Captures `docs/screenshots/*.png`; fails on any console error, page error or ≥400 response |
 | `01-shell.spec.mjs` | 8 | Overview + seeded stats; every sidebar destination renders one `<h1>`; theme System/Light/Dark + cookie; mobile modal nav (Escape, link navigation, return focus, no horizontal overflow); skip link, labelled controls, table regions/captions/scopes; 404; invalid `limit=0` → 400 + preserved form; backend timestamp 400 |
 | `02-graph.spec.mjs` | 7 | AS OF + metric overlay; DURING; DIFF stats/tone counts; node/edge clicks; zoom/pan/reset; empty result; DURING required-field validation + `aria-invalid` bridge |
-| `03-query.spec.mjs` | 14 | Traverse T2/T1/empty/validation/404; Path P2/P1/P4/failover/validation; history timeline/picker/404; metrics raw chart + hover readout + chips, step buckets, 404 + picker |
-| `04-ops.spec.mjs` | 13 | Change feed cursor paging, NC-011, links, follow state; write studio samples/invalid JSON/entity/relation/metrics writes verified through the backend/seed; jobs Run now for metrics.flush + catalog.persist via PRG; API reference 17 endpoints, single-writer caveat, Swagger/OpenAPI links, clipboard copy |
+| `03-query.spec.mjs` | 14 | Traverse T2/T1/empty/validation/404; Path P2/P1/P4/failover/metric-window validation/no stale inconsistency warning; history timeline/picker/404; metrics raw chart + hover readout + chips, step buckets, 404 + picker |
+| `04-ops.spec.mjs` | 13 | Change feed cursor paging, NC-011, links, follow state; write studio samples/invalid JSON/entity/relation/metrics writes verified through the backend/seed; jobs Run now for metrics.flush + catalog.persist via PRG; API reference 17 endpoints, single-writer and metric-window caveats, Swagger/OpenAPI links, clipboard copy |
 
-Result of the last run: **44 passed (26.5 s)**.
+Result of the last run: **44 passed (23.4 s)**.
 
 Notes:
 

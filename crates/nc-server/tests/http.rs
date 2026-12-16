@@ -554,6 +554,12 @@ async fn traverse_and_path() {
     assert_eq!(v["found"], true);
     assert_eq!(v["hops"], 2);
     assert_eq!(v["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(v["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(v["cost"], 2.0);
+    assert_eq!(
+        v["nodes"].as_array().unwrap().len() as u64,
+        v["hops"].as_u64().unwrap() + 1
+    );
 
     let (s, v) = post(
         &h,
@@ -566,6 +572,249 @@ async fn traverse_and_path() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert_eq!(v["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn metric_queries_require_non_empty_windows() {
+    let (_d, h) = harness();
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "a", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "b", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"a"}, "dst": {"kind":"container","key":"b"},
+              "type": "calls", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+
+    let (s, v) = post(
+        &h,
+        "/v1/query/path",
+        json!({
+            "src": { "kind": "container", "key": "a" },
+            "dst": { "kind": "container", "key": "b" },
+            "at": 1_500,
+            "weight": "metric",
+            "metric": "w",
+            "agg": "avg"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["code"], "invalid_argument");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("weight=metric requires a non-empty window"),
+        "{v}"
+    );
+
+    let (s, v) = post(
+        &h,
+        "/v1/query/path",
+        json!({
+            "src": { "kind": "container", "key": "a" },
+            "dst": { "kind": "container", "key": "b" },
+            "at": 1_500,
+            "window": { "from": 2_000, "to": 2_000 },
+            "weight": "metric",
+            "metric": "w"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("window must be non-empty: from < to"),
+        "{v}"
+    );
+
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({
+            "start": [{ "kind": "container", "key": "a" }],
+            "at": 1_500,
+            "metric": { "name": "w", "agg": "avg", "op": ">=", "value": 1.0 }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("metric predicate requires a non-empty window"),
+        "{v}"
+    );
+
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({
+            "start": [{ "kind": "container", "key": "a" }],
+            "at": 1_500,
+            "window": { "from": 1_500, "to": 1_000 },
+            "metric": { "name": "w", "agg": "avg", "op": ">=", "value": 1.0 }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("window must be non-empty: from < to"),
+        "{v}"
+    );
+
+    // Hop weighting and non-metric traversal keep working without a window.
+    let (s, v) = post(
+        &h,
+        "/v1/query/path",
+        json!({
+            "src": { "kind": "container", "key": "a" },
+            "dst": { "kind": "container", "key": "b" },
+            "at": 1_500
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["found"], true);
+    assert_eq!(v["hops"], 1);
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({
+            "start": [{ "kind": "container", "key": "a" }],
+            "at": 1_500,
+            "max_depth": 2
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["nodes"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn metric_path_costs_missing_samples_as_one_and_traverse_skips_them() {
+    let (_d, h) = harness();
+    let (s, entities) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "s", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "a", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "b", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{entities}");
+    let entity_ids: Vec<u64> = entities["entity_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_u64().unwrap())
+        .collect();
+    let (s, relations) = post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"s"}, "dst": {"kind":"container","key":"a"},
+              "type": "calls", "valid_from": 1_000, "props": {} },
+            { "src": {"kind":"container","key":"a"}, "dst": {"kind":"container","key":"b"},
+              "type": "calls", "valid_from": 1_000, "props": {} },
+            { "src": {"kind":"container","key":"s"}, "dst": {"kind":"container","key":"b"},
+              "type": "calls", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{relations}");
+    let relation_ids: Vec<u64> = relations["relation_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_u64().unwrap())
+        .collect();
+
+    // Only S->A (5.0) and S->B (10.0) have samples; A->B has no samples at all.
+    let samples = json!([
+        { "src": {"kind":"container","key":"s"}, "dst": {"kind":"container","key":"a"},
+          "type": "calls", "ts": 1_000, "metrics": {"w": 5.0} },
+        { "src": {"kind":"container","key":"s"}, "dst": {"kind":"container","key":"b"},
+          "type": "calls", "ts": 1_000, "metrics": {"w": 10.0} }
+    ]);
+    let (s, v) = post(&h, "/v1/metrics", json!({ "samples": samples })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["accepted"], 2);
+
+    let (s, path) = post(
+        &h,
+        "/v1/query/path",
+        json!({
+            "src": { "kind": "container", "key": "s" },
+            "dst": { "kind": "container", "key": "b" },
+            "at": 5_000,
+            "window": { "from": 0, "to": 10_000 },
+            "max_depth": 5,
+            "weight": "metric",
+            "metric": "w",
+            "agg": "avg"
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{path}");
+    assert_eq!(path["found"], true, "{path}");
+    assert_eq!(path["hops"], 2, "{path}");
+    assert_eq!(
+        path["cost"], 6.0,
+        "S->A costs 5.0 and missing-sample A->B costs 1.0: {path}"
+    );
+    assert_eq!(
+        path["nodes"],
+        json!([entity_ids[0], entity_ids[1], entity_ids[2]])
+    );
+    assert_eq!(path["edges"], json!([relation_ids[0], relation_ids[1]]));
+    assert_eq!(
+        path["nodes"].as_array().unwrap().len() as u64,
+        path["hops"].as_u64().unwrap() + 1
+    );
+
+    // The traversal predicate, in contrast, excludes the edge without samples.
+    let (s, walk) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({
+            "start": [{ "kind": "container", "key": "s" }],
+            "at": 5_000,
+            "window": { "from": 0, "to": 10_000 },
+            "max_depth": 2,
+            "metric": { "name": "w", "agg": "avg", "op": ">=", "value": 1.0 }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{walk}");
+    let reached: Vec<u64> = walk["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(reached.len(), 3, "{walk}");
+    assert!(reached.contains(&entity_ids[1]));
+    assert_eq!(walk["edges"], json!([relation_ids[0], relation_ids[2]]));
 }
 
 #[tokio::test]

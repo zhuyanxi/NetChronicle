@@ -19,8 +19,11 @@ Sources read: [README.md](../README.md), [docs/api.md](api.md), [docs/architectu
 > **Post-audit changes:** this document is a snapshot of commit `71c4411`. NC-008 (2026-12-16)
 > subsequently added the exclusive `data.lock` single-writer lock, atomic scheduler leases,
 > heartbeat-renewed/fenced job claims, graceful-shutdown draining, and synchronous manual runs for
-> `--no-workers`; the console now consumes the synchronous run response. Treat `docs/api.md` as the
-> current contract and this inventory as the historical audit behind the console.
+> `--no-workers`; the console now consumes the synchronous run response. NC-009 (2026-12-16) fixed
+> `(node, hops)` PATH search and `hops`/`cost`/`nodes`/`edges` consistency, required non-empty
+> metric windows for PATH/traverse (400 instead of `[at, at)` fallback), and removed the NC-009
+> console warning. Treat `docs/api.md` as the current contract and this inventory as the historical
+> audit behind the console.
 
 ---
 

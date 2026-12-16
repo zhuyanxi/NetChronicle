@@ -35,7 +35,6 @@ async fn post_samples(harness: &AppHarness, samples: Value) {
 }
 
 #[tokio::test]
-#[ignore = "blocked by NC-009: depth-limited metric PATH can return inconsistent hops/nodes/edges"]
 async fn path_metric_max_depth_returns_consistent_route() {
     let harness = AppHarness::new();
     post_entities(

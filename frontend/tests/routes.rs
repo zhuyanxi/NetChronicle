@@ -536,6 +536,19 @@ async fn fixture_sanity_check_matches_the_canonical_scenario() {
     assert_eq!(diff["summary"]["edges_added"], 1);
     assert_eq!(diff["summary"]["edges_removed"], 2);
     assert_eq!(diff["summary"]["edges_changed"], 1);
+
+    // PATH fixtures must keep cost/hops/nodes/edges describing one route.
+    let p2: serde_json::Value = serde_json::from_str(fixture("path-p2")).unwrap();
+    assert_eq!(p2["found"], true);
+    assert_eq!(p2["hops"], 2);
+    assert_eq!(p2["cost"], 8.675);
+    assert_eq!(p2["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(p2["edges"].as_array().unwrap().len(), 2);
+    let p1: serde_json::Value = serde_json::from_str(fixture("path-p1")).unwrap();
+    assert_eq!(p1["hops"], 1);
+    assert_eq!(p1["cost"], 1.0);
+    assert_eq!(p1["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["edges"].as_array().unwrap().len(), 1);
 }
 
 fn extract_url(body: &str, needle: &str) -> String {
