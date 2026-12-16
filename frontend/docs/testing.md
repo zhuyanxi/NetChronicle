@@ -1,12 +1,12 @@
 # Testing report
 
-Everything below was run from `frontend/` on 2026-12-15 (Asia/Shanghai) against the checked-in
+Everything below was run from `frontend/` on 2026-12-16 (Asia/Shanghai) against the checked-in
 canonical scenario (`seed/`), on macOS arm64, Rust 1.99.1, Node 24.14, Playwright 1.66 with system
 Chrome. Commands are reproducible from a clean checkout.
 
 ```bash
-./scripts/test.sh     # cargo test: 29 unit + 45 integration tests
-./scripts/smoke.sh    # real stack, HTTP smoke: 139/139 checks
+./scripts/test.sh     # cargo test: 29 unit + 47 integration tests
+./scripts/smoke.sh    # real stack, HTTP smoke: 140/140 checks
 ./scripts/e2e.sh      # real stack, Playwright: 44/44 tests (00-screenshots … 04-ops)
 ```
 
@@ -16,13 +16,13 @@ Chrome. Commands are reproducible from a clean checkout.
 |---|---|---|---|
 | Rust unit | `cargo test --lib` | **29 passed** | Time/prop/parse helpers, theme redirect safety, graph layout determinism/bounds, chart geometry, canonical seed payloads/timeline/shortcut links |
 | Rust in-process routes | `cargo test --test routes` | **15 passed** | Shell + overview, hashed assets & immutable cache headers, security headers, 404 inside shell, backend-unreachable 502, degraded health, theme cookie lifecycle, AS OF/DURING/DIFF + validation + backend errors |
-| Rust in-process pages | `cargo test --test pages` | **30 passed** | Traverse, path (incl. NC-009), history, metrics (raw/step/404/picker), changes (cursor/NC-011/empty ring), write (all batches, invalid JSON, backend error, seed order, PRG), jobs (run-now/PRG, workers-disabled, missing selection), API reference |
-| HTTP smoke | `./scripts/smoke.sh` | **139/139 checks** | Fresh real stack: every page, validation, assets, theme POST, real write persistence, draft preservation, job run flash, backend state |
+| Rust in-process pages | `cargo test --test pages` | **32 passed** | Traverse, path (incl. NC-009), history, metrics (raw/step/404/picker), changes (cursor/NC-011/empty ring), write (all batches, invalid JSON, backend error, seed order, PRG), jobs (async run-now/PRG, sync `--no-workers` success/failure without polling, workers-disabled warning, missing selection), API reference |
+| HTTP smoke | `./scripts/smoke.sh` | **140/140 checks** | Fresh real stack: every page, validation, assets, theme POST, real write persistence, draft preservation, job run flash, backend state |
 | Browser E2E | `./scripts/e2e.sh` | **44/44 tests** | Real browser flows across every page, real writes verified through the backend, mobile modal nav, keyboard/labels/tables, graph pan/zoom, chart hover, clipboard copy, screenshots + zero console errors |
 | Formatting | `cargo fmt --check` | **clean** | Standard rustfmt; Topcoat `view!` bodies are preserved as tokens |
 | Compiler | `cargo check --message-format=short` | **0 errors, 0 warnings** | Clean build of lib, binary and tests |
 
-Rust total: **74 tests** (29 + 15 + 30).
+Rust total: **76 tests** (29 + 15 + 32).
 
 ## Rust test harness
 
@@ -52,9 +52,12 @@ Notable coverage details:
   params; invalid JSON never reaches the backend; backend validation errors preserve the draft; the
   seed action posts exactly the ten canonical batches in order and redirects to `/write?...seeded=1`
   or `/?seeded=1`.
-* **Jobs** — `wait_for_run` treats `pending`/`queued`/`running` as non-terminal (the backend
-  enqueues runs as `pending`), follows the run to `succeeded`, and redirects with
-  `ran`/`run`/`status`/`detail`.
+* **Jobs** — with workers enabled, `wait_for_run` treats `pending`/`queued`/`running` as
+  non-terminal, follows the queued run to `succeeded`, and redirects with
+  `ran`/`run`/`status`/`detail`. With `--no-workers`, a `queued:false` response carrying
+  `status`/`detail`/`error` redirects immediately without polling; a synchronous failure renders
+  the PRG failure flash. The workers-disabled banner explains that manual runs execute
+  synchronously while periodic jobs do not fire.
 * **Theme** — System removes the cookie (only if present), Light/Dark pin it, `next` accepts only
   local paths, and a dark cookie renders `data-theme="dark"` on `<html>`.
 
@@ -73,7 +76,7 @@ fresh data dir, seed, random free ports), sources the generated `env.sh`, runs
   `GET /v1/entities/container/e2e-smoke/history`, invalid JSON draft preservation, job run →
   303 → flash; final health/stats/topology/metrics assertions.
 
-Result of the last run: **139/139 smoke checks passed — SMOKE OK**.
+Result of the last run: **140/140 smoke checks passed — SMOKE OK**.
 
 ## Browser E2E
 
@@ -86,9 +89,9 @@ baseURL from `E2E_BASE_URL`, backend URL from `E2E_BACKEND_URL`). Specs:
 | `01-shell.spec.mjs` | 8 | Overview + seeded stats; every sidebar destination renders one `<h1>`; theme System/Light/Dark + cookie; mobile modal nav (Escape, link navigation, return focus, no horizontal overflow); skip link, labelled controls, table regions/captions/scopes; 404; invalid `limit=0` → 400 + preserved form; backend timestamp 400 |
 | `02-graph.spec.mjs` | 7 | AS OF + metric overlay; DURING; DIFF stats/tone counts; node/edge clicks; zoom/pan/reset; empty result; DURING required-field validation + `aria-invalid` bridge |
 | `03-query.spec.mjs` | 14 | Traverse T2/T1/empty/validation/404; Path P2/P1/P4/failover/validation; history timeline/picker/404; metrics raw chart + hover readout + chips, step buckets, 404 + picker |
-| `04-ops.spec.mjs` | 13 | Change feed cursor paging, NC-011, links, follow state; write studio samples/invalid JSON/entity/relation/metrics writes verified through the backend/seed; jobs run metrics.flush + catalog.persist via PRG; API reference 17 endpoints, Swagger/OpenAPI links, clipboard copy |
+| `04-ops.spec.mjs` | 13 | Change feed cursor paging, NC-011, links, follow state; write studio samples/invalid JSON/entity/relation/metrics writes verified through the backend/seed; jobs Run now for metrics.flush + catalog.persist via PRG; API reference 17 endpoints, single-writer caveat, Swagger/OpenAPI links, clipboard copy |
 
-Result of the last run: **44 passed (27.5 s)**.
+Result of the last run: **44 passed (26.5 s)**.
 
 Notes:
 
@@ -96,11 +99,14 @@ Notes:
   canonical scenario. `01`–`04` mutate state in order: `04-ops` writes `e2e-entity-1`, a relation and
   a metric sample, then re-seeds; `01`/`03` assertions that depend on pristine canonical counts run
   before those writes.
-* The jobs spec does not assume the manual run is the first row: scheduled runs (`metrics.flush`
-  every 10 s, etc.) can interleave. It matches the manual run by trigger and checks the success
-  flash, URL status and PRG reload.
+* The jobs spec does not assume the manual run is the first row or that scheduled runs already
+  exist: scheduled runs (`metrics.flush` every 10 s, etc.) can interleave. It matches the manual
+  run by trigger and checks the success flash, URL status and PRG reload. Synchronous
+  `--no-workers` manual runs are covered by the in-process Rust page tests and server crash tests.
 * `scripts/stack.sh` runs the backend with `NC_RETENTION_DAYS=0` so the fixed 2024 metric segments
   are not deleted by `retention.gc`; without it, `/metrics` data disappears after the job runs.
+  It also accepts `NC_NO_WORKERS=1` to exercise synchronous manual runs against the real stack;
+  graceful stack shutdown allows up to 20 s for in-flight jobs to drain before SIGKILL.
 
 ## Screenshots
 

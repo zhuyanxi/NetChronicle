@@ -184,11 +184,12 @@ pub async fn list_jobs(State(st): State<Arc<AppState>>) -> Result<Json<Value>, A
     post,
     path = "/v1/jobs/{name}/run",
     tag = "Operations",
-    summary = "Queue a manual job run",
+    summary = "Run a job manually",
     params(("name" = String, Path, description = "Registered job name")),
     responses(
-        (status = 200, description = "Job run queued", body = Value),
-        (status = 404, description = "Job is not registered", body = Value)
+        (status = 200, description = "Job queued (workers enabled) or completed synchronously (workers disabled)", body = Value),
+        (status = 404, description = "Job is not registered", body = Value),
+        (status = 503, description = "Manual run could not be claimed or its lease was lost", body = Value)
     )
 )]
 pub async fn run_job(
@@ -196,11 +197,78 @@ pub async fn run_job(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let jobs = st.scheduler.list_jobs()?;
-    if !jobs.iter().any(|j| j.name == name) {
-        return Err(ApiError::not_found(format!("job {name} not registered")));
+    let job = jobs
+        .into_iter()
+        .find(|j| j.name == name)
+        .ok_or_else(|| ApiError::not_found(format!("job {name} not registered")))?;
+    if !st.config.workers {
+        return run_manual_sync(st, job.name, job.kind).await;
     }
-    let id = st.scheduler.enqueue(&name, "manual")?;
-    Ok(Json(json!({ "queued": true, "run_id": id, "job": name })))
+    let id = st.scheduler.enqueue(&job.name, "manual")?;
+    Ok(Json(
+        json!({ "queued": true, "run_id": id, "job": job.name }),
+    ))
+}
+
+/// Lease duration for a synchronous `--no-workers` manual run.
+const INLINE_LEASE_MS: i64 = 24 * 60 * 60 * 1000;
+
+async fn run_manual_sync(
+    st: Arc<AppState>,
+    name: String,
+    kind: String,
+) -> Result<Json<Value>, ApiError> {
+    let run_id = st.scheduler.enqueue(&name, "manual")?;
+    let worker = format!("{}-inline", st.worker_id);
+    let claimed = st
+        .scheduler
+        .claim_run(run_id, &worker, INLINE_LEASE_MS)?
+        .ok_or_else(|| {
+            ApiError::unavailable(format!(
+                "manual run {run_id} could not be claimed for synchronous execution"
+            ))
+        })?;
+    let st_blocking = st.clone();
+    let outcome =
+        tokio::task::spawn_blocking(move || crate::workers::run_job_sync(&st_blocking, &kind))
+            .await;
+    let (status, detail, error) = match outcome {
+        Ok(Ok(detail)) => {
+            let recorded =
+                st.scheduler
+                    .complete_owned(claimed.id, &worker, claimed.attempt, Some(&detail))?;
+            if !recorded {
+                return Err(ApiError::unavailable(format!(
+                    "manual run {} lost its lease before completion",
+                    claimed.id
+                )));
+            }
+            ("succeeded", Some(detail), None)
+        }
+        Ok(Err(error)) => {
+            let _ = st
+                .scheduler
+                .fail_owned(claimed.id, &worker, claimed.attempt, &error);
+            ("failed", None, Some(error))
+        }
+        Err(err) => {
+            let error = format!("job panicked: {err}");
+            let _ = st
+                .scheduler
+                .fail_owned(claimed.id, &worker, claimed.attempt, &error);
+            ("failed", None, Some(error))
+        }
+    };
+    Ok(Json(json!({
+        "queued": false,
+        "run_id": claimed.id,
+        "job": name,
+        "status": status,
+        "attempt": claimed.attempt,
+        "worker": worker,
+        "detail": detail,
+        "error": error,
+    })))
 }
 
 /// GET /v1/jobs/{name}
@@ -235,9 +303,10 @@ pub async fn get_job(
         "last_status": job.last_status,
         "last_error": job.last_error,
         "runs": runs.into_iter().filter(|r| r.job_name == job.name).map(|r| json!({
-            "id": r.id, "status": r.status, "trigger": r.trigger,
-            "attempt": r.attempt, "started_at": r.started_at,
-            "finished_at": r.finished_at, "detail": r.detail, "error": r.error,
+            "id": r.id, "job": r.job_name, "status": r.status, "trigger": r.trigger,
+            "attempt": r.attempt, "worker": r.worker, "queued_at": r.queued_at,
+            "started_at": r.started_at, "finished_at": r.finished_at,
+            "detail": r.detail, "error": r.error,
         })).collect::<Vec<_>>(),
     })))
 }

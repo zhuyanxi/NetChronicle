@@ -40,7 +40,8 @@ enum Command {
         /// Listen address.
         #[arg(long, env = "NC_BIND", default_value = "127.0.0.1:8080")]
         bind: String,
-        /// Disable the background workers (jobs must then be triggered manually).
+        /// Disable periodic background workers; manual job runs then execute
+        /// synchronously inside the HTTP request.
         #[arg(long)]
         no_workers: bool,
         /// fsync every commit batch.
@@ -135,18 +136,21 @@ async fn async_main() -> anyhow::Result<()> {
 async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     let state = AppState::open(cfg.clone()).context("opening data directory")?;
 
-    if cfg.workers {
-        workers::spawn(state.clone());
-    } else {
-        tracing::warn!("background workers disabled; jobs will only run when triggered");
-    }
-
     let router = api::router(state.clone());
     let addr: std::net::SocketAddr = cfg.bind.parse().context("parsing --bind")?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .context("binding")?;
     let actual = listener.local_addr().unwrap_or(addr);
+
+    let worker_handle = if cfg.workers {
+        Some(workers::spawn(state.clone()))
+    } else {
+        tracing::warn!(
+            "background workers disabled; manual job runs execute synchronously and metrics stay buffered until a manual flush or graceful shutdown"
+        );
+        None
+    };
 
     tracing::info!(
         data_dir = %cfg.data_dir.display(),
@@ -156,10 +160,19 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     );
     println!("netchronicle listening on http://{actual}");
 
-    axum::serve(listener, router)
+    let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("serving")?;
+        .await;
+
+    // Stop claiming new jobs and let in-flight runs finish before the final
+    // flush/checkpoint, so shutdown never races a running metrics.flush or
+    // graph.checkpoint. The scheduler lease is released last.
+    state.request_shutdown();
+    if let Some(handle) = worker_handle {
+        if let Err(err) = handle.await {
+            tracing::warn!(error = %err, "worker runtime join failed");
+        }
+    }
 
     if let Err(err) = state.db.flush_metrics() {
         tracing::warn!(error = %err, "shutdown metric flush failed");
@@ -171,6 +184,7 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         tracing::warn!(error = %err, "shutdown WAL sync failed");
     }
     let _ = state.scheduler.release_lease("scheduler", &state.worker_id);
+    serve_result.context("serving")?;
     tracing::info!("netchronicle stopped");
     Ok(())
 }

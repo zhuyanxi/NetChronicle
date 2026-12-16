@@ -170,7 +170,7 @@ def main():
 
     page_check(base, "/api", [
         "API reference", "Capabilities", "Swagger", "OpenAPI", "/v1/query/traverse",
-        "Endpoint reference", "17 endpoints",
+        "Endpoint reference", "17 endpoints", "Single writer",
     ], name="GET /api")
 
     page_check(base, "/does-not-exist", [

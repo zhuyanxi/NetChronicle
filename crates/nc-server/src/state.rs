@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use nc_core::{Database, DbConfig};
+use nc_core::{DataDirLock, Database, DbConfig};
 use nc_meta::{MetaStore, Scheduler};
+use tokio::sync::watch;
 
 use crate::config::ServerConfig;
 
@@ -21,13 +22,18 @@ pub struct AppState {
     pub worker_id: String,
     /// Start time in epoch microseconds.
     pub started_at: i64,
+    /// Signals background workers to stop claiming and drain in-flight jobs.
+    shutdown_tx: watch::Sender<bool>,
+    /// Exclusive single-writer lock for the data directory root.
+    _data_lock: DataDirLock,
 }
 
 impl AppState {
     /// Opens the data directory and wires the three stores together.
     pub fn open(config: ServerConfig) -> anyhow::Result<Arc<AppState>> {
         let data_dir = config.data_dir.clone();
-        std::fs::create_dir_all(&data_dir)?;
+        let data_lock = DataDirLock::acquire(&data_dir, "server")?;
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
 
         let meta = Arc::new(MetaStore::open(data_dir.join("meta.db"))?);
         let catalog = nc_meta::as_catalog(meta.clone());
@@ -48,6 +54,18 @@ impl AppState {
         for (name, kind, secs) in config.job_schedule() {
             scheduler.ensure_job(name, kind, secs)?;
         }
+        // We hold the exclusive data-directory lock, so any lease or running
+        // row left behind belongs to a dead predecessor. Make them immediately
+        // reclaimable instead of waiting for the old lease deadline.
+        let (stale_leases, orphaned_runs) =
+            scheduler.recover_after_restart(nc_meta::now_millis())?;
+        if stale_leases > 0 || orphaned_runs > 0 {
+            tracing::info!(
+                stale_leases,
+                orphaned_runs,
+                "recovered orphaned scheduler state after restart"
+            );
+        }
 
         let worker_id = format!(
             "{}-{}",
@@ -64,7 +82,29 @@ impl AppState {
             config: Arc::new(config),
             worker_id,
             started_at: nc_meta::now_millis() * 1000,
+            shutdown_tx,
+            _data_lock: data_lock,
         }))
+    }
+
+    /// Signals background workers to stop claiming and drain in-flight jobs.
+    pub fn request_shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+    }
+
+    /// True once [`Self::request_shutdown`] has been called.
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    /// A receiver that wakes when shutdown is requested.
+    pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Path of the exclusive data-directory lock file.
+    pub fn lock_path(&self) -> &std::path::Path {
+        self._data_lock.path()
     }
 
     /// Current wall clock in microseconds.

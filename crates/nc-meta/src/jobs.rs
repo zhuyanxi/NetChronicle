@@ -3,10 +3,20 @@
 //! # The contract
 //!
 //! A *job* is a named periodic task definition. A *run* is one execution of it.
-//! The engine never assumes a single process owns the database: every claim is
-//! an atomic conditional UPDATE, so two workers racing for the same run cannot
-//! both win, and a worker that dies holding a lease simply lets the lease
-//! expire.
+//! NetChronicle enforces a single writer per data directory at the process
+//! level; within that writer the scheduler still uses leases and atomic
+//! conditional updates:
+//!
+//! * the scheduler ownership lease is acquired/renewed with one conditional
+//!   UPSERT (no SELECT→UPDATE race);
+//! * every claim records a `(worker, attempt)` fencing token and a lease
+//!   deadline; the worker runtime renews the lease while the run executes;
+//! * completion/failure (`complete_owned`/`fail_owned`) only succeeds for the
+//!   current worker + attempt with a live lease, so a stale worker that wakes
+//!   after its claim was reclaimed cannot overwrite a newer result;
+//! * after a crash the next process to take the data-directory lock can clear
+//!   orphaned leases/claims immediately (`recover_after_restart`); the reclaim
+//!   still increments `attempt`.
 //!
 //! ```text
 //! pending --claim--> running --complete--> succeeded
@@ -28,6 +38,23 @@ use crate::store::{now_millis, MetaStore};
 
 fn map_err(e: rusqlite::Error) -> NcError {
     NcError::Unavailable(format!("sqlite: {e}"))
+}
+
+fn map_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRun> {
+    Ok(JobRun {
+        id: r.get(0)?,
+        job_name: r.get(1)?,
+        trigger: r.get(2)?,
+        status: r.get(3)?,
+        attempt: r.get(4)?,
+        worker: r.get(5)?,
+        lease_until: r.get(6)?,
+        queued_at: r.get(7)?,
+        started_at: r.get(8)?,
+        finished_at: r.get(9)?,
+        detail: r.get(10)?,
+        error: r.get(11)?,
+    })
 }
 
 /// A periodic job definition.
@@ -62,11 +89,11 @@ pub struct JobRun {
     pub trigger: String,
     /// pending | running | succeeded | failed.
     pub status: String,
-    /// Attempt counter (increments when a lease expires).
+    /// Attempt counter (fencing token; increments when an expired run is reclaimed).
     pub attempt: i64,
     /// Worker that owns the lease.
     pub worker: Option<String>,
-    /// Epoch milliseconds at which the lease expires.
+    /// Epoch milliseconds at which the claim's heartbeat lease expires.
     pub lease_until: Option<i64>,
     /// When it was queued.
     pub queued_at: i64,
@@ -222,7 +249,7 @@ impl Scheduler {
     /// `running` matches zero rows and returns None.
     pub fn claim(&self, worker: &str, lease_ms: i64) -> NcResult<Option<JobRun>> {
         let now = now_millis();
-        let lease_until = now + lease_ms;
+        let lease_until = now.saturating_add(lease_ms.max(1));
         self.with_conn(|c| {
             let row = c
                 .query_row(
@@ -240,22 +267,7 @@ impl Scheduler {
                   RETURNING id, job_name, trigger_kind, status, attempt, worker, lease_until,
                             queued_at, started_at, finished_at, detail, error",
                     params![worker, lease_until, now],
-                    |r| {
-                        Ok(JobRun {
-                            id: r.get(0)?,
-                            job_name: r.get(1)?,
-                            trigger: r.get(2)?,
-                            status: r.get(3)?,
-                            attempt: r.get(4)?,
-                            worker: r.get(5)?,
-                            lease_until: r.get(6)?,
-                            queued_at: r.get(7)?,
-                            started_at: r.get(8)?,
-                            finished_at: r.get(9)?,
-                            detail: r.get(10)?,
-                            error: r.get(11)?,
-                        })
-                    },
+                    map_run,
                 )
                 .optional()
                 .map_err(map_err)?;
@@ -263,11 +275,65 @@ impl Scheduler {
         })
     }
 
-    /// Marks a run as succeeded and updates the job summary.
-    pub fn complete(&self, run_id: i64, detail: Option<&str>) -> NcResult<()> {
+    /// Atomically claims one specific runnable run by id.
+    ///
+    /// Used by synchronous manual runs in `--no-workers` mode so the request
+    /// executes exactly the run it enqueued, rather than whatever happens to
+    /// be oldest in the queue.
+    pub fn claim_run(&self, run_id: i64, worker: &str, lease_ms: i64) -> NcResult<Option<JobRun>> {
+        let now = now_millis();
+        let lease_until = now.saturating_add(lease_ms.max(1));
+        self.with_conn(|c| {
+            let row = c
+                .query_row(
+                    "UPDATE job_runs
+                        SET status='running',
+                            worker=?1,
+                            lease_until=?2,
+                            started_at=COALESCE(started_at, ?3),
+                            attempt=attempt + (CASE WHEN status='running' THEN 1 ELSE 0 END)
+                      WHERE id=?4
+                        AND (status='pending'
+                             OR (status='running' AND lease_until IS NOT NULL AND lease_until < ?3))
+                  RETURNING id, job_name, trigger_kind, status, attempt, worker, lease_until,
+                            queued_at, started_at, finished_at, detail, error",
+                    params![worker, lease_until, now, run_id],
+                    map_run,
+                )
+                .optional()
+                .map_err(map_err)?;
+            Ok(row)
+        })
+    }
+
+    /// Marks a run as succeeded when `worker` still owns the live lease at
+    /// `attempt`; returns `false` when the claim was stolen or expired.
+    ///
+    /// Production workers and fenced callers use this method so a stale
+    /// attempt can never overwrite the result of a newer claim.
+    pub fn complete_owned(
+        &self,
+        run_id: i64,
+        worker: &str,
+        attempt: i64,
+        detail: Option<&str>,
+    ) -> NcResult<bool> {
         let now = now_millis();
         self.with_conn(|c| {
-            let job: Option<String> = c
+            let tx = c.transaction().map_err(map_err)?;
+            let changed = tx
+                .execute(
+                    "UPDATE job_runs SET status='succeeded', finished_at=?4, lease_until=NULL,
+                        detail=COALESCE(?5, detail)
+                     WHERE id=?1 AND status='running' AND worker=?2 AND attempt=?3
+                       AND lease_until IS NOT NULL AND lease_until >= ?4",
+                    params![run_id, worker, attempt, now, detail],
+                )
+                .map_err(map_err)?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            let job: Option<String> = tx
                 .query_row(
                     "SELECT job_name FROM job_runs WHERE id=?1",
                     params![run_id],
@@ -275,29 +341,44 @@ impl Scheduler {
                 )
                 .optional()
                 .map_err(map_err)?;
-            c.execute(
-                "UPDATE job_runs SET status='succeeded', finished_at=?2, lease_until=NULL,
-                    detail=COALESCE(?3, detail) WHERE id=?1",
-                params![run_id, now, detail],
-            )
-            .map_err(map_err)?;
             if let Some(job) = job {
-                c.execute(
+                tx.execute(
                     "UPDATE jobs SET last_run_at=?2, last_status='succeeded', last_error=NULL
                      WHERE name=?1",
                     params![job, now],
                 )
                 .map_err(map_err)?;
             }
-            Ok(())
+            tx.commit().map_err(map_err)?;
+            Ok(true)
         })
     }
 
-    /// Marks a run as failed.
-    pub fn fail(&self, run_id: i64, error: &str) -> NcResult<()> {
+    /// Marks a run as failed when `worker` still owns the live lease at
+    /// `attempt`; returns `false` when the claim was stolen or expired.
+    pub fn fail_owned(
+        &self,
+        run_id: i64,
+        worker: &str,
+        attempt: i64,
+        error: &str,
+    ) -> NcResult<bool> {
         let now = now_millis();
         self.with_conn(|c| {
-            let job: Option<String> = c
+            let tx = c.transaction().map_err(map_err)?;
+            let changed = tx
+                .execute(
+                    "UPDATE job_runs SET status='failed', finished_at=?5, lease_until=NULL,
+                        error=?4
+                     WHERE id=?1 AND status='running' AND worker=?2 AND attempt=?3
+                       AND lease_until IS NOT NULL AND lease_until >= ?5",
+                    params![run_id, worker, attempt, error, now],
+                )
+                .map_err(map_err)?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            let job: Option<String> = tx
                 .query_row(
                     "SELECT job_name FROM job_runs WHERE id=?1",
                     params![run_id],
@@ -305,20 +386,122 @@ impl Scheduler {
                 )
                 .optional()
                 .map_err(map_err)?;
-            c.execute(
-                "UPDATE job_runs SET status='failed', finished_at=?2, lease_until=NULL, error=?3
-                 WHERE id=?1",
-                params![run_id, now, error],
-            )
-            .map_err(map_err)?;
             if let Some(job) = job {
-                c.execute(
+                tx.execute(
                     "UPDATE jobs SET last_run_at=?2, last_status='failed', last_error=?3
                      WHERE name=?1",
                     params![job, now, error],
                 )
                 .map_err(map_err)?;
             }
+            tx.commit().map_err(map_err)?;
+            Ok(true)
+        })
+    }
+
+    /// Extends the lease of a still-current claim; returns `false` when the
+    /// lease expired or another worker took the run.
+    pub fn renew_run(
+        &self,
+        run_id: i64,
+        worker: &str,
+        attempt: i64,
+        lease_ms: i64,
+    ) -> NcResult<bool> {
+        let now = now_millis();
+        let lease_until = now.saturating_add(lease_ms.max(1));
+        self.with_conn(|c| {
+            let changed = c
+                .execute(
+                    "UPDATE job_runs SET lease_until=?4
+                     WHERE id=?1 AND status='running' AND worker=?2 AND attempt=?3
+                       AND lease_until IS NOT NULL AND lease_until >= ?5",
+                    params![run_id, worker, attempt, lease_until, now],
+                )
+                .map_err(map_err)?;
+            Ok(changed == 1)
+        })
+    }
+
+    /// Compatibility helper for callers that claimed a run once and hold its
+    /// original lease (attempt 1). Production workers use [`Self::complete_owned`]
+    /// with the claim's worker and attempt token.
+    pub fn complete(&self, run_id: i64, detail: Option<&str>) -> NcResult<()> {
+        let now = now_millis();
+        self.with_conn(|c| {
+            let tx = c.transaction().map_err(map_err)?;
+            let changed = tx
+                .execute(
+                    "UPDATE job_runs SET status='succeeded', finished_at=?2, lease_until=NULL,
+                        detail=COALESCE(?3, detail)
+                     WHERE id=?1 AND status='running' AND attempt=1
+                       AND lease_until IS NOT NULL AND lease_until >= ?2",
+                    params![run_id, now, detail],
+                )
+                .map_err(map_err)?;
+            if changed == 0 {
+                return Err(NcError::Unavailable(format!(
+                    "job run {run_id} is not owned by an active lease"
+                )));
+            }
+            let job: Option<String> = tx
+                .query_row(
+                    "SELECT job_name FROM job_runs WHERE id=?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_err)?;
+            if let Some(job) = job {
+                tx.execute(
+                    "UPDATE jobs SET last_run_at=?2, last_status='succeeded', last_error=NULL
+                     WHERE name=?1",
+                    params![job, now],
+                )
+                .map_err(map_err)?;
+            }
+            tx.commit().map_err(map_err)?;
+            Ok(())
+        })
+    }
+
+    /// Compatibility helper for a first-claim failure; production workers use
+    /// [`Self::fail_owned`].
+    pub fn fail(&self, run_id: i64, error: &str) -> NcResult<()> {
+        let now = now_millis();
+        self.with_conn(|c| {
+            let tx = c.transaction().map_err(map_err)?;
+            let changed = tx
+                .execute(
+                    "UPDATE job_runs SET status='failed', finished_at=?3, lease_until=NULL,
+                        error=?2
+                     WHERE id=?1 AND status='running' AND attempt=1
+                       AND lease_until IS NOT NULL AND lease_until >= ?3",
+                    params![run_id, error, now],
+                )
+                .map_err(map_err)?;
+            if changed == 0 {
+                return Err(NcError::Unavailable(format!(
+                    "job run {run_id} is not owned by an active lease"
+                )));
+            }
+            let job: Option<String> = tx
+                .query_row(
+                    "SELECT job_name FROM job_runs WHERE id=?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_err)?;
+            if let Some(job) = job {
+                tx.execute(
+                    "UPDATE jobs SET last_run_at=?2, last_status='failed', last_error=?3
+                     WHERE name=?1",
+                    params![job, now, error],
+                )
+                .map_err(map_err)?;
+            }
+            tx.commit().map_err(map_err)?;
             Ok(())
         })
     }
@@ -352,22 +535,7 @@ impl Scheduler {
                 )
                 .map_err(map_err)?;
             let rows = stmt
-                .query_map(params![limit as i64], |r| {
-                    Ok(JobRun {
-                        id: r.get(0)?,
-                        job_name: r.get(1)?,
-                        trigger: r.get(2)?,
-                        status: r.get(3)?,
-                        attempt: r.get(4)?,
-                        worker: r.get(5)?,
-                        lease_until: r.get(6)?,
-                        queued_at: r.get(7)?,
-                        started_at: r.get(8)?,
-                        finished_at: r.get(9)?,
-                        detail: r.get(10)?,
-                        error: r.get(11)?,
-                    })
-                })
+                .query_map(params![limit as i64], map_run)
                 .map_err(map_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_err)?;
@@ -381,29 +549,21 @@ impl Scheduler {
     /// reads and run manual jobs.
     pub fn acquire_lease(&self, name: &str, owner: &str, ttl_ms: i64) -> NcResult<bool> {
         let now = now_millis();
+        let expires_at = now.saturating_add(ttl_ms.max(1));
         self.with_conn(|c| {
-            let current: Option<(String, i64)> = c
-                .query_row(
-                    "SELECT owner, expires_at FROM leases WHERE name=?1",
-                    params![name],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(map_err)?;
-            let can_take = match &current {
-                None => true,
-                Some((o, exp)) => o == owner || *exp < now,
-            };
-            if can_take {
-                c.execute(
+            // Conditional UPSERT: the check and the update happen in one
+            // statement, so two workers racing for the same expired/absent
+            // lease cannot both see it as free.
+            let changed = c
+                .execute(
                     "INSERT INTO leases(name, owner, expires_at) VALUES(?1, ?2, ?3)
                      ON CONFLICT(name) DO UPDATE SET owner=excluded.owner,
-                        expires_at=excluded.expires_at",
-                    params![name, owner, now + ttl_ms],
+                        expires_at=excluded.expires_at
+                     WHERE leases.owner = excluded.owner OR leases.expires_at < ?4",
+                    params![name, owner, expires_at, now],
                 )
                 .map_err(map_err)?;
-            }
-            Ok(can_take)
+            Ok(changed == 1)
         })
     }
 
@@ -435,6 +595,30 @@ impl Scheduler {
             )
             .map_err(map_err)?;
             Ok(())
+        })
+    }
+
+    /// Clears leases and makes in-flight runs immediately claimable after a
+    /// crash/restart.
+    ///
+    /// This is only safe for a caller that holds the exclusive single-writer
+    /// data-directory lock: no other process can still own a live claim when
+    /// it runs. Expired in-flight rows keep their `attempt`; the next claim
+    /// increments it, so any stale worker that somehow survives is fenced out.
+    pub fn recover_after_restart(&self, now_ms: i64) -> NcResult<(usize, usize)> {
+        self.with_conn(|c| {
+            let tx = c.transaction().map_err(map_err)?;
+            let leases = tx.execute("DELETE FROM leases", []).map_err(map_err)?;
+            let runs = tx
+                .execute(
+                    "UPDATE job_runs SET lease_until=?1
+                     WHERE status='running'
+                       AND (lease_until IS NULL OR lease_until >= ?1)",
+                    params![now_ms.saturating_sub(1)],
+                )
+                .map_err(map_err)?;
+            tx.commit().map_err(map_err)?;
+            Ok((leases, runs))
         })
     }
 

@@ -22,7 +22,7 @@ testable with HTTP.
 | **Relation metrics** | `/metrics` | Series chart (raw points or step buckets), summary statistics, accessible data table, metric-name chips, relation picker | `GET /v1/relations/{id}/metrics`, `GET /v1/graph/as-of` |
 | **Change feed** | `/changes` | Cursor-based incremental feed, follow-mode URL state, NC-011 pagination warning, reset/in-memory-ring warning, snapshot/metrics links | `GET /v1/changes`, `GET /v1/health` |
 | **Write studio** | `/write` | JSON batch editors for entities, relations and metrics; error-preserving drafts; seed the canonical demo scenario | `POST /v1/entities`, `/v1/relations`, `/v1/metrics`, plus the seed batches |
-| **Jobs & workers** | `/jobs` | Four scheduled jobs, manual **Run now** with a five-second result wait, run history | `GET /v1/jobs`, `GET /v1/jobs/{name}`, `POST /v1/jobs/{name}/run`, `GET /v1/health` |
+| **Jobs & workers** | `/jobs` | Four scheduled jobs; manual **Run now** queues + polls with workers, or executes synchronously with `--no-workers`; run history | `GET /v1/jobs`, `GET /v1/jobs/{name}`, `POST /v1/jobs/{name}/run`, `GET /v1/health` |
 | **API reference** | `/api` | Capabilities, all 17 JSON endpoints with console shortcuts, Swagger/OpenAPI links, design notes and known caveats | `GET /v1/capabilities`, `GET /v1/health` |
 
 A branded 404 renders inside the shell for unknown routes, and every page degrades to a designed
@@ -83,6 +83,7 @@ You can also seed from the console itself: the **Seed canonical demo scenario** 
 | `NC_RUN_DIR` | `/tmp/netchronicle-console-run` | `scripts/stack.sh` runtime directory (data, logs, PIDs) |
 | `NC_BACKEND_PORT` / `PORT` | free ports | `scripts/stack.sh` port overrides |
 | `NC_SKIP_SEED` / `NC_SKIP_BUILD` / `NC_KEEP_DATA` | unset | `scripts/stack.sh` shortcuts |
+| `NC_NO_WORKERS` | unset | `scripts/stack.sh` starts the backend with `--no-workers` for synchronous manual runs |
 
 Browser support: modern evergreen browsers (Chromium 123+, Firefox 120+, Safari 17.5+; native
 `<dialog>`, `:has()`, `:user-invalid`, `color-scheme`). No JS is required for navigation, forms,
@@ -197,6 +198,13 @@ The audit found live defects and traps; the console handles them explicitly inst
 * **Retention trap** — with workers + default `NC_RETENTION_DAYS=7`, `retention.gc` deletes the fixed
   2024 metric segments. Stack scripts run the backend with `NC_RETENTION_DAYS=0`; `/api`, `/jobs` and
   the write notes say so.
+* **Single writer & manual jobs** — a data directory is owned by one server at a time (`data.lock`);
+  a second `serve` on the same directory exits with the owning PID instead of corrupting WAL/segments.
+  With workers enabled, **Run now** queues a run and polls for up to five seconds; with
+  `--no-workers`, the backend executes the job synchronously and returns its terminal status and
+  detail. Graceful shutdown stops claiming new runs, drains in-flight jobs, then flushes/checkpoints.
+  Independent workers are not supported; the scheduler lease is held by the single server worker
+  runtime.
 * **Other semantics** — `metrics=true` needs both window bounds; `kind` filters nodes only and `rel`
   edges only; traverse/path metric predicates need a non-empty window (validated locally); job
   timestamps are milliseconds while everything else is microseconds; graph writes are not idempotent
@@ -208,13 +216,13 @@ The audit found live defects and traps; the console handles them explicitly inst
 ```bash
 cd frontend
 ./scripts/test.sh     # Rust unit + in-process integration tests (mock backend, fixtures)
-./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (139 checks)
+./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (140 checks)
 ./scripts/e2e.sh      # Playwright browser suite against a fresh real stack
 ```
 
 ### Rust tests (`cargo test`)
 
-Rust total: **74 tests** (29 unit + 15 route + 30 page).
+Rust total: **76 tests** (29 unit + 15 route + 32 page).
 
 * **Unit (29):** time parsing/formatting, query-value parsing, property formatting/diffing, graph
   layout invariants (determinism, bounds, component separation), chart geometry (ticks, single point,
@@ -225,10 +233,11 @@ Rust total: **74 tests** (29 unit + 15 route + 30 page).
   the shell, backend-unreachable 502 and degraded health, theme cookie lifecycle (System/Light/Dark,
   removal, open-redirect rejection), AS OF/DURING/DIFF rendering and query validation, backend 400/503
   mirroring and empty results.
-* **Page tests (`tests/pages.rs`, 30):** traverse, path (including NC-009 detection), history,
+* **Page tests (`tests/pages.rs`, 32):** traverse, path (including NC-009 detection), history,
   metrics (raw, step, missing series, picker), changes (cursor, pagination caveat, empty ring),
   write studio (all three batch types, invalid JSON, backend error preserving draft, seed action
-  batch order, PRG flashes), jobs (list, run-now wait + PRG, workers-disabled warning, missing
+  batch order, PRG flashes), jobs (list, async run-now wait + PRG, synchronous `--no-workers`
+  success/failure without polling, workers-disabled warning, missing
   selection), API reference and its error state.
 * Test harness: `tests/support/mod.rs` starts an ephemeral mock HTTP server from captured fixtures
   and synthesizes the Topcoat asset bundle (`AssetId::new(...)` + manifest), so tests need neither the
@@ -236,10 +245,10 @@ Rust total: **74 tests** (29 unit + 15 route + 30 page).
 
 ### Smoke test (`scripts/smoke.sh`)
 
-Starts a fresh real backend + console via `scripts/stack.sh`, runs `scripts/smoke_check.py` (139
+Starts a fresh real backend + console via `scripts/stack.sh`, runs `scripts/smoke_check.py` (140
 assertions: every page, validation errors, hashed assets, theme POST, write → backend persistence,
 invalid JSON draft preservation, job run → flash, health/stats), then tears the stack down. Latest
-run: **139/139 passed**.
+run: **140/140 passed**.
 
 ### Browser E2E (`scripts/e2e.sh`)
 
@@ -258,9 +267,10 @@ real stack. Specs:
   table/hover readout/step mode/chips/404 + picker.
 * `04-ops.spec.mjs` — change feed cursor/pagination/follow/links, write studio samples + invalid
   JSON + entity/relation/metrics writes verified through the real backend + seed; jobs run-now PRG
-  for two jobs; API reference endpoint table, Swagger/OpenAPI links and clipboard copy.
+  for two jobs; API reference endpoint table, Swagger/OpenAPI links, single-writer caveat and
+  clipboard copy.
 
-Latest run: **44/44 tests passed** (27.5 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
+Latest run: **44/44 tests passed** (26.5 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
 
 ### Screenshots
 
@@ -309,6 +319,9 @@ frontend/
 
 * Single-operator console: no authentication or RBAC (the backend has none either); bind to loopback
   or put it behind your own gateway.
+* One writer per data directory (`data.lock`): do not point two backend servers at the same data
+  directory. With `--no-workers`, periodic jobs do not fire; **Run now** executes synchronously and
+  metrics remain buffered until a manual `metrics.flush` or graceful shutdown.
 * No client-side sorting, column resizing or pagination on graph tables; the backend has no offset
   pagination and returns unstable array order, so pages sort by id and show one page bounded by the
   query `limit`.

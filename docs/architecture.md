@@ -162,7 +162,7 @@ deliberately has one recovery mode.
   header, or unresolved symbols abort startup: the process does not come up on an empty
   database in place of a corrupt one.
 * **Checkpoint**: in-process single-flight — the worker, manual job runs and graceful shutdown
-  share one mutex (cross-process exclusion belongs to NC-008's directory lock). The snapshot is
+  share one mutex (cross-process exclusion is enforced by the data-directory lock; see §5). The snapshot is
   captured under the graph read lock and written without blocking commits. After the snapshot
   is parent-directory fsynced, the graph write lock is reacquired: if `commit_seq` still equals
   the snapshot's sequence, the WAL is detached, atomically replaced with a header-only file
@@ -402,8 +402,19 @@ traversal typically tests the same edge once but a fan-in node can be reached fr
   Flush retains buffers under the read lock, commits under the write lock, and reads files
   while holding the read lock so GC cannot unlink underneath a reader.
 * HTTP handlers run engine calls on `spawn_blocking` so a slow scan cannot stall the reactor.
-* Cross-process: the scheduler lease is advisory (one process drives the schedule), while job
-  *claims* are enforced by SQLite's conditional UPDATE and are globally exclusive.
+* **Single writer across processes**: `DataDirLock` is a `data.lock` file created atomically
+  with `create_new`, recording PID, role, creation time and a unique token. `AppState::open`
+  takes it on the data-directory root; `Database::open` also takes one in the engine directory so
+  embedders that bypass the server are protected. A second live owner makes startup fail with a
+  message naming the owning PID. A graceful drop removes the file; after a crash the recorded PID
+  is dead, and the next opener reclaims the lock through a short-lived `data.lock.reclaim` guard
+  so two simultaneous restarts cannot both win. Because the lock proves no predecessor is alive,
+  `AppState::open` clears orphaned scheduler leases and makes previously running job rows
+  immediately reclaimable; the reclaim still increments `attempt`.
+* Within the single writer, the scheduler ownership lease is acquired/renewed by one conditional
+  SQLite UPSERT (no SELECT→UPDATE window). Job *claims* remain atomic conditional UPDATEs, and
+  every claim carries `(worker, attempt)` plus a lease; completions are fenced on all three.
+  There is no cross-process advisory mode: a second server on the same data directory is refused.
 
 ## 6. Workers
 
@@ -417,9 +428,11 @@ jobs (definition)         job_runs (execution)          leases (ownership)
 
 Tick (1 s):
 
-1. if this process holds the lease, enqueue runs for every due job and advance `next_run_at`;
+1. acquire/renew the scheduler lease; if this process is the owner, enqueue runs for every due
+   job and advance `next_run_at`;
 2. fail runs whose lease expired and whose attempt budget is spent;
-3. claim runs while concurrency permits and execute them on the blocking pool.
+3. if the scheduler lease is owned, claim runs while concurrency permits and execute them on the
+   blocking pool.
 
 The claim is one statement:
 
@@ -433,8 +446,32 @@ UPDATE job_runs SET status='running', worker=?, lease_until=?, started_at=...,
 RETURNING *;
 ```
 
-A worker that is killed mid-run leaves an expired lease; the next tick reclaims the run with
-`attempt + 1` and eventually fails it with a reason an operator can read.
+A claimed run has a heartbeat task that renews `lease_until` every `lease/3` while the job
+executes, so a long `metrics.flush`, `graph.checkpoint` or `catalog.persist` is not reclaimed by
+the same or another worker. If the heartbeat loses its claim, it stops; if the worker crashes,
+the lease eventually expires and the next tick reclaims the run with `attempt + 1` (or startup
+recovery expires it immediately after taking the data-directory lock).
+
+Completion and failure are fenced:
+
+```sql
+UPDATE job_runs SET status='succeeded', finished_at=?, lease_until=NULL, detail=?
+ WHERE id=? AND status='running' AND worker=? AND attempt=?
+   AND lease_until IS NOT NULL AND lease_until >= ?;
+```
+
+`complete_owned`/`fail_owned` return `false` when the claim was stolen or its lease expired, so a
+stalled worker that wakes after a reclaim cannot overwrite the newer result. The legacy
+`complete`/`fail` helpers remain only for one-claim compatibility and still require a live lease
+and `attempt = 1`.
+
+**Shutdown and `--no-workers`**: SIGINT/SIGTERM stops new claims, waits for in-flight runs to
+finish (their heartbeats keep the leases alive), then performs the final metric flush and graph
+checkpoint, and releases the scheduler lease last. Queued-but-unclaimed runs remain pending for
+the next worker start. With `--no-workers`, no periodic runtime starts and no scheduler lease is
+held; `POST /v1/jobs/{name}/run` claims the enqueued row directly, executes the job on the
+blocking pool, records `complete_owned`/`fail_owned`, and returns `queued: false` plus the
+terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding it).
 
 ## 7. Invariants worth not breaking
 
@@ -457,6 +494,12 @@ A worker that is killed mid-run leaves an expired lease; the next tick reclaims 
 10. **GC removes a segment file and its in-memory references atomically with respect to
     readers, and catalog cleanup follows.** Startup removes any row/file mismatch and reports
     it in `/v1/health`.
+11. **One writer per data directory.** The `data.lock` owner is the only process that may open
+    SQLite, WAL, snapshots or metric segments; a second live owner is refused before those
+    files are touched.
+12. **A job's terminal state is written only by its current fenced claim.** `worker`,
+    `attempt`, `status='running'` and a live `lease_until` must all still match; stale workers
+    cannot complete or fail a reclaimed run.
 
 ## 8. File formats at a glance
 
@@ -466,6 +509,7 @@ A worker that is killed mid-run leaves an expired lease; the next tick reclaims 
 | `snapshot.ncs` | `NCSNAP01` | interner, id counters, every version chain |
 | `seg-*.ncm` | `NCMSEG01` | per-series Gorilla blocks, zstd compressed |
 | `seg-*.ncm.sidecar` | (JSON) | transient symbol/owner/metric mapping for an in-flight flush; removed after segment row commit |
+| `data.lock` | (JSON) | single-writer owner (`pid`, `role`, `created_at_ms`, `token`); removed on graceful exit, reclaimed after crash |
 | `meta.db` | SQLite | catalog, watermarks, schedule, leases |
 
 Every container format is versioned and checksummed; the decoders are in

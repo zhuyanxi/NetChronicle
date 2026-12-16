@@ -208,8 +208,8 @@ durability acknowledgement:
 * Until a flush seals the buffer into a segment, acknowledged points can be lost on process
   crash, hard kill, or storage failure. There is no metric WAL in this release.
 * With `--no-workers` or repeated `metrics.flush` failures, nothing drains the buffer
-  automatically and the loss window grows. Trigger `POST /v1/jobs/metrics.flush/run`, or let
-  graceful shutdown perform the final flush.
+  automatically and the loss window grows. Trigger `POST /v1/jobs/metrics.flush/run` (it runs
+  synchronously when workers are disabled), or let graceful shutdown perform the final flush.
 * A flush keeps buffers readable and retains them through any failure before publication.
   On success the segment file, its recovery sidecar and catalog rows are durable and the
   segment becomes visible; retries reuse the same segment id and do not duplicate points.
@@ -540,9 +540,41 @@ interval semantics. Also the socket smoke test (`curl .../v1/capabilities`).
 }
 ```
 
-`POST /v1/jobs/{name}/run` enqueues a manual run:
+With background workers enabled, `POST /v1/jobs/{name}/run` enqueues a manual run:
 `{"queued": true, "run_id": 12, "job": "metrics.flush"}`.
-Manual runs are claimable by any process running the worker loop.
+The single server process's worker runtime claims and executes it; poll `GET /v1/jobs/{name}`
+until the matching run is terminal. `GET /v1/jobs/{name}` runs use the same object shape as
+`recent_runs` above.
+
+With `--no-workers` (or `NC_WORKERS=false`) periodic jobs do not fire, and the same endpoint
+executes the job synchronously in the request and returns the terminal result:
+
+```json
+{
+  "queued": false,
+  "run_id": 13,
+  "job": "metrics.flush",
+  "status": "succeeded",
+  "attempt": 1,
+  "worker": "host-1234-inline",
+  "detail": "sealed segment 1 with 2 series (129 bytes)",
+  "error": null
+}
+```
+
+A job whose execution fails synchronously is recorded as `status: "failed"` with `error` and is
+still returned with HTTP 200 (the same way a queued run later records failure); an unknown job
+is 404, and an internal claim/lease failure is 503. A manual run is never left silently pending.
+
+Jobs are owned by the single writer process. The server takes an exclusive data-directory lock
+(`data.lock`) and a second `serve` on the same directory exits with the owning PID. Within the
+process the scheduler lease is acquired with one atomic SQLite UPSERT; each claimed run carries a
+`(worker, attempt)` fencing token and a heartbeat-renewed `lease_until`. Long flushes,
+checkpoints and catalog rewrites are therefore not re-claimed, and a stale worker cannot complete
+or fail a run after its claim was stolen/expired (`attempt` increments on each reclaim). A
+graceful shutdown stops claiming, drains in-flight runs, performs the final metric flush/graph
+checkpoint, and releases leases last; queued-but-unclaimed runs remain pending for the next
+worker start.
 
 `graph.checkpoint` runs are single-flight within a process. Their run `detail` reports the
 snapshot size and the exact `commit_seq` covered by the snapshot, for example

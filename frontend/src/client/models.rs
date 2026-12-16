@@ -602,7 +602,7 @@ pub struct Job {
 #[derive(Debug, Clone, Deserialize)]
 pub struct JobRun {
     pub id: u64,
-    /// Present in `GET /v1/jobs` run lists; omitted by `GET /v1/jobs/{name}`.
+    /// Job name; included in both `/v1/jobs` and `/v1/jobs/{name}` runs.
     #[serde(default)]
     pub job: String,
     #[serde(default)]
@@ -662,6 +662,15 @@ pub struct RunJobResponse {
     pub queued: bool,
     pub run_id: u64,
     pub job: String,
+    /// Terminal status for a synchronous `--no-workers` manual run.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Free-form detail for a synchronous run.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// Failure message for a synchronous run.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

@@ -303,8 +303,9 @@ impl ApiClient {
         self.decode(value, &path)
     }
 
-    /// Polls a job until a manual run reaches a terminal status or the timeout
-    /// elapses. Used by the jobs page to report a run result synchronously.
+    /// Polls a queued manual run until it reaches a terminal status or the
+    /// timeout elapses. Used when background workers are enabled; with
+    /// `--no-workers` the run response already carries the terminal result.
     pub async fn wait_for_run(
         &self,
         job: &str,

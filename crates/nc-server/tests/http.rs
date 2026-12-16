@@ -745,12 +745,84 @@ async fn jobs_are_listed_and_manually_triggerable() {
     assert!(names.contains(&"catalog.persist"));
     assert!(names.contains(&"retention.gc"));
 
+    h.state
+        .db
+        .ingest_metrics(&[MetricSample {
+            owner: Owner::Relation(RelationId(1)),
+            metric: "rps".into(),
+            ts: 1_000,
+            value: 42.0,
+        }])
+        .unwrap();
+
+    // This harness runs with workers disabled, so a manual run executes
+    // synchronously and reports its terminal result in the response.
     let (s, v) = post(&h, "/v1/jobs/metrics.flush/run", json!({})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["queued"], true);
+    assert_eq!(v["queued"], false, "{v}");
+    assert_eq!(v["job"], "metrics.flush");
+    assert_eq!(v["status"], "succeeded", "{v}");
+    assert!(
+        v["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sealed segment"),
+        "{v}"
+    );
+    let run_id = v["run_id"].as_u64().expect("run_id");
+    assert_eq!(h.state.db.stats().segments, 1);
+    assert_eq!(h.state.db.metrics().buffered_points(), 0);
+
+    let (s, detail) = get(&h, "/v1/jobs/metrics.flush").await;
+    assert_eq!(s, StatusCode::OK, "{detail}");
+    let run = detail["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["id"].as_u64() == Some(run_id))
+        .expect("manual run in history");
+    assert_eq!(run["status"], "succeeded");
+    assert_eq!(run["attempt"], 1);
+    assert_eq!(run["job"], "metrics.flush");
+    assert!(run["worker"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("inline"));
+    assert!(run["queued_at"].as_i64().is_some());
+
+    // A second synchronous run has nothing left to seal.
+    let (s, v) = post(&h, "/v1/jobs/metrics.flush/run", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["queued"], false);
+    assert_eq!(v["status"], "succeeded");
+    assert_eq!(v["detail"], "nothing buffered");
 
     let (s, _v) = post(&h, "/v1/jobs/does.not.exist/run", json!({})).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn second_app_state_on_same_data_dir_fails_until_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cfg = ServerConfig {
+        data_dir: data_dir.clone(),
+        workers: false,
+        ..ServerConfig::default()
+    };
+    let first = AppState::open(cfg.clone()).unwrap();
+    let err = match AppState::open(cfg.clone()) {
+        Ok(_) => panic!("a second AppState must not open a locked data directory"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("locked by process"), "{err}");
+    assert!(err.contains("single-writer"), "{err}");
+    assert!(data_dir.join("data.lock").is_file());
+    assert!(data_dir.join("engine").join("data.lock").is_file());
+
+    drop(first);
+    assert!(!data_dir.join("data.lock").exists());
+    let _second = AppState::open(cfg).expect("lock released on drop");
 }
 
 #[tokio::test]

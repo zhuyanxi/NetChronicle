@@ -185,6 +185,7 @@ curl 'localhost:8080/v1/relations/7/metrics?name=rps&from=0&to=1800000000000000&
 
 ```text
 nc-data/
+  data.lock                 单写者独占锁（记录 PID 与角色；崩溃后由下一进程回收）
   engine/
     graph/
       snapshot.ncs          原子替换的图快照（受 crc32 校验保护）
@@ -220,6 +221,15 @@ curl localhost:8080/v1/jobs
 curl -X POST localhost:8080/v1/jobs/metrics.flush/run
 ```
 
+**单写者**：`serve` 会对数据目录持有独占的 `data.lock`；第二个进程尝试打开同一目录时会明确失败并报告占用者的 PID。
+进程内的调度器租约通过单条原子 SQLite UPSERT 获取；每个被 claim 的任务运行都带有 `(worker, attempt)` fencing
+令牌和心跳续租的 lease，因此长 flush/checkpoint 不会被重复 claim，过期 worker 也不能覆盖更新的结果。
+收到 SIGINT/SIGTERM 后，服务器会停止 claim 新任务、等待在途任务结束、完成最终 flush/checkpoint，最后才释放租约。
+
+使用 `--no-workers` 时周期任务不会自动运行：`POST /v1/jobs/{name}/run` 会在请求内同步执行任务，并返回
+`{"queued": false, "status": "succeeded"|"failed", "detail": ...}`；启用 workers 时同一端点只入队
+（`queued: true`、`run_id`），由 worker 运行时执行并写入任务历史。
+
 ---
 
 ## 配置
@@ -232,7 +242,7 @@ curl -X POST localhost:8080/v1/jobs/metrics.flush/run
 | `--bind` | `NC_BIND` | `127.0.0.1:8080` | 监听地址 |
 | `--anchor-stride` | `NC_ANCHOR_STRIDE` | `8` | 同一版本链中两个完整快照之间的版本数 |
 | `--sync-wal` | `NC_WAL_SYNC=always` | `deferred` | 每次提交都执行 fsync |
-| `--no-workers` | `NC_WORKERS=false` | 已启用 | 不运行后台运行时 |
+| `--no-workers` | `NC_WORKERS=false` | 已启用 | 不运行周期任务；手动触发改为同步执行 |
 | | `NC_RETENTION_DAYS` | `7` | 指标保留期限（天） |
 | | `NC_METRICS_FLUSH_SECS` | `10` | 刷新周期（秒） |
 | | `NC_CHECKPOINT_SECS` | `60` | 检查点周期（秒） |
@@ -267,7 +277,7 @@ cargo clippy --all-targets -- -D warnings
 * 尚无压缩整理（compaction）；数据保留以数据段为粒度执行。
 * p99 是精确计算的，因此需要从原始数据点解码；目前没有使用近似草图。
 * 没有身份验证。请绑定到回环地址，或将服务置于网关之后。
-* 不支持多写入者；调度器租约仅作参考，并不提供强制互斥。
+* 单写者通过 `data.lock` 强制执行：同一数据目录的第二个服务实例会启动失败；不支持多写者或分布式执行。
 * 指标点在 flush 成功前只存在于内存缓冲中，崩溃可能丢失未 flush 的点；启动对账可能隔离损坏的 segment，并通过降级的健康状态暴露问题。
 
 内部实现和设计理由见 [docs/architecture.md](docs/architecture.md)；设计决策及其与 AeonG、AletheiaDB 和 VMware 时态图的关联见 [docs/research/00-synthesis.md](docs/research/00-synthesis.md)。

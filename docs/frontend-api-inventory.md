@@ -16,6 +16,12 @@ Sources read: [README.md](../README.md), [docs/api.md](api.md), [docs/architectu
 
 > Scope note: the only file written inside the repository is this document. `frontend/` was not touched.
 
+> **Post-audit changes:** this document is a snapshot of commit `71c4411`. NC-008 (2026-12-16)
+> subsequently added the exclusive `data.lock` single-writer lock, atomic scheduler leases,
+> heartbeat-renewed/fenced job claims, graceful-shutdown draining, and synchronous manual runs for
+> `--no-workers`; the console now consumes the synchronous run response. Treat `docs/api.md` as the
+> current contract and this inventory as the historical audit behind the console.
+
 ---
 
 ## 0. Executive summary (what matters for the frontend)

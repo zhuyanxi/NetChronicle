@@ -1009,6 +1009,87 @@ async fn jobs_run_now_enqueues_waits_and_redirects_with_status() {
 }
 
 #[tokio::test]
+async fn jobs_run_now_synchronous_success_redirects_without_polling() {
+    let app = TestApp::with_handler(|request| {
+        if request.path == "/v1/jobs/metrics.flush/run" && request.method == "POST" {
+            return MockResponse::ok(
+                r#"{"queued":false,"run_id":44,"job":"metrics.flush","status":"succeeded","attempt":1,"worker":"host-1-inline","detail":"sealed segment 1 with 1 series (80 bytes)","error":null}"#,
+            );
+        }
+        canonical_handler(request)
+    });
+    let body = form(&[("job", "metrics.flush")]);
+    let response = app.post_form("/jobs", &body).await;
+    assert_eq!(response.status, StatusCode::SEE_OTHER);
+    let location = response.header("location").expect("location");
+    assert!(
+        location.contains("ran=metrics.flush"),
+        "location: {location}"
+    );
+    assert!(location.contains("run=44"), "location: {location}");
+    assert!(
+        location.contains("status=succeeded"),
+        "location: {location}"
+    );
+    assert!(location.contains("detail=sealed"), "location: {location}");
+
+    let follow = app.get(location).await;
+    assert_eq!(follow.status, StatusCode::OK);
+    assert_contains(
+        &follow.body,
+        &[
+            "Manual run succeeded",
+            "run #44",
+            "sealed segment 1 with 1 series (80 bytes)",
+        ],
+    );
+    let paths = app.backend.paths();
+    assert!(
+        paths
+            .iter()
+            .any(|path| path == "/v1/jobs/metrics.flush/run")
+    );
+    assert!(
+        !paths.iter().any(|path| path == "/v1/jobs/metrics.flush"),
+        "synchronous run must not poll the job detail endpoint: {paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn jobs_run_now_synchronous_failure_renders_error_flash() {
+    let app = TestApp::with_handler(|request| {
+        if request.path == "/v1/jobs/metrics.flush/run" && request.method == "POST" {
+            return MockResponse::ok(
+                r#"{"queued":false,"run_id":45,"job":"metrics.flush","status":"failed","attempt":1,"worker":"host-1-inline","detail":null,"error":"injected failure: segment write"}"#,
+            );
+        }
+        canonical_handler(request)
+    });
+    let body = form(&[("job", "metrics.flush")]);
+    let response = app.post_form("/jobs", &body).await;
+    assert_eq!(response.status, StatusCode::SEE_OTHER);
+    let location = response.header("location").expect("location");
+    assert!(location.contains("run=45"), "location: {location}");
+    assert!(location.contains("status=failed"), "location: {location}");
+
+    let follow = app.get(location).await;
+    assert_eq!(follow.status, StatusCode::OK);
+    assert_contains(
+        &follow.body,
+        &[
+            "Manual run failed",
+            "run #45",
+            "injected failure: segment write",
+        ],
+    );
+    let paths = app.backend.paths();
+    assert!(
+        !paths.iter().any(|path| path == "/v1/jobs/metrics.flush"),
+        "synchronous failure must not poll the job detail endpoint: {paths:?}"
+    );
+}
+
+#[tokio::test]
 async fn jobs_warns_when_workers_are_disabled() {
     let app = TestApp::with_handler(|request| {
         if request.path == "/v1/health" {
@@ -1023,8 +1104,8 @@ async fn jobs_warns_when_workers_are_disabled() {
     assert_contains(
         &response.body,
         &[
-            "workers disabled — manual runs stay pending",
-            "stays pending",
+            "workers disabled — manual runs execute synchronously",
+            "Periodic jobs do not fire automatically",
             "Run now",
         ],
     );
@@ -1071,6 +1152,7 @@ async fn api_page_renders_capabilities_endpoints_and_caveats() {
             "NC-011",
             "retention.gc",
             "No CORS",
+            "Single writer",
         ],
     );
     assert!(response.contains("17 endpoints"), "expected endpoint count");

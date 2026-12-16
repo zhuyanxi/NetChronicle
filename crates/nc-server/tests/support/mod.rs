@@ -159,6 +159,11 @@ impl ServerProcess {
         self.addr
     }
 
+    /// OS process id of the running server.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Contents of the captured server log.
     pub fn log_contents(&self) -> String {
         std::fs::read_to_string(&self.log_path).unwrap_or_default()

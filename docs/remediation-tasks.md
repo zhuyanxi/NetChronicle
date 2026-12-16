@@ -3,7 +3,7 @@
 - **生成日期**：2026-12-14（2026-12-15 纳入前端应用联动复核）
 - **依据**：2026-12-14 项目状态分析（只读审计 + 实测复现）；2026-12-15 前端应用（`frontend/`）审计
 - **范围**：`crates/nc-core`、`crates/nc-meta`、`crates/nc-server`、`frontend/`、`docs/`（含 `docs/frontend-api-inventory.md`）、`examples/`、`website/` 及工程化基建
-- **状态**：P0（NC-001–NC-005）已完成；P1 的 NC-006–NC-007 已完成（2026-12-15）；其余 P1/P2 待办；前端 app 已落地（2026-12-15，基于提交 `2827049` 复核）；完成时更新任务状态并附提交/PR 链接
+- **状态**：P0（NC-001–NC-005）已完成；P1 的 NC-006–NC-008 已完成（2026-12-15/16）；其余 P1/P2 待办；前端 app 已落地（2026-12-15，基于提交 `2827049` 复核）；完成时更新任务状态并附提交/PR 链接
 - **规模估算**：S（≤0.5 天）、M（1–2 天）、L（3–5 天），单人估算，仅用于排序参考
 
 ## 0. 优先级与执行约定
@@ -25,15 +25,15 @@ console 服务端调用全部 17 个 `/v1` JSON 端点（后端无 CORS）；页
 `frontend/e2e/tests/`；测试基线见 [frontend/docs/testing.md](../frontend/docs/testing.md)，后端 API 审计快照见
 [frontend-api-inventory.md](frontend-api-inventory.md)。
 
-复核基线（2026-12-15）：
+当前基线（2026-12-16，NC-008 完成后）：
 
-- 后端：默认 `cargo test --workspace` 102 passed / 4 ignored；`--all-features` 169 passed / 4 ignored。
-- 前端：74 个 Rust tests（29 unit + 15 routes + 30 pages）、`scripts/smoke.sh` 139 项 HTTP 检查、
+- 后端：默认 `cargo test --workspace` 113 passed / 4 ignored；`--all-features` 186 passed / 4 ignored。
+- 前端：76 个 Rust tests（29 unit + 15 routes + 32 pages）、`scripts/smoke.sh` 140 项 HTTP 检查、
   Playwright E2E 44 个用例（`frontend/docs/testing.md`）。
-- 工程缺口：前端 `cargo clippy --all-targets -- -D warnings` 在 Rust 1.99 下当前有 26 个 lint；
+- 工程缺口：前端 `cargo clippy --all-targets -- -D warnings` 在 Rust 1.99 下仍有 25 个 lib lint；
   前端 Rust tests/smoke/e2e 尚未接入 CI（NC-019）；`frontend/tests/fixtures` 需手工刷新。
 - 前端现有补偿/说明：`/api` 页与 README 显式提示 NC-009/NC-010/NC-011；“DURING/DIFF 无 `tx`、
-  双错误格式、OpenAPI 无 component schema、无认证/无 CORS、`--no-workers` 手动任务 pending”等
+  双错误格式、OpenAPI 无 component schema、无认证/无 CORS”等
   契约边界记录在 `frontend/README.md`、`/api` 页或 `docs/frontend-api-inventory.md`。这些必须随对应
   任务一起消除或改写。
 
@@ -59,7 +59,7 @@ console 服务端调用全部 17 个 `/v1` JSON 端点（后端无 CORS）；页
 2. **测试先行**：NC-001 建立的故障注入/崩溃测试是 P0 修复的验收依据；每个 P0 缺陷先有可稳定复现的失败用例，修复后转绿。
 3. **不允许仅靠人工验证**：涉及崩溃、并发、失败路径的验收必须自动化；测试不能依赖 `sleep` 碰运气，使用 failpoint、channel、条件变量或子进程 `SIGKILL`。
 4. **契约与文档同改**：涉及 API 语义、配置、错误码、状态统计的变更，必须在同一提交内更新 `README.md`、`README.zh-CN.md`、`docs/api.md`、`docs/architecture.md` 与测试。
-5. **默认单写者**：在 NC-008 完成前，不将跨进程共享数据目录视为支持能力；该能力未实现时不得在文档/注释中暗示可用。
+5. **默认单写者**：NC-008 已通过 `data.lock` 强制执行单写者；文档/注释不得暗示多个进程可共享同一数据目录或任意进程可 claim 任务。
 6. **流程前置说明**：Git 与 LICENSE 已落地（2026-12-15 复核）；NC-019 的剩余重点为 CI、双工具链、rustdoc、测试计数与前端门禁。它按运行时风险列为 P2，但属于所有改动的工作流前置，应尽早完成。
 7. **范围控制**：本清单只覆盖状态分析中识别的问题；compaction、t-digest、增量快照、多写者、指标事务时间等列入末尾 Backlog，不在本轮顺手扩张。
 8. **前端 app 同步**：涉及 API/CLI 契约、错误/状态字段、已知缺陷修复或页面文案的任务，必须先按 1.1 判断前端联动；标为“需改”的任务必须包含对应 `frontend/` 改动与测试，已修复缺陷不得继续在 `/api`、页面提示或 README 中作为“known issue”保留。
@@ -76,7 +76,7 @@ console 服务端调用全部 17 个 `/v1` JSON 端点（后端无 CORS）；页
 | 5 | NC-005 | P0 | checkpoint 原子协议、单飞互斥与失败重挂 | NC-001, NC-002, NC-004 | M | 已完成 | 仅回归 |
 | 6 | NC-006 | P1 | 指标 ACK/flush 可见性与失败恢复 | NC-001 | M | 已完成 | 已完成适配 |
 | 7 | NC-007 | P1 | 指标 segment/SQLite catalog 一致性、启动对账与 GC 安全 | NC-001, NC-006 | L | 已完成 | 已完成适配 |
-| 8 | NC-008 | P1 | 单写者目录锁、worker 租约与任务生命周期保护 | NC-001, NC-005, NC-007 | M | 待办 | 需改 |
+| 8 | NC-008 | P1 | 单写者目录锁、worker 租约与任务生命周期保护 | NC-001, NC-005, NC-007 | M | 已完成 | 已完成适配 |
 | 9 | NC-009 | P1 | PATH 查询正确性与 metric 窗口语义 | NC-001 | M | 待办 | 需改 |
 | 10 | NC-010 | P1 | DURING 端点不变量与同 `vt_from` 纠正/零长度版本 | NC-001 | S/M | 待办 | 需改 |
 | 11 | NC-011 | P1 | 变更 feed 分页游标、重启/溢出 gap 语义 | NC-001 | S/M | 待办 | 需改 |
@@ -98,14 +98,14 @@ console 服务端调用全部 17 个 `/v1` JSON 端点（后端无 CORS）；页
 
 | ID | 前端结论 | 主要路由 / 前端模块 | 必须联动内容（摘要） |
 |---|---|---|---|
-| NC-001 | 无代码改动（已有独立测试基座） | `frontend/tests`、`scripts/smoke.sh`、`scripts/e2e.sh` | 前端已有 74 Rust tests / 139 smoke / 44 e2e；由 NC-019 接入 CI，后续契约修复时刷新夹具。 |
+| NC-001 | 无代码改动（已有独立测试基座） | `frontend/tests`、`scripts/smoke.sh`、`scripts/e2e.sh` | 前端已有 76 Rust tests / 140 smoke / 44 e2e；由 NC-019 接入 CI，后续契约修复时刷新夹具。 |
 | NC-002 | 仅回归 | `/`、`/changes` | 重启后 WAL 恢复与 change-ring 空态提示无需改动；跑前端 smoke/e2e 重启场景。 |
 | NC-003 | 仅回归 | 种子/夹具 | 前端依赖全新 data-dir 的固定初始 ID；保持 fresh-dir 夹具，不跨重启硬编码 ID。 |
 | NC-004 | 已完成适配 | `/write` | 批量错误保留草稿、整批回滚/非幂等说明已在；NC-014 后复核错误信封与文案。 |
 | NC-005 | 仅回归 | `/jobs`、`/` | checkpoint 实际 `commit_seq`/WAL 截断已作为 `detail` 展示；回归 jobs/关机路径。 |
 | NC-006 | 已完成适配 | `/write`、`/metrics`、`/api` | ACK 缓冲与持久性文案已在；核对最终措辞，可选补 flush 失败重试说明。 |
 | NC-007 | 已完成适配 | `/`、`/api`、`client/models.rs` | `metrics_reconciliation`（含 sidecar 字段）、降级 health 与 warnings 已渲染；可选展示细分计数。 |
-| NC-008 | 需改 | `/jobs`、`client/{mod,models}.rs`、`stack.sh`、测试 | `--no-workers` 手动任务语义、run 状态/字段、锁/优雅关机说明与 jobs 测试。 |
+| NC-008 | 已完成适配 | `/jobs`、`client/{mod,models}.rs`、`stack.sh`、测试 | 同步 run 响应与 workers-disabled 文案已落地；`/api` 单写者说明、`stack.sh` 锁/优雅退出提示、jobs 测试与 smoke/e2e 已更新。 |
 | NC-009 | 需改 | `/path`、`/traverse`、`/api`、测试 | 删除 NC-009 告警/规避；对齐 metric 窗口契约；更新 fixtures、e2e、README。 |
 | NC-010 | 需改 | `/graph` DURING、`/history`、`/api`、测试 | 移除 NC-010a/010b 告警与零长度兜底；按最终 DURING props/区间与 history 语义更新展示与测试。 |
 | NC-011 | 需改 | `/changes`、`/` 预览、`client/models.rs`、`/api` | 新 cursor/gap 契约、移除 NC-011 告警与大 limit 规避、resync 状态与 URL/测试同步。 |
@@ -220,9 +220,9 @@ flowchart TD
 
 **前端联动批次（与后端任务同批交付，不单独排到末尾）**：
 
-- **已完成适配，复核即可**：NC-004、NC-006、NC-007。
+- **已完成适配，复核即可**：NC-004、NC-006、NC-007、NC-008。
 - **仅回归**：NC-002、NC-003、NC-005、NC-015、NC-016；NC-001 的前端测试基座由 NC-019 接入门禁。
-- **需改前端**：NC-008（`--no-workers`/job 生命周期）、NC-009（移除 PATH 告警）、NC-010（DURING/history 语义）、NC-011（changes cursor/gap）、NC-012（DURING/DIFF `tx`）、NC-013（存在性/limit/truncated/排序/分页）、NC-014（统一错误与校验）、NC-018（anchors/OpenAPI/capabilities/job payload）、NC-021（BFF 鉴权/超时/健康）。
+- **需改前端**：NC-009（移除 PATH 告警）、NC-010（DURING/history 语义）、NC-011（changes cursor/gap）、NC-012（DURING/DIFF `tx`）、NC-013（存在性/limit/truncated/排序/分页）、NC-014（统一错误与校验）、NC-018（anchors/OpenAPI/capabilities/job payload）、NC-021（BFF 鉴权/超时/健康）。
 - **轻量联动**：NC-017（启动脚本/配置文档）、NC-019（双工作区 CI/工具链/夹具门禁）、NC-020（website/examples 链接到现有 console）、NC-022（文档/截图/发布收口）。
 - **同步节奏**：NC-009/010/011 完成时立即删除前端对应 workaround 与告警；NC-012/013/014 确定契约后刷新 `frontend/tests/fixtures/` 与 mock；NC-018/021 完成后统一更新 `/api` 页与 README，再由 NC-022 生成截图与发布说明。
 
@@ -233,7 +233,7 @@ flowchart TD
 - **规模**：M ｜ **状态**：已完成
 - **依赖**：无
 - **主要文件**：`crates/nc-core/tests/`、`crates/nc-server/tests/`、测试辅助模块；可能为故障注入新增 Cargo feature 或内部 hook
-- **前端联动（2026-12-15 复核）**：**无代码改动**。前端已有独立测试基座（`frontend/tests` 74 Rust tests、`frontend/scripts/smoke.sh` 139 项检查、`frontend/e2e` 44 个 Playwright 用例），但不属于根 Cargo workspace；其 CI 接入、夹具刷新与测试计数由 NC-019/NC-022 收口。后续后端复现转绿时同步更新前端 fixtures 与断言（见 NC-009/010/011）。
+- **前端联动（2026-12-15 复核）**：**无代码改动**。前端已有独立测试基座（`frontend/tests` 当前 76 Rust tests、`frontend/scripts/smoke.sh` 140 项检查、`frontend/e2e` 44 个 Playwright 用例），但不属于根 Cargo workspace；其 CI 接入、夹具刷新与测试计数由 NC-019/NC-022 收口。后续后端复现转绿时同步更新前端 fixtures 与断言（见 NC-009/010/011）。
 
 **问题**：现有 85 个测试主要覆盖顺序 happy path，没有崩溃注入、并发 checkpoint/flush/GC、重启后再写入、失败后恢复等测试；导致 WAL、checkpoint、提交原子性等问题长期未被发现。
 
@@ -478,10 +478,10 @@ flowchart TD
 
 ### NC-008 — 单写者目录锁、worker 租约与任务生命周期保护 `P1`
 
-- **规模**：M ｜ **状态**：待办
+- **规模**：M ｜ **状态**：已完成（2026-12-16）
 - **依赖**：NC-001, NC-005, NC-007
 - **主要文件**：`crates/nc-server/src/state.rs`、`crates/nc-core/src/db.rs`、`crates/nc-meta/src/jobs.rs`、`crates/nc-server/src/workers/mod.rs`、`crates/nc-server/src/main.rs`、`crates/nc-server/src/api/admin.rs`、`frontend/src/app/_console/jobs.rs`、`frontend/src/client/{mod,models}.rs`、`frontend/tests/pages.rs`、`frontend/scripts/{stack.sh,smoke_check.py}`、`frontend/README.md`
-- **前端联动（2026-12-15 复核）**：**需改**。前端 `/jobs`、概览 jobs 区和客户端轮询依赖 `--no-workers` 及 job run 响应/状态契约：① 若 `--no-workers` 手动任务改为同步返回结果或明确 409/503，更新 `RunJobResponse`/`run_job`/`wait_for_run`、`/jobs` 提交流程、flash/超时文案与当前“workers disabled — manual runs stay pending”提示；② 若 run 增加 lease/fencing/终态/字段，更新 `JobRun`/`JobDetail` 模型、终态集合、状态样式与 run history，并清理 `wait_for_run_via_list` 兜底/陈旧注释；③ `stack.sh`/`dev.sh`/README 说明单写者锁启动失败、优雅关机等待与 worker 开关；④ jobs mock 测试、smoke、e2e 同步。
+- **前端联动（已完成适配，2026-12-16；原复核结论：需改）**：① `RunJobResponse` 增加 `status/detail/error`，`/jobs` 对 `queued:false` 同步响应直接 PRG 跳转（不轮询），同步失败渲染 error flash；移除 `wait_for_run_via_list` 兜底与陈旧注释；`JobRun.job` 注释/`/v1/jobs/{name}` 字段对齐。② 更新 workers-disabled 告警/超时/失败文案为“manual runs execute synchronously；periodic jobs do not fire”，`/api` 增加单写者/手动任务说明；`stack.sh` 支持 `NC_NO_WORKERS=1`、锁冲突提示与 20s 优雅退出等待；README/testing 文档同步。③ 新增同步成功/失败 page 测试（jobs 相关 page 测试共 6 个），fixture 补齐 `job/worker/queued_at`，smoke 增加单写者文案断言，e2e jobs 2 个用例去除对历史 run 的前置依赖并更新标题。④ 前端 76 Rust tests、140 smoke、44 e2e 全通过。
 
 **问题**：数据目录没有进程锁，但代码/注释按“多进程共享 SQLite、任意进程 claim”描述；两个进程共享目录会双写 WAL/segment 并互相 truncate。Worker 租约固定 15s 且无续租/fencing，长 flush/checkpoint 可能被再次 claim 并发执行；`complete`/`fail` 不校验 owner/lease；关机未等待在途任务；`--no-workers` 下手动任务永远 `pending`。
 
@@ -502,6 +502,18 @@ flowchart TD
 - 无租约过期重入、无 stale worker 覆盖完成状态、关机无在途任务竞争。
 - `--no-workers` 手动任务行为与 help/docs 一致；新增测试通过。
 - 前端 `/jobs` 在 workers 关闭、锁冲突/优雅关机、run 状态变化下与后端最终语义一致；相关前端 Rust 测试、smoke 与 e2e jobs 用例通过。
+
+**实施记录（2026-12-16）**：
+
+- **目录锁**：新增 `crates/nc-core/src/dir_lock.rs`（`DataDirLock`，纯 std + serde，`#![forbid(unsafe_code)]` 兼容）：`data.lock` 记录 `{pid, role, created_at_ms, token}`，`create_new(true)` 原子创建并 fsync；失效/损坏锁通过 `data.lock.reclaim` guard 串行回收，PID 存活检测兼容 Linux `/proc` 与 `kill -0`（EPERM 视为存活；无法探测时保守拒绝）；`Drop` 仅删除 token 匹配的锁。`AppState::open` 在数据目录根获取 `server` 锁并新增 shutdown watch channel；`Database::open` 在 engine 目录获取 `engine` 锁；第二实例返回包含占用 PID、role、创建时间、锁路径与 single-writer 说明的错误。`AppState::open` 持锁后调用 `Scheduler::recover_after_restart` 清除前驱 lease 并将残留 `running` 行置为即时可 reclaim（attempt 保留并在 claim 时递增），避免重启后等待旧 lease 过期。`--no-workers` 不再启动周期 worker；CLI help 说明已更新为“Disable periodic background workers; manual job runs then execute synchronously inside the HTTP request”。
+- **调度器与 fencing**：`Scheduler::acquire_lease` 改为单条条件 `INSERT … ON CONFLICT DO UPDATE … WHERE leases.owner = excluded.owner OR leases.expires_at < ?`，消除 SELECT→UPDATE TOCTOU。新增 `claim_run`（精确 claim 指定 run，供同步手动执行）、`renew_run`、`complete_owned`、`fail_owned`、`recover_after_restart`；`complete_owned`/`fail_owned` 在同一事务中要求 `status='running' AND worker=? AND attempt=? AND lease_until >= now`，成功后更新 job 汇总；陈旧/过期返回 `false` 且不覆盖状态。保留 `complete`/`fail` 兼容签名供既有调用方与测试使用，但仅允许 `attempt=1` 且 live lease（陈旧 attempt/过期返回错误）。`claim`/`claim_run` 仍为原子条件 UPDATE + RETURNING，过期重领 attempt+1。
+- **Worker 生命周期**：`workers::spawn` 仍返回 `JoinHandle<()>`；循环持有 scheduler lease（owner 才入队/claim），使用 `JoinSet` 管理在途任务，长任务启动心跳每 `lease/3`（钳制 10ms–5s）调用 `renew_run`；完成/失败通过 `complete_owned`/`fail_owned`，lease 丢失时记录 warn 并丢弃结果。收到 `AppState::request_shutdown()`（watch）后停止 claim、等待所有在途任务完成，再退出；`--no-workers` 下 api handler 走 `claim_run` + `spawn_blocking(run_job_sync)` + fenced 完成/失败，返回 `queued:false, status, attempt, worker, detail, error`（执行失败亦以 HTTP 200 + `status:"failed"` 记录，不静默 pending）。`main::serve` 在 serve 返回后先 request_shutdown、await worker drain，再执行最终 `flush_metrics`/`checkpoint_graph`/`sync_wal`，最后 `release_lease("scheduler", …)`；`GET /v1/jobs/{name}` 的 runs 补齐 `job/worker/queued_at`。
+- **测试**：
+  - `nc-meta/tests/scheduler.rs`：新增 6 个（原子 lease 并发竞争、`claim_run` 精确选择、心跳续租防重领、live lease/current attempt 校验、stale worker 提交拒绝、legacy helper 拒绝陈旧 attempt/过期）；原 8 个保持通过。
+  - `nc-core`：`dir_lock` 3 个单测（互斥/释放、陈旧锁回收、损坏锁回收）+ `engine.rs` `database_directory_lock_rejects_a_second_engine`。
+  - `nc-server/tests/http.rs`：更新 `jobs_are_listed_and_manually_triggerable`（同步 flush 成功/无缓冲/历史字段）并新增 `second_app_state_on_same_data_dir_fails_until_released`；`crash_recovery.rs` 新增 6 个：真实双 server 锁失败 + SIGKILL 陈旧锁回收/PID 校验、no-workers 同步真实进程结果、同步失败后重试、短 lease 长任务心跳防重入、关机 drain 且不 claim 下一条、重启即时恢复 orphan run + stale fencing。
+  - 前端：新增 2 个 page 测试（同步成功不轮询、同步失败 error flash）；更新 workers-disabled 文案断言、fixture、smoke 单写者断言、e2e jobs 稳定性；`stack.sh` 支持 `NC_NO_WORKERS=1`。
+- **验证**：默认 `cargo test --workspace` **113 passed / 4 ignored / 0 failed**；`--all-features` **186 passed / 4 ignored / 0 failed**；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；前端 `cargo fmt --all -- --check`、`cargo test` **76 passed**（29+15+32）、`./scripts/smoke.sh` **140/140**、`./scripts/e2e.sh` **44/44**；文档同步：`README.md`/`README.zh-CN.md`、`docs/architecture.md`、`docs/api.md`、`docs/testing.md`、`frontend/README.md`、`frontend/docs/testing.md`、`frontend/src/app/_console/api.rs`、`docs/frontend-api-inventory.md` 顶部审计说明。
 
 ---
 
@@ -772,9 +784,9 @@ flowchart TD
 - **规模**：S/M ｜ **状态**：待办（建议最早并行启动）
 - **依赖**：无（Git/LICENSE 已落地；流程上建议在其他代码任务前完成 CI/前端门禁最小集）
 - **主要文件**：仓库根、`.github/workflows/`（新增）、`.gitignore`、`LICENSE`、`README.md`、`README.zh-CN.md`、`crates/*/lib.rs`、`Cargo.toml`、`frontend/Cargo.toml`、`frontend/scripts/`、`frontend/tests/`、`frontend/README.md`、`frontend/docs/testing.md`
-- **前端联动（2026-12-15 复核）**：**需改（CI/工具链）**。前端是独立 Cargo workspace（edition 2024，Rust 1.99，Topcoat 0.12.1），后端根 workspace MSRV 为 1.82；当前根 CI/命令不覆盖前端。前端 74 Rust tests、139 smoke checks、44 Playwright tests 未入 CI；且 `cd frontend && cargo clippy --all-targets -- -D warnings` 在 Rust 1.99 下报 26 个 lint（`collapsible_if` 等），需先清理或暂以 `cargo check` 过渡。`frontend/tests/fixtures` 依赖手工刷新，需要 fixture/契约门禁。
+- **前端联动（2026-12-15 复核）**：**需改（CI/工具链）**。前端是独立 Cargo workspace（edition 2024，Rust 1.99，Topcoat 0.12.1），后端根 workspace MSRV 为 1.82；当前根 CI/命令不覆盖前端。前端 76 Rust tests、140 smoke checks、44 Playwright tests 未入 CI；且 `cd frontend && cargo clippy --all-targets -- -D warnings` 在 Rust 1.99 下仍有 25 个 lib lint（`collapsible_if` 等），需先清理或暂以 `cargo check` 过渡。`frontend/tests/fixtures` 依赖手工刷新，需要 fixture/契约门禁。
 
-**问题**：Git 与 Apache-2.0 `LICENSE` 已于 2026-12-15 落地；当前无 CI、无 MSRV 验证、无 benchmark/崩溃测试门禁；根 `.gitignore` 已含默认数据目录，但需核对前端产物（`frontend/target`、`frontend/e2e/node_modules` 已由 `frontend/.gitignore` 覆盖）；README 测试数 84 与当前后端默认 102（all-features 169）及前端 74 不符；`cargo doc` 仍有 3 个 intra-doc 链接警告。前端独立 workspace 与后端 1.82 MSRV 不同（需 Rust 1.99），尚不在根 CI/命令中，smoke/e2e 未纳入门禁。
+**问题**：Git 与 Apache-2.0 `LICENSE` 已于 2026-12-15 落地；当前无 CI、无 MSRV 验证、无 benchmark/崩溃测试门禁；根 `.gitignore` 已含默认数据目录，但需核对前端产物（`frontend/target`、`frontend/e2e/node_modules` 已由 `frontend/.gitignore` 覆盖）；README 测试数 84 与当前后端默认 113（all-features 186）及前端 76 不符；`cargo doc` 仍有 3 个 intra-doc 链接警告。前端独立 workspace 与后端 1.82 MSRV 不同（需 Rust 1.99），尚不在根 CI/命令中，smoke/e2e 未纳入门禁。
 
 **工作项**：
 
@@ -782,8 +794,8 @@ flowchart TD
 2. 核对已落地的 Apache-2.0 `LICENSE` 与必要 NOTICE；核对各 `Cargo.toml` repository/authors/description。
 3. 建立 CI（GitHub Actions 或等价）：后端 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo test --workspace --all-features`、`cargo doc --workspace --no-deps`（修完警告后可 `RUSTDOCFLAGS=-D warnings`）、`--locked` 校验；可选 `cargo test --release`、`cargo-deny`。
 4. MSRV/工具链：固定/验证后端 Rust 1.82 与依赖兼容性；前端单独验证 Rust 1.99（edition 2024）；不要用根 `rust-toolchain.toml` 强制 1.99 而破坏后端 MSRV；可用 CI matrix 或 `frontend/rust-toolchain.toml`，记录决策。
-5. 修正 3 个 rustdoc 链接警告；README/zh 测试数改为准确值或去掉硬编码（当前后端默认 102 / all-features 169、前端 74；如保留数字需说明命令）；`frontend/docs/testing.md` 与 `frontend/README.md` 同步。
-6. 前端 CI 门禁：独立 job 执行 `cd frontend && cargo fmt --all -- --check`、清理 26 个 Rust 1.99 clippy lint 后执行 `cargo clippy --all-targets -- -D warnings`、`cargo test`；`scripts/bundle.sh` 后运行 `scripts/smoke.sh`（需 Python 3 与后端二进制）；Playwright e2e（Node + Chrome）作为独立/定时 job 或明确手动门禁；缓存两层 Cargo target 与 npm。
+5. 修正 3 个 rustdoc 链接警告；README/zh 测试数改为准确值或去掉硬编码（当前后端默认 113 / all-features 186、前端 76；如保留数字需说明命令）；`frontend/docs/testing.md` 与 `frontend/README.md` 同步。
+6. 前端 CI 门禁：独立 job 执行 `cd frontend && cargo fmt --all -- --check`、清理 25 个 Rust 1.99 lib lint 后执行 `cargo clippy --all-targets -- -D warnings`、`cargo test`；`scripts/bundle.sh` 后运行 `scripts/smoke.sh`（需 Python 3 与后端二进制）；Playwright e2e（Node + Chrome）作为独立/定时 job 或明确手动门禁；缓存两层 Cargo target 与 npm。
 7. 前端契约夹具门禁：定义 `frontend/tests/fixtures/` 刷新流程/检查（避免夹具长期偏离后端）；后端契约任务合入时要求运行前端 Rust 测试；e2e/截图可按门禁或人工执行；记录已知缺口（跨浏览器、视觉回归、负载测试）。
 
 **验收标准**：
@@ -800,7 +812,7 @@ flowchart TD
 - **规模**：S/M ｜ **状态**：待办
 - **依赖**：NC-012, NC-014, NC-018
 - **主要文件**：`website/`、`examples/smoke.ps1`、`examples/sweep.json`、`examples/README.md`、`README.md`、`README.zh-CN.md`、`frontend/README.md`（链接/文案）、`frontend/scripts/{dev.sh,stack.sh}`（文档引用）
-- **前端联动（2026-12-15 复核）**：**需改（网站/文档/示例；console 本体复用）**。现有 `frontend/` 已是完整 Topcoat 控制台（10 个页面、覆盖 17 个 JSON 端点、`scripts/dev.sh|stack.sh|smoke.sh|e2e.sh` 可一键启动/验证），因此 NC-020 不再采用“方案 B 另立前端任务/新建 UI”；website 保持纯静态，只需更新定位、启动说明与到 console 的入口链接；`examples/smoke.ps1` 与 console 的 139 项 smoke 互补，需在 README 说明各自适用场景。不要重复实现 UI 或改动 console 业务代码。
+- **前端联动（2026-12-15 复核）**：**需改（网站/文档/示例；console 本体复用）**。现有 `frontend/` 已是完整 Topcoat 控制台（10 个页面、覆盖 17 个 JSON 端点、`scripts/dev.sh|stack.sh|smoke.sh|e2e.sh` 可一键启动/验证），因此 NC-020 不再采用“方案 B 另立前端任务/新建 UI”；website 保持纯静态，只需更新定位、启动说明与到 console 的入口链接；`examples/smoke.ps1` 与 console 的 140 项 smoke 互补，需在 README 说明各自适用场景。不要重复实现 UI 或改动 console 业务代码。
 
 **问题**：`website/` 是纯静态文档/落地页，仅通过相对路径 `fetch` 读取 Markdown，画布/时间轴为硬编码演示帧，未调用 API，且 README/docs 未说明如何启动、也未链接现有 `frontend/` 控制台；`nc-server` 没有静态路由。`examples/smoke.ps1` 的 `rps >= 200` 高于 `sweep.json` 所有 rps（实测最高约 158），指标 TRAVERSE 实际只演示到起点；脚本无断言、无就绪等待。
 
@@ -906,12 +918,12 @@ cargo run -- demo --data-dir "$(mktemp -d)/nc-demo"
 
 # 前端（frontend/ 是独立 Cargo workspace，需要 Rust 1.99；后端 MSRV 1.82）
 (cd frontend && cargo fmt --all -- --check)
-(cd frontend && cargo test)            # 74 Rust tests（mock backend）
-(cd frontend && ./scripts/smoke.sh)    # 真实栈 HTTP smoke（139 checks，需 Python 3 + 后端二进制）
+(cd frontend && cargo test)            # 76 Rust tests（mock backend）
+(cd frontend && ./scripts/smoke.sh)    # 真实栈 HTTP smoke（140 checks，需 Python 3 + 后端二进制）
 (cd frontend && ./scripts/e2e.sh)      # Playwright 44 tests（需 Node + Chrome；可作独立/定时 job）
 ```
 
-崩溃/并发专项测试在 NC-001 中提供独立入口（当前已通过 `--all-features` 纳入常规套件）；benchmark 在 NC-015 中提供独立入口。前端 `cargo clippy --all-targets -- -D warnings` 当前在 Rust 1.99 下有 26 个 lint，NC-019 清理后再纳入必过门禁；`frontend/e2e` 需要 Node/Chrome，若 CI 不装浏览器则保留为定时/人工门禁并在测试文档记录。
+崩溃/并发专项测试在 NC-001 中提供独立入口（当前已通过 `--all-features` 纳入常规套件）；benchmark 在 NC-015 中提供独立入口。前端 `cargo clippy --all-targets -- -D warnings` 当前在 Rust 1.99 下仍有 25 个 lib lint，NC-019 清理后再纳入必过门禁；`frontend/e2e` 需要 Node/Chrome，若 CI 不装浏览器则保留为定时/人工门禁并在测试文档记录。
 
 ## 8. Backlog（本轮不做，需另行设计/排期）
 

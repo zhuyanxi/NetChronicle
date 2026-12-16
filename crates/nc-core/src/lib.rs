@@ -31,6 +31,7 @@
 
 pub mod codec;
 pub mod db;
+pub mod dir_lock;
 pub mod error;
 #[cfg(feature = "test-failpoints")]
 pub mod failpoints;
@@ -43,6 +44,7 @@ pub mod query;
 pub use db::{
     Catalog, CheckpointReport, Database, DbConfig, DbStats, MetricRecovery, SegmentRow, SeriesRow,
 };
+pub use dir_lock::DataDirLock;
 pub use error::{NcError, NcResult};
 pub use graph::store::IdKind;
 pub use model::{

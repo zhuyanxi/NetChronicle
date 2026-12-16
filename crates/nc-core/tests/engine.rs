@@ -629,3 +629,22 @@ fn metrics_gc_drops_old_segments() {
     assert_eq!(db.stats().segments, 1);
     assert_eq!(cat.load_segments().unwrap().len(), 1);
 }
+
+#[test]
+fn database_directory_lock_rejects_a_second_engine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let cat = Arc::new(MemCatalog::default());
+    let first = Database::open(&dir, cfg(), Some(cat.clone() as Arc<dyn Catalog>)).unwrap();
+    let err = match Database::open(&dir, cfg(), Some(cat.clone() as Arc<dyn Catalog>)) {
+        Ok(_) => panic!("a second Database must not open a locked engine directory"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("locked by process"), "{err}");
+    assert!(err.contains("single-writer"), "{err}");
+    assert!(dir.join("data.lock").is_file());
+
+    drop(first);
+    assert!(!dir.join("data.lock").exists());
+    let _second = Database::open(&dir, cfg(), Some(cat as Arc<dyn Catalog>)).unwrap();
+}

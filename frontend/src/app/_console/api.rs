@@ -58,7 +58,7 @@ const ENDPOINTS: [Endpoint; 17] = [
     Endpoint {
         method: "POST",
         path: "/v1/jobs/{name}/run",
-        purpose: "Queue a manual job run",
+        purpose: "Queue a manual run (workers enabled) or execute it synchronously (workers disabled)",
         shortcut: Some(("/jobs", "Jobs")),
     },
     Endpoint {
@@ -413,6 +413,8 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 <dd>"The backend sends no CORS headers and answers OPTIONS with 405. The browser never calls it directly; this console proxies every request server-side through its Rust HTTP client."</dd>
                                 <dt>"Job timestamps"</dt>
                                 <dd>"Job timestamps (last_run_at, next_run_at, queued_at, started_at, finished_at) are epoch milliseconds, while every other API timestamp is epoch microseconds. The jobs page formats them with format_ts_ms and multiplies by 1000 before format_relative."</dd>
+                                <dt>"Single writer & manual jobs"</dt>
+                                <dd>"Only one netchronicle serve process may own a data directory; a second instance fails on data.lock with the owner PID. With workers enabled, manual runs are queued and polled; with --no-workers, POST /v1/jobs/{name}/run executes synchronously and returns the terminal status, while periodic jobs do not fire. Graceful shutdown stops claiming new runs and drains in-flight jobs before the final flush/checkpoint."</dd>
                                 <dt>"Metrics overlay"</dt>
                                 <dd>"metrics=true on GET /v1/graph/as-of is silently ignored unless both from and to are supplied; overlay keys are limited to .avg, .max and .p99. Use GET /v1/relations/{id}/metrics for raw or stepped series and the full summary."</dd>
                                 <dt>"Change feed"</dt>

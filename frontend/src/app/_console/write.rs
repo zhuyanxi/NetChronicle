@@ -458,7 +458,7 @@ async fn write_screen(cx: &Cx, model: WriteModel) -> Result<impl View> {
                     <div class="alert-body">
                         <p class="alert-title">"Metrics batch accepted (buffered)"</p>
                         <p>(metrics_summary.as_str())</p>
-                        <p class="form-note">"accepted counts point values in the in-memory hot buffer, not durable storage: points become durable after metrics.flush or a graceful shutdown. A hard kill before flush can lose them, and --no-workers never auto-flushes."</p>
+                        <p class="form-note">"accepted counts point values in the in-memory hot buffer, not durable storage: points become durable after metrics.flush or a graceful shutdown. A hard kill before flush can lose them. With --no-workers nothing flushes automatically; Run now on metrics.flush executes synchronously, and graceful shutdown still flushes."</p>
                         <div class="row wrap">
                             <a class="btn btn-sm btn-ghost" href="/jobs">"Open jobs"</a>
                             <a class="btn btn-sm btn-ghost" href="/graph">"Open graph"</a>
@@ -598,7 +598,7 @@ async fn write_screen(cx: &Cx, model: WriteModel) -> Result<impl View> {
                                 <li><strong>"Graph writes are not idempotent. "</strong>"Resending an entity or relation event appends another version; repeated valid_from values can leave a zero-length predecessor. Use unique valid_from/observed_at values and do not blindly retry graph batches."</li>
                                 <li><strong>"Upserts replace props; props are flat scalars. "</strong>"Send the complete property map on every update; nested objects or arrays are rejected with 422. A delete needs op:delete, or no props and no op. Always send props:{} or op:upsert when you mean an upsert."</li>
                                 <li><strong>"Relations auto-create endpoints by default. "</strong>"Set auto_create_entities:false to require both endpoints; a missing endpoint then rolls back the whole batch with 404."</li>
-                                <li><strong>"Metrics ACK is buffered, not durable. "</strong>"accepted counts point values in the in-memory hot buffer; points become durable after metrics.flush or a graceful shutdown. A hard kill before flush can lose them, and --no-workers never auto-flushes."</li>
+                                <li><strong>"Metrics ACK is buffered, not durable. "</strong>"accepted counts point values in the in-memory hot buffer; points become durable after metrics.flush or a graceful shutdown. A hard kill before flush can lose them. With --no-workers nothing flushes automatically; Run now on metrics.flush executes synchronously, and graceful shutdown still flushes."</li>
                                 <li><strong>"Unknown relations are skipped and counted. "</strong>"Metric entries are matched by relation identity (src, dst, type). Unknown identities are counted per entry in skipped_unknown_relations with up to five examples; create the relations first."</li>
                                 <li><strong>"Metrics are timestamp-keyed. "</strong>"Writing the same (relation, metric, ts) overwrites the value, so retrying metric batches is safe; out-of-order timestamps are allowed."</li>
                             </ul>

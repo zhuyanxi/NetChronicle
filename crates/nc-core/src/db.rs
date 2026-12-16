@@ -226,6 +226,8 @@ pub struct Database {
     metric_recovery: MetricRecovery,
     /// Serialises in-process checkpoints (worker, manual job, shutdown).
     checkpoint_lock: parking_lot::Mutex<()>,
+    /// Exclusive single-writer lock for this engine directory.
+    _dir_lock: crate::dir_lock::DataDirLock,
 }
 
 impl std::fmt::Debug for Database {
@@ -250,6 +252,7 @@ impl Database {
         catalog: Option<Arc<dyn Catalog>>,
     ) -> NcResult<Self> {
         let dir = dir.into();
+        let dir_lock = crate::dir_lock::DataDirLock::acquire(&dir, "engine")?;
         let graph_dir = dir.join("graph");
         let metrics_dir = dir.join("metrics");
         std::fs::create_dir_all(&graph_dir)
@@ -432,6 +435,7 @@ impl Database {
             metric_maintenance: parking_lot::Mutex::new(()),
             metric_recovery,
             checkpoint_lock: parking_lot::Mutex::new(()),
+            _dir_lock: dir_lock,
         })
     }
 

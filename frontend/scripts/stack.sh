@@ -15,6 +15,8 @@
 #   NC_SKIP_SEED=1   do not seed the canonical scenario after startup
 #   NC_SKIP_BUILD=1  reuse the existing frontend build and asset bundle
 #   NC_KEEP_DATA=1   keep the data directory across `down`
+#   NC_NO_WORKERS=1  run the backend with --no-workers (manual runs execute
+#                    synchronously; periodic jobs do not fire)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -78,11 +80,16 @@ cmd_up() {
   mkdir -p "$data_dir"
 
   # Run the backend from the repo root; NC_RETENTION_DAYS=0 keeps the fixed
-  # 2024 scenario's metric segments alive under workers.
+  # 2024 scenario's metric segments alive under workers. The backend takes an
+  # exclusive data-directory lock (data.lock): a second server on the same
+  # data directory exits with a clear error naming the owning PID.
   (
     cd "$ROOT_DIR"
-    NC_RETENTION_DAYS=0 nohup "$backend_bin" serve --data-dir "$data_dir" \
-      --bind "127.0.0.1:$backend_port" > "$RUN_DIR/backend.log" 2>&1 &
+    local -a backend_args=(serve --data-dir "$data_dir" --bind "127.0.0.1:$backend_port")
+    if [[ "${NC_NO_WORKERS:-0}" == "1" ]]; then
+      backend_args+=(--no-workers)
+    fi
+    NC_RETENTION_DAYS=0 nohup "$backend_bin" "${backend_args[@]}" > "$RUN_DIR/backend.log" 2>&1 &
     echo $! > "$RUN_DIR/backend.pid"
   )
   local ready=0
@@ -96,6 +103,9 @@ cmd_up() {
   if [[ "$ready" != "1" ]]; then
     echo "backend did not become ready; see $RUN_DIR/backend.log" >&2
     tail -20 "$RUN_DIR/backend.log" >&2 || true
+    if grep -qE "locked by process|single-writer" "$RUN_DIR/backend.log" 2>/dev/null; then
+      echo "hint: another NetChronicle server already owns $data_dir; stop it or choose a different NC_RUN_DIR" >&2
+    fi
     exit 1
   fi
 
@@ -157,8 +167,10 @@ cmd_down() {
       local pid
       pid="$(cat "$pid_file")"
       if kill -0 "$pid" 2>/dev/null; then
+        # SIGTERM: the backend stops claiming jobs, drains in-flight runs and
+        # flushes/checkpoints before exiting. Allow up to 20s before SIGKILL.
         kill -TERM "$pid" 2>/dev/null || true
-        for _ in $(seq 1 50); do
+        for _ in $(seq 1 200); do
           kill -0 "$pid" 2>/dev/null || break
           sleep 0.1
         done

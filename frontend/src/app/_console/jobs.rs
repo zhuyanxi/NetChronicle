@@ -1,11 +1,13 @@
 //! `/jobs` — scheduled jobs, manual runs, and recent execution history.
 //!
-//! Four periodic jobs run on the backend's lease-backed scheduler. Manual runs
-//! are queued through `POST /v1/jobs/{name}/run`, then polled for up to five
-//! seconds so the result can be reported on the reload-safe PRG flash. All job
-//! timestamps are epoch milliseconds; every other timestamp in the API is
-//! microseconds, so formatting uses `format_ts_ms` and multiplies by 1000 for
-//! relative wording.
+//! Four periodic jobs run on the backend's lease-backed scheduler. With
+//! background workers enabled, manual runs are queued through
+//! `POST /v1/jobs/{name}/run` and polled for up to five seconds; with
+//! `--no-workers` the backend executes the job synchronously and returns the
+//! terminal result in that response. Both paths end in the reload-safe PRG
+//! flash. All job timestamps are epoch milliseconds; every other timestamp in
+//! the API is microseconds, so formatting uses `format_ts_ms` and multiplies
+//! by 1000 for relative wording.
 
 use std::time::Duration;
 
@@ -17,8 +19,8 @@ use topcoat::{
     view::{View, ViewExt, component, view},
 };
 
-use crate::client::models::{Health, JobRun, JobsResponse};
-use crate::client::{ApiClient, ApiError, ApiErrorKind, ConsoleState, encode_segment};
+use crate::client::models::{Health, JobRun, JobsResponse, RunJobResponse};
+use crate::client::{ApiClient, ApiError, ConsoleState, encode_segment};
 use crate::components::{backend_error, error_status, page_header};
 use crate::ui::{Icon, PageMeta, icon, status_tone};
 use crate::util::parse::{parse_opt_u64, truthy};
@@ -95,6 +97,17 @@ fn run_detail(run: &JobRun) -> Option<String> {
     }
 }
 
+fn sync_run_detail(response: &RunJobResponse) -> Option<String> {
+    let detail = non_empty(response.detail.as_deref());
+    let error = non_empty(response.error.as_deref());
+    match (detail, error) {
+        (Some(detail), Some(error)) => Some(format!("{detail} · {error}")),
+        (Some(detail), None) => Some(detail.to_string()),
+        (None, Some(error)) => Some(error.to_string()),
+        (None, None) => None,
+    }
+}
+
 fn flash_from_query(query: &JobsQuery) -> JobsFlash {
     JobsFlash {
         ran: query
@@ -152,35 +165,6 @@ async fn load_jobs(api: &ApiClient) -> Result<(JobsResponse, Health), ApiError> 
         (Ok(jobs), Ok(health)) => Ok((jobs, health)),
         (Err(error), _) => Err(error),
         (_, Err(error)) => Err(error),
-    }
-}
-
-/// Fallback poller used only when the client's `wait_for_run` helper cannot
-/// decode `GET /v1/jobs/{name}`. The backend omits `job` from runs in that
-/// endpoint's payload, while `JobRun.job` is required by the shared wire model,
-/// so `wait_for_run` returns a decode error before it can report a status.
-/// `GET /v1/jobs` returns full run objects and deserializes cleanly, so poll
-/// that list for the same `run_id` instead.
-async fn wait_for_run_via_list(
-    api: &ApiClient,
-    run_id: u64,
-    timeout: Duration,
-) -> Result<Option<JobRun>, ApiError> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let jobs = api.jobs().await?;
-        if let Some(run) = jobs.recent_runs.into_iter().find(|run| run.id == run_id) {
-            if !matches!(
-                run.status.as_str(),
-                "queued" | "running" | "claimed" | "pending"
-            ) {
-                return Ok(Some(run));
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(None);
-        }
-        tokio::time::sleep(Duration::from_millis(120)).await;
     }
 }
 
@@ -280,7 +264,7 @@ async fn jobs_screen(
                             }
                         </p>
                         if !health.workers_enabled {
-                            <p>"Workers are disabled on this engine, so a queued run stays pending until a worker loop starts."</p>
+                            <p>"Workers are disabled on this engine, so manual runs execute synchronously; reload or inspect the run history below."</p>
                         }
                         if let Some(href) = &flash_run_href {
                             <div class="row wrap">
@@ -352,7 +336,7 @@ async fn jobs_screen(
                                 }
                             </p>
                             if !health.workers_enabled {
-                                <p>"Workers are disabled on this engine, so the run stays pending until a worker loop starts."</p>
+                                <p>"Workers are disabled on this engine, so manual runs execute synchronously; inspect the error above or the run history."</p>
                             }
                             if let Some(href) = &flash_run_href {
                                 <div class="row wrap">
@@ -368,8 +352,8 @@ async fn jobs_screen(
                 <div class="alert alert-warn" role="status">
                     (icon(Icon::Alert))
                     <div class="alert-body">
-                        <p class="alert-title">"workers disabled — manual runs stay pending"</p>
-                        <p>"The engine reports workers_enabled=false (for example --no-workers). You can still queue a manual run, but it stays pending until a worker loop starts; metrics also stay buffered until graceful shutdown."</p>
+                        <p class="alert-title">"workers disabled — manual runs execute synchronously"</p>
+                        <p>"The engine reports workers_enabled=false (for example --no-workers). Periodic jobs do not fire automatically; Run now executes the selected job inside the request and records the terminal result. Metrics stay buffered until a manual metrics.flush or graceful shutdown."</p>
                     </div>
                 </div>
             }
@@ -379,7 +363,7 @@ async fn jobs_screen(
                     <div class="row wrap between">
                         <div class="card-head-text">
                             <h2 class="card-title" id="jobs-title">"Scheduled jobs"</h2>
-                            <p class="card-desc">"Four periodic jobs run on a lease-backed scheduler. Run now queues a manual run and polls for up to five seconds for a result."</p>
+                            <p class="card-desc">"Four periodic jobs run on a lease-backed scheduler. With workers enabled, Run now queues a run and polls up to five seconds; with workers disabled it executes synchronously and reports the result immediately."</p>
                         </div>
                         <span class="badge badge-neutral">(jobs.jobs.len())" jobs"</span>
                     </div>
@@ -586,17 +570,26 @@ async fn submit(cx: &Cx, Form(form): Form<JobForm>) -> Result<impl View> {
         }
     };
 
-    let wait_result = match state
+    if !queued.queued {
+        // `--no-workers`: the backend executed the run inside this request and
+        // returned its terminal status; no polling is required.
+        let status = queued
+            .status
+            .as_deref()
+            .unwrap_or(if queued.error.is_some() {
+                "failed"
+            } else {
+                "succeeded"
+            });
+        let detail = sync_run_detail(&queued);
+        let url = redirect_url(&job, queued.run_id, Some(status), detail.as_deref(), false);
+        return Err(see_other(&url).into());
+    }
+
+    let wait_result = state
         .api
         .wait_for_run(&job, queued.run_id, Duration::from_secs(5))
-        .await
-    {
-        Ok(result) => Ok(result),
-        Err(error) if error.kind == ApiErrorKind::Decode => {
-            wait_for_run_via_list(&state.api, queued.run_id, Duration::from_secs(5)).await
-        }
-        Err(error) => Err(error),
-    };
+        .await;
 
     match wait_result {
         Ok(Some(run)) => {

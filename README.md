@@ -209,6 +209,7 @@ Series    (owner, metric name) ──► append-only points, sealed into immutab
 
 ```text
 nc-data/
+  data.lock                  exclusive single-writer lock (PID + role; reclaimed after crash)
   engine/
     graph/
       snapshot.ncs          atomically replaced graph snapshot (crc32 protected)
@@ -246,6 +247,19 @@ curl localhost:8080/v1/jobs
 curl -X POST localhost:8080/v1/jobs/metrics.flush/run
 ```
 
+**Single writer:** `serve` takes an exclusive `data.lock` on the data directory; a second
+process trying to open the same directory exits with a clear error naming the owner PID.
+Within that process the scheduler lease is acquired with one atomic SQLite UPSERT and each
+claimed run carries a `(worker, attempt)` fencing token plus a heartbeat-renewed lease, so a
+long flush/checkpoint is not re-claimed and a stale worker cannot overwrite a newer result.
+On SIGINT/SIGTERM the server stops claiming new runs, drains in-flight runs, performs the final
+metric flush / graph checkpoint, and only then releases its leases.
+
+With `--no-workers`, periodic jobs do not fire: `POST /v1/jobs/{name}/run` executes the job
+synchronously and returns `{"queued": false, "status": "succeeded"|"failed", "detail": ...}`.
+With workers enabled the same endpoint queues the run (`queued: true`, `run_id`) for the worker
+runtime, which reports the result in the job history.
+
 ---
 
 ## Configuration
@@ -258,7 +272,7 @@ Flags take precedence over environment variables, which take precedence over def
 | `--bind` | `NC_BIND` | `127.0.0.1:8080` | listen address |
 | `--anchor-stride` | `NC_ANCHOR_STRIDE` | `8` | versions between two full snapshots in a chain |
 | `--sync-wal` | `NC_WAL_SYNC=always` | `deferred` | fsync every commit |
-| `--no-workers` | `NC_WORKERS=false` | enabled | run without the background runtime |
+| `--no-workers` | `NC_WORKERS=false` | enabled | run without periodic workers; manual runs execute synchronously |
 | | `NC_RETENTION_DAYS` | `7` | metric retention horizon |
 | | `NC_METRICS_FLUSH_SECS` | `10` | flush period |
 | | `NC_CHECKPOINT_SECS` | `60` | checkpoint period |
@@ -321,7 +335,8 @@ This is an MVP that is honest about its edges:
 * No compaction yet; retention operates at segment granularity.
 * p99 is exact and therefore decoded from raw points; no sketches.
 * No authentication. Bind to loopback or put it behind a gateway.
-* Multi-writer is not supported; the scheduler lease is advisory.
+* Single writer is enforced with `data.lock`; a second server on the same data directory fails.
+  Multi-writer / distributed execution is not supported.
 * Metric points are buffered in memory until a flush succeeds; a crash can lose unflushed
   points, and startup metric reconciliation may quarantine damaged segments and report a
   degraded health status instead of serving them.

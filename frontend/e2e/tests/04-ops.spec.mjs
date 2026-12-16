@@ -223,7 +223,7 @@ test.describe("write studio", () => {
 });
 
 test.describe("jobs and workers", () => {
-  test("lists four scheduled jobs and runs metrics.flush synchronously", async ({ page }) => {
+  test("lists four scheduled jobs and runs metrics.flush via Run now", async ({ page }) => {
     const response = await page.goto("/jobs");
     expect(response.status()).toBe(200);
     await expect(page.locator("h1")).toHaveText("Jobs & workers");
@@ -233,7 +233,6 @@ test.describe("jobs and workers", () => {
     }
     await expect(page.locator(".job-card").filter({ hasText: "metrics.flush" }).first()).toContainText("10 s");
     const runsBefore = await page.locator(".run-item").count();
-    expect(runsBefore).toBeGreaterThan(0);
 
     await page.getByRole("button", { name: "Run now: metrics.flush" }).click();
     await expect(page).toHaveURL(/ran=metrics\.flush/);
@@ -251,7 +250,8 @@ test.describe("jobs and workers", () => {
     await expect(manualRun).toContainText("metrics.flush");
     await expect(manualRun).toContainText("succeeded");
     const runsAfter = await page.locator(".run-item").count();
-    expect(runsAfter).toBeGreaterThanOrEqual(Math.min(runsBefore, 20));
+    expect(runsAfter).toBeGreaterThan(0);
+    expect(runsAfter).toBeGreaterThanOrEqual(runsBefore);
   });
 
   test("the run page can be reloaded without re-submitting (PRG)", async ({ page }) => {
