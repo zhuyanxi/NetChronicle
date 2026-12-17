@@ -116,7 +116,8 @@ def main():
         "graph-svg", "Nodes at this instant", "Relations at this instant", "rps.avg",
     ])
     page_check(base, "/graph?mode=during&from=2024-01-15T10%3A30%3A00Z&to=2024-01-15T10%3A40%3A00Z", [
-        "DURING [2024-01-15 10:30:00 UTC", "5 nodes · 7 edges", "earliest overlapping version",
+        "DURING [2024-01-15 10:30:00 UTC", "5 nodes · 7 edges",
+        "earliest positive-length overlapping version", "effective interval",
     ])
     page_check(base, "/graph?mode=diff&t1=2024-01-15T10%3A32%3A30Z&t2=2024-01-15T10%3A38%3A30Z", [
         "DIFF 2024-01-15 10:32:30 UTC", "2 nodes changed", "2 edges removed",
@@ -148,6 +149,7 @@ def main():
 
     page_check(base, "/history?kind=container&key=docker%3A%2F%2Fapi-7d9&from=1705314600000000&to=1705315200000000", [
         "Entity history", "docker://api-7d9", "present", "absent", "restarted",
+        "Zero-length versions are omitted",
     ], name="GET /history api-7d9")
 
     page_check(base, "/metrics?id=1&name=rps&from=1705314600000000&to=1705315200000000&names=rps%2Clatency_p99%2Cerror_count&src=container%3Adocker%3A%2F%2Fapi-7d9&dst=container%3Adocker%3A%2F%2Fdb-1&type=calls", [
@@ -175,6 +177,7 @@ def main():
     page_check(base, "/api", [
         "API reference", "Capabilities", "Swagger", "OpenAPI", "/v1/query/traverse",
         "Endpoint reference", "17 endpoints", "Single writer", "Metric windows",
+        "DURING and history",
     ], name="GET /api")
 
     page_check(base, "/does-not-exist", [

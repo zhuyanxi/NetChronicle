@@ -15,10 +15,10 @@ testable with HTTP.
 | Page | Route | What you can do | Backend endpoints |
 |---|---|---|---|
 | **Overview** | `/` | Engine health, startup reconciliation, storage counters, demo-timeline shortcuts, job and change previews | `GET /v1/health`, `/v1/stats`, `/v1/jobs`, `/v1/changes`, `/v1/graph/as-of` |
-| **Graph explorer** | `/graph` | **AS OF** snapshot with optional belief `tx` and edge metric overlay; **DURING** window (what existed at any point?); **DIFF** with added/removed/changed nodes and edges; SVG graph + complete tables | `GET /v1/graph/as-of`, `/v1/graph/during`, `/v1/graph/diff` |
+| **Graph explorer** | `/graph` | **AS OF** snapshot with optional belief `tx` and edge metric overlay; **DURING** window (earliest positive-length overlap, endpoint-lifetime-aware for edges); **DIFF** with added/removed/changed nodes and edges; SVG graph + complete tables | `GET /v1/graph/as-of`, `/v1/graph/during`, `/v1/graph/diff` |
 | **Traverse** | `/traverse` | Breadth-first walk from a start entity with direction, depth, relation types and an optional metric predicate (`avg(rps) >= 180`, over a non-empty window) | `POST /v1/query/traverse`, `GET /v1/graph/as-of` |
 | **Path finder** | `/path` | Least-cost route by hops or by an aggregated edge metric under a required non-empty window; consistent cost/hops/nodes/edges and step table | `POST /v1/query/path`, `GET /v1/graph/as-of` |
-| **Entity history** | `/history` | Resolved version intervals, present/absent markers, property diffs, zero-length version warning, entity picker | `GET /v1/entities/{kind}/{key}/history`, `GET /v1/graph/as-of` |
+| **Entity history** | `/history` | Positive-length resolved version intervals, present/absent markers, property diffs, entity picker; zero-length same-valid_from corrections omitted | `GET /v1/entities/{kind}/{key}/history`, `GET /v1/graph/as-of` |
 | **Relation metrics** | `/metrics` | Series chart (raw points or step buckets), summary statistics, accessible data table, metric-name chips, relation picker | `GET /v1/relations/{id}/metrics`, `GET /v1/graph/as-of` |
 | **Change feed** | `/changes` | Cursor-based incremental feed, follow-mode URL state, NC-011 pagination warning, reset/in-memory-ring warning, snapshot/metrics links | `GET /v1/changes`, `GET /v1/health` |
 | **Write studio** | `/write` | JSON batch editors for entities, relations and metrics; error-preserving drafts; seed the canonical demo scenario | `POST /v1/entities`, `/v1/relations`, `/v1/metrics`, plus the seed batches |
@@ -193,9 +193,13 @@ The audit found live defects and traps; the console handles them explicitly inst
   `cost`, `hops`, `nodes` and `edges` always describe one route (`hops == edges.length`). `TRAVERSE`
   skips edges without samples. `/path` and `/traverse` state the window requirement in their forms,
   and `/api` documents it under "Metric windows".
-* **NC-010** — DURING can return an edge after endpoint death and stale props after a same-`valid_from`
-  correction; history can contain zero-length versions. `/graph` explains DURING's earliest-overlap
-  semantics and links to AS OF at the window end; `/history` flags zero-length versions (NC-010b).
+* **DURING & history semantics** — DURING returns each element's earliest positive-length interval
+  overlapping `[from, to)`, not clipped to the window; relation rows report the effective interval
+  intersected with both endpoint lifetimes, so late-written edges whose endpoints are dead
+  throughout the window are omitted. History lists positive-length resolved intervals with explicit
+  absence markers and omits zero-length versions left by same-`valid_from` corrections, so AS OF,
+  DURING and history agree on the corrected version. `/graph` explains the interval semantics and
+  links to AS OF at the window end; `/api` documents it under "DURING and history".
 * **NC-011** — when `limit` cuts inside a commit, paging with `since=next_since` can drop commit
   siblings. `/changes` warns when `count == limit` and offers a 100000-limit retry; entity links open
   AS OF at `valid_from` because the feed has no key lookup.
@@ -220,7 +224,7 @@ The audit found live defects and traps; the console handles them explicitly inst
 ```bash
 cd frontend
 ./scripts/test.sh     # Rust unit + in-process integration tests (mock backend, fixtures)
-./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (145 checks)
+./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (148 checks)
 ./scripts/e2e.sh      # Playwright browser suite against a fresh real stack
 ```
 
@@ -239,7 +243,7 @@ Rust total: **76 tests** (29 unit + 15 route + 32 page).
   mirroring and empty results.
 * **Page tests (`tests/pages.rs`, 32):** traverse (including metric-window validation), path
   (metric/hop routes, local window validation, backend 400 mirroring, no stale NC-009 warning),
-  history,
+  history (positive-length timeline, no zero-length warning),
   metrics (raw, step, missing series, picker), changes (cursor, pagination caveat, empty ring),
   write studio (all three batch types, invalid JSON, backend error preserving draft, seed action
   batch order, PRG flashes), jobs (list, async run-now wait + PRG, synchronous `--no-workers`
@@ -251,10 +255,10 @@ Rust total: **76 tests** (29 unit + 15 route + 32 page).
 
 ### Smoke test (`scripts/smoke.sh`)
 
-Starts a fresh real backend + console via `scripts/stack.sh`, runs `scripts/smoke_check.py` (145
+Starts a fresh real backend + console via `scripts/stack.sh`, runs `scripts/smoke_check.py` (148
 assertions: every page, validation errors, hashed assets, theme POST, write → backend persistence,
 invalid JSON draft preservation, job run → flash, health/stats), then tears the stack down. Latest
-run: **145/145 passed**.
+run: **148/148 passed**.
 
 ### Browser E2E (`scripts/e2e.sh`)
 
@@ -266,17 +270,18 @@ real stack. Specs:
 * `01-shell.spec.mjs` — overview, all destinations with a single `<h1>`, theme System/Light/Dark
   cookie persistence, mobile modal navigation + Escape/return focus + no overflow, skip link,
   labelled controls, table roles/captions, 404, invalid-query 400 with preserved form, backend 400.
-* `02-graph.spec.mjs` — AS OF + metric overlay, DURING, DIFF states and counts, node/edge click
-  navigation, zoom/pan/reset, NC-011-style validation, ARIA validation bridge.
+* `02-graph.spec.mjs` — AS OF + metric overlay, DURING (positive-length/effective interval
+  semantics), DIFF states and counts, node/edge click navigation, zoom/pan/reset, NC-011-style
+  validation, ARIA validation bridge.
 * `03-query.spec.mjs` — traverse T2/T1, empty/guidance and validation states, 404; path P2/P1/P4,
-  failover route, metric-window validation, no stale inconsistency warning; history timeline + picker
-  + 404; metrics chart/summary/table/hover readout/step mode/chips/404 + picker.
+  failover route, metric-window validation, no stale inconsistency warning; history positive-length
+  timeline + picker + 404; metrics chart/summary/table/hover readout/step mode/chips/404 + picker.
 * `04-ops.spec.mjs` — change feed cursor/pagination/follow/links, write studio samples + invalid
   JSON + entity/relation/metrics writes verified through the real backend + seed; jobs run-now PRG
-  for two jobs; API reference endpoint table, Swagger/OpenAPI links, single-writer and metric-window
-  caveats and clipboard copy.
+  for two jobs; API reference endpoint table, Swagger/OpenAPI links, single-writer, metric-window
+  and DURING/history caveats and clipboard copy.
 
-Latest run: **44/44 tests passed** (23.4 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
+Latest run: **44/44 tests passed** (26.6 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
 
 ### Screenshots
 

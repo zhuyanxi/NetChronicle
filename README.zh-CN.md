@@ -170,6 +170,10 @@ curl 'localhost:8080/v1/relations/7/metrics?name=rps&from=0&to=1800000000000000&
 计费，负聚合值钳制为 0.0；返回的 `cost`、`hops`、`nodes`、`edges` 始终描述同一条路径
 （`hops == edges.length`、`nodes.length == hops + 1`），`max_depth` 是跳数上限。
 
+`DURING` 返回每个元素与 `[from, to)` 重叠的最早正长度区间，不裁剪到查询窗口；关系区间会与两端实体的
+存活区间求交，因此端点在整个窗口内均已死亡的晚写边不会出现。实体历史只列出正长度的已解析区间，
+跳过同 `valid_from` 纠正留下的零长度版本；`AS OF`、`DURING` 与 history 对纠正后的版本保持一致。
+
 ---
 
 ## 一页了解数据模型

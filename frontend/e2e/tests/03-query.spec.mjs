@@ -283,7 +283,8 @@ test.describe("entity history", () => {
     await expect(items.nth(2)).toContainText("commit #6");
     await expect(items.nth(2)).toContainText("restarted");
     await expect(items.nth(2)).toContainText("Compared with previous present version #0");
-    await expect(page.locator(".alert-info")).toContainText("zero-length stale entry (known issue NC-010b)");
+    await expect(page.locator(".alert-info")).toContainText("Zero-length versions are omitted");
+    await expect(page.locator(".alert-info")).toContainText("Rows are not clipped to the window");
 
     // "AS OF this version" jumps to the graph at that version's valid_from.
     await items.nth(1).getByRole("link", { name: "AS OF this version" }).click();

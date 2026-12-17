@@ -419,7 +419,8 @@ async fn history_renders_present_absent_timeline_and_property_changes() {
             "Compared with previous present version #0",
             "AS OF this version",
             "Reading the timeline",
-            "zero-length",
+            "Zero-length versions are omitted",
+            "Rows are not clipped to the window",
         ],
     );
     let history_request = app
@@ -1181,8 +1182,9 @@ async fn api_page_renders_capabilities_endpoints_and_caveats() {
             "/v1/query/path",
             "Endpoint reference",
             "Design notes and known caveats",
-            "NC-010",
             "NC-011",
+            "DURING and history",
+            "effective existence interval",
             "Metric windows",
             "hops == edges.length",
             "retention.gc",

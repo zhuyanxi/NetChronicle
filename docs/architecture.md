@@ -74,6 +74,13 @@ A middle insertion invalidates the patch encoding of the versions after it, so
 `rebuild_tail` re-materialises them from the nearest anchor. It is O(chain length) and only
 happens on out-of-order writes.
 
+A same-`vt_from` correction is appended after the version it supersedes (the sort key is
+`(vt_from, commit_seq)`), so the predecessor's derived end equals its own start: `[t, t)`.
+Such zero-length versions are not observable intervals. `intervals_in` / `present_intervals`
+skip them, while `as_of` resolves the last committed version at `vt_from` — the corrected
+version at latest belief, or the earlier version at a `tx` that hides the correction. History
+and DURING therefore show only the corrected positive-length version and agree with AS OF.
+
 ### 2.2 Anchor + delta
 
 Every `anchor_stride` versions (default 8) a full property snapshot is stored; the versions in
@@ -382,7 +389,7 @@ across a parser, a planner and an executor.
 | query | implementation | complexity |
 |-------|----------------|------------|
 | `as_of` | per-chain binary search on `vt_from`, then walk back for `commit_seq` | O(chains · log versions) |
-| `during` | per-chain interval scan for overlap with the window | O(chains · versions in window) |
+| `during` | per-chain positive-length interval scan; relations intersect the relation interval with both endpoints' merged lifetimes | O(chains · versions + relations · endpoint versions) |
 | `diff` | two `as_of` reads per chain, then a property diff | O(chains · log versions) |
 | `traverse` | BFS over append-only adjacency, chain check + metric predicate per hop (metric predicate requires a non-empty window) | O(reached · degree) |
 | `path` | Dijkstra over `(node, hops)` states; hop weight, or the edge's aggregated metric over a required non-empty window | O(E · max_depth · log(V · max_depth)) |
@@ -397,6 +404,15 @@ and the predecessor map is keyed by `(node, hops)`, so reconstruction always pro
 whose edge weights sum to `cost` (`hops == edges.length`, `nodes.length == hops + 1`). Metric
 weights and metric predicates require a non-empty window; missing telemetry costs `1.0` per edge
 in `path` and negative aggregates clamp to `0.0`, while `traverse` excludes edges without samples.
+
+`during` scans positive-length resolved intervals (half-open window overlap, zero-length
+versions skipped) and returns the earliest overlapping interval per element without clipping
+bounds to the window. Nodes use the resolved version interval; relations intersect the relation
+version with both endpoints' merged positive-length lifetimes, producing an effective existence
+interval. That extends the endpoint invariant from a point read to intervals: a late-written
+open-ended edge cannot appear after an endpoint died, and endpoint gaps split or remove edge
+existence. History uses the same positive-length resolved intervals (including explicit absence
+markers), so AS OF, DURING and history agree on same-`vt_from` corrections.
 
 ## 5. Concurrency
 
@@ -485,8 +501,9 @@ terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding 
 
 1. **A version is immutable.** Anything that needs to "fix" a version appends another one.
 2. **Intervals are half-open.** `end(i, tx)` is derived, never stored as authority.
-3. **An edge exists only while both endpoints exist.** Enforced at write (cascade) and at read
-   (`endpoints_present`); the two cover different failure modes.
+3. **An edge exists only while both endpoints exist.** Enforced at write (cascade), point reads
+   (`endpoints_present`) and interval reads (`during` intersects relation intervals with both
+   endpoints' present lifetimes); the three cover different failure modes.
 4. **Geometry changes and metric refreshes never share a code path.**
 5. **Ids are burned, not recycled.** This includes reserved blocks for entities, relations and
    metric series, even when only some ids in the block reached durable catalog rows.
@@ -508,6 +525,9 @@ terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding 
 12. **A job's terminal state is written only by its current fenced claim.** `worker`,
     `attempt`, `status='running'` and a live `lease_until` must all still match; stale workers
     cannot complete or fail a reclaimed run.
+13. **Zero-length intervals are not observable.** A same-`vt_from` correction's superseded
+    predecessor (and an explicit empty interval) is skipped by history and DURING;
+    AS OF, DURING and history resolve to the last committed version at that instant.
 
 ## 8. File formats at a glance
 

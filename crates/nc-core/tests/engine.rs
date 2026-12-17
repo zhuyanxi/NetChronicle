@@ -963,3 +963,194 @@ fn database_directory_lock_rejects_a_second_engine() {
     assert!(!dir.join("data.lock").exists());
     let _second = Database::open(&dir, cfg(), Some(cat as Arc<dyn Catalog>)).unwrap();
 }
+
+#[test]
+fn during_uses_effective_edge_intervals_and_half_open_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cat) = open(tmp.path());
+    // A exists [1000,2000), is absent [2000,3000), then exists from 3000 on.
+    db.ingest_graph(
+        &[
+            ent("container", "A", 1_000, &[("v", "a1")]),
+            ent("container", "B", 1_000, &[]),
+            ent("container", "C", 1_000, &[]),
+        ],
+        &[],
+    )
+    .unwrap();
+    db.ingest_graph(&[gone("container", "A", 2_000)], &[])
+        .unwrap();
+    db.ingest_graph(&[ent("container", "A", 3_000, &[("v", "a2")])], &[])
+        .unwrap();
+    // Late-written relation: recorded after A's deletion was already known, for
+    // valid_from 1500. Its relation chain stays open-ended, so only endpoint
+    // liveness bounds it to [1500,2000) and [3000,∞).
+    db.ingest_graph(&[], &[rel("A", "B", "e", 1_500, &[("late", "yes")])])
+        .unwrap();
+
+    let eid = |key: &str| {
+        db.graph()
+            .entity_id(&EntityRef::new("container", key))
+            .unwrap()
+            .0
+    };
+    let a = eid("A");
+    let b = eid("B");
+    let c = eid("C");
+    let engine = db.query();
+    let during = |from, to| engine.during(from, to, &[], &[], 100).unwrap();
+
+    // [1900, 2100): A is live for 1900..2000, so both A and the edge existed
+    // in the window. The effective interval is not clipped to the window.
+    let d = during(1_900, 2_100);
+    let node_a = d.nodes.iter().find(|n| n.id == a).expect("A overlaps");
+    assert_eq!((node_a.vt_from, node_a.vt_to), (1_000, Some(2_000)));
+    assert_eq!(node_a.props["v"], PropValue::Str("a1".into()));
+    assert_eq!(
+        d.edges.len(),
+        1,
+        "edge exists while A is live: {:?}",
+        d.edges
+    );
+    let edge = &d.edges[0];
+    assert_eq!(
+        (edge.vt_from, edge.vt_to),
+        (1_500, Some(2_000)),
+        "edge interval must be bounded by A's death"
+    );
+    assert_eq!(edge.props["late"], PropValue::Str("yes".into()));
+
+    // [2000, 3000): A is absent throughout and the relation's effective
+    // intervals end at 2000 / start at 3000, so neither A nor the edge appear.
+    for (from, to) in [(2_000, 3_000), (2_100, 2_500), (2_900, 3_000)] {
+        let d = during(from, to);
+        assert!(
+            d.nodes.iter().all(|n| n.id != a),
+            "A must be absent in [{from}, {to}): {:?}",
+            d.nodes
+        );
+        assert!(
+            d.edges.is_empty(),
+            "edge must be absent in [{from}, {to}): {:?}",
+            d.edges
+        );
+        let ids: Vec<u64> = d.nodes.iter().map(|n| n.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&b) && ids.contains(&c));
+    }
+
+    // [3100, 3500): A restarted at 3000; the edge's second effective interval
+    // starts there with open end.
+    let d = during(3_100, 3_500);
+    let node_a = d.nodes.iter().find(|n| n.id == a).expect("A restarted");
+    assert_eq!((node_a.vt_from, node_a.vt_to), (3_000, None));
+    assert_eq!(node_a.props["v"], PropValue::Str("a2".into()));
+    assert_eq!(d.edges.len(), 1);
+    assert_eq!((d.edges[0].vt_from, d.edges[0].vt_to), (3_000, None));
+
+    // Half-open boundary: [1500, 2000) touches the effective interval at both
+    // ends but still overlaps it; [2000, 2001) starts exactly at its end.
+    let d = during(1_500, 2_000);
+    assert_eq!((d.edges[0].vt_from, d.edges[0].vt_to), (1_500, Some(2_000)));
+    let d = during(2_000, 2_001);
+    assert!(d.edges.is_empty());
+    assert!(d.nodes.iter().all(|n| n.id != a));
+}
+
+#[test]
+fn during_and_as_of_agree_on_same_vt_from_corrections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cat) = open(tmp.path());
+    // Commit 1: A/B exist, C and A->B start at 1000 with old props.
+    db.ingest_graph(
+        &[
+            ent("container", "A", 500, &[]),
+            ent("container", "B", 500, &[]),
+            ent("container", "C", 1_000, &[("v", "old")]),
+        ],
+        &[rel("A", "B", "e", 1_000, &[("v", "old")])],
+    )
+    .unwrap();
+    // Commit 2: same-valid_from corrections; the predecessors become [t,t).
+    db.ingest_graph(
+        &[ent("container", "C", 1_000, &[("v", "new")])],
+        &[rel("A", "B", "e", 1_000, &[("v", "new")])],
+    )
+    .unwrap();
+
+    let eid = |key: &str| {
+        db.graph()
+            .entity_id(&EntityRef::new("container", key))
+            .unwrap()
+    };
+    let a = eid("A");
+    let b = eid("B");
+    let c = eid("C");
+    let rel_id = db.graph().relation_id(a, b, "e").unwrap();
+    let engine = db.query();
+
+    let d = engine.during(900, 2_000, &[], &[], 100).unwrap();
+    let node_c = d.nodes.iter().find(|n| n.id == c.0).expect("C exists");
+    assert_eq!(node_c.props["v"], PropValue::Str("new".into()));
+    assert_eq!(
+        (node_c.vt_from, node_c.vt_to),
+        (1_000, None),
+        "only the corrected positive-length version is returned"
+    );
+    let edge = d
+        .edges
+        .iter()
+        .find(|e| e.id == rel_id.0)
+        .expect("A->B exists");
+    assert_eq!(edge.props["v"], PropValue::Str("new".into()));
+    assert_eq!((edge.vt_from, edge.vt_to), (1_000, None));
+
+    // AS OF resolves the corrected version at the same instant.
+    let at = engine
+        .as_of(TimeContext::at(1_500), &[], &[], 100, false)
+        .unwrap();
+    assert_eq!(
+        at.nodes.iter().find(|n| n.id == c.0).unwrap().props["v"],
+        PropValue::Str("new".into())
+    );
+    assert_eq!(
+        at.edges.iter().find(|e| e.id == rel_id.0).unwrap().props["v"],
+        PropValue::Str("new".into())
+    );
+
+    // History omits the zero-length stale predecessors: one positive interval
+    // per element at latest belief, with the corrected props.
+    let (c_versions, rel_versions) = db.graph().read(|g| {
+        (
+            g.entities
+                .get(&c)
+                .unwrap()
+                .chain
+                .intervals_in(900, 2_000, None),
+            g.relations
+                .get(&rel_id)
+                .unwrap()
+                .chain
+                .intervals_in(900, 2_000, None),
+        )
+    });
+    assert_eq!(c_versions.len(), 1);
+    assert_eq!(c_versions[0].props["v"], PropValue::Str("new".into()));
+    assert!(c_versions[0]
+        .vt_to
+        .is_none_or(|to| to > c_versions[0].vt_from));
+    assert_eq!(rel_versions.len(), 1);
+    assert_eq!(rel_versions[0].props["v"], PropValue::Str("new".into()));
+
+    // An older belief (tx=1) still sees the pre-correction open-ended versions.
+    let old = db.graph().read(|g| {
+        g.entities
+            .get(&c)
+            .unwrap()
+            .chain
+            .intervals_in(900, 2_000, Some(1))
+    });
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].props["v"], PropValue::Str("old".into()));
+    assert!(old[0].vt_to.is_none());
+}

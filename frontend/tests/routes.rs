@@ -375,7 +375,8 @@ async fn graph_during_and_diff_views_render_scenario_results() {
         &[
             "DURING [2024-01-15 10:30:00 UTC",
             "5 nodes · 7 edges existed at some point",
-            "earliest overlapping version",
+            "earliest positive-length overlapping version",
+            "effective interval",
             "AS OF window end",
             "Nodes present during the window",
             "Relations present during the window",
@@ -549,6 +550,34 @@ async fn fixture_sanity_check_matches_the_canonical_scenario() {
     assert_eq!(p1["cost"], 1.0);
     assert_eq!(p1["nodes"].as_array().unwrap().len(), 2);
     assert_eq!(p1["edges"].as_array().unwrap().len(), 1);
+
+    // DURING and history fixtures only contain positive-length resolved
+    // intervals; zero-length same-vt_from predecessors are omitted.
+    let during: serde_json::Value = serde_json::from_str(fixture("during-k0-k20")).unwrap();
+    assert_eq!(during["node_count"], 5);
+    assert_eq!(during["edge_count"], 7);
+    for row in during["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(during["edges"].as_array().unwrap().iter())
+    {
+        let from = row["valid_from"].as_i64().unwrap();
+        if let Some(to) = row["valid_to"].as_i64() {
+            assert!(to > from, "DURING row must be positive length: {row}");
+        }
+    }
+    let history: serde_json::Value = serde_json::from_str(fixture("history-api7d9")).unwrap();
+    assert_eq!(history["version_count"], 3);
+    for version in history["versions"].as_array().unwrap() {
+        let from = version["valid_from"].as_i64().unwrap();
+        if let Some(to) = version["valid_to"].as_i64() {
+            assert!(
+                to > from,
+                "history version must be positive length: {version}"
+            );
+        }
+    }
 }
 
 fn extract_url(body: &str, needle: &str) -> String {

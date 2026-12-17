@@ -109,7 +109,8 @@ test.describe("graph explorer", () => {
     await expect(page.locator("h1")).toHaveText("Graph explorer");
     await expect(page.locator(".badge").filter({ hasText: "DURING [2024-01-15 10:30:00 UTC, 2024-01-15 10:40:00 UTC)" })).toBeVisible();
     await expect(page.locator(".badge").filter({ hasText: "5 nodes · 7 edges existed at some point" })).toBeVisible();
-    await expect(page.locator(".alert-info")).toContainText("DURING returns the earliest overlapping version per element");
+    await expect(page.locator(".alert-info")).toContainText("DURING returns the earliest positive-length overlapping version per element");
+    await expect(page.locator(".alert-info")).toContainText("effective interval");
     await expect(page.locator("svg.graph-svg a.graph-node")).toHaveCount(5);
     await expect(page.locator("svg.graph-svg a.graph-edge")).toHaveCount(7);
     await expect(page.getByRole("region", { name: "Nodes present during the window" }).locator("tbody tr")).toHaveCount(5);

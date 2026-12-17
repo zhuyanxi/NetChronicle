@@ -79,7 +79,6 @@ struct VersionRow {
     marker_icon: Icon,
     valid_from: i64,
     valid_to: Option<i64>,
-    zero_length: bool,
     commit_seq: u64,
     ingested_at: i64,
     props: Props,
@@ -96,7 +95,6 @@ struct TimelineData {
     tx: Option<u64>,
     version_count: usize,
     versions: Vec<VersionRow>,
-    has_zero_length: bool,
     wide_href: String,
     traverse_href: String,
     path_from_href: String,
@@ -282,12 +280,7 @@ fn prepare_history(data: &HistoryLoaded, params: &HistoryParams, now: i64) -> Hi
             );
 
             let mut rows: Vec<VersionRow> = Vec::with_capacity(response.versions.len());
-            let mut has_zero_length = false;
             for (index, version) in response.versions.iter().enumerate() {
-                let zero_length = version.valid_to == Some(version.valid_from);
-                if zero_length {
-                    has_zero_length = true;
-                }
                 // Only present versions carry a meaningful property diff; the
                 // comparison target is the previous present version in this
                 // returned window.
@@ -319,7 +312,6 @@ fn prepare_history(data: &HistoryLoaded, params: &HistoryParams, now: i64) -> Hi
                     marker_icon,
                     valid_from: version.valid_from,
                     valid_to: version.valid_to,
-                    zero_length,
                     commit_seq: version.commit_seq,
                     ingested_at: version.ingested_at,
                     props: version.props.clone(),
@@ -340,7 +332,6 @@ fn prepare_history(data: &HistoryLoaded, params: &HistoryParams, now: i64) -> Hi
                 tx: response.tx,
                 version_count: response.version_count,
                 versions: rows,
-                has_zero_length,
                 wide_href,
                 traverse_href,
                 path_from_href,
@@ -643,9 +634,6 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                     <span class="badge badge-neutral">"latest belief"</span>
                                 }
                                 <span class="badge badge-neutral">(format!("{} versions", data.version_count))</span>
-                                if data.has_zero_length {
-                                    <span class="badge badge-warn">"zero-length version present"</span>
-                                }
                             </div>
 
                             <div class="alert alert-info" role="note">
@@ -653,34 +641,22 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 <div class="alert-body">
                                     <p class="alert-title">"Reading the timeline"</p>
                                     <p>
-                                        "Rows are resolved version intervals overlapping the half-open window [from, to). Open-ended versions overlap any window; closed versions entirely before the window start are omitted. Times are UTC and valid_to is the effective end: the next version's start or an explicit end."
+                                        "Rows are positive-length resolved version intervals overlapping the half-open window [from, to). Open-ended versions overlap any window; closed versions entirely before the window start are omitted. Times are UTC and valid_to is the effective end: the next version's start or an explicit end."
                                     </p>
                                     <p>
                                         "A present row means the entity existed from valid_from until the next row. A present:false row is a disappearance marker (delete or cascade). Property diffs compare each present version with the previous present version in the returned window."
                                     </p>
                                     <p class="xsmall">
-                                        "DURING returns the earliest overlapping present version; a same-valid_from correction can leave a zero-length stale entry (known issue NC-010b). AS OF resolves to the newer version."
+                                        "Rows are not clipped to the window. Zero-length versions are omitted: a same-valid_from correction supersedes its predecessor at that instant, so only the latest committed positive-length version appears here, and AS OF and DURING resolve to that same corrected version."
                                     </p>
                                 </div>
                             </div>
-
-                            if data.has_zero_length {
-                                <div class="alert alert-warn" role="status">
-                                    (icon(Icon::Alert))
-                                    <div class="alert-body">
-                                        <p class="alert-title">"Zero-length version detected"</p>
-                                        <p>
-                                            "At least one version has valid_from equal to valid_to. This is the known NC-010b behaviour after a same-valid_from correction: the stale predecessor is kept with zero length and DURING can display its old properties. Use AS OF for the corrected state and hide or collapse zero-length rows when reading the timeline."
-                                        </p>
-                                    </div>
-                                </div>
-                            }
 
                             <section class="card" aria-labelledby="history-timeline-title">
                                 <div class="card-head">
                                     <div class="card-head-text">
                                         <h2 class="card-title" id="history-timeline-title">"Version timeline"</h2>
-                                        <p class="card-desc">"Each row is one resolved interval, in valid-time order. Select a row's AS OF link to open the graph at its start."</p>
+                                        <p class="card-desc">"Each row is one positive-length resolved interval, in valid-time order. Select a row's AS OF link to open the graph at its start."</p>
                                     </div>
                                     <span class="badge badge-neutral">(data.versions.len())" rows"</span>
                                 </div>
@@ -723,9 +699,6 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                             } else {
                                                                 <span class="badge badge-coral">"absent"</span>
                                                             }
-                                                            if row.zero_length {
-                                                                <span class="badge badge-warn">"zero-length"</span>
-                                                            }
                                                             <span class="badge badge-neutral">(format!("commit #{}", row.commit_seq))</span>
                                                         </div>
                                                         <div class="timeline-meta">
@@ -754,11 +727,6 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                                         <span class="small subtle">"First present version in the returned window; no earlier present version to compare."</span>
                                                                     }
                                                                 </div>
-                                                            }
-                                                            if row.zero_length {
-                                                                <p class="table-note">
-                                                                    "Zero-length version: valid_from equals valid_to. A same-valid_from correction can leave this stale entry (known issue NC-010b); AS OF uses the newer version and DURING may show these old properties."
-                                                                </p>
                                                             }
                                                         </div>
                                                         <div class="table-actions">

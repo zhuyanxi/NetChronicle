@@ -403,9 +403,9 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         <div class="card-head">
                             <div class="card-head-text">
                                 <h2 class="card-title" id="api-design-notes-title">"Design notes and known caveats"</h2>
-                                <p class="card-desc">"Operational semantics and known caveats, including the NC-010 and NC-011 mitigations."</p>
+                                <p class="card-desc">"Operational semantics and known caveats, including the NC-011 mitigation."</p>
                             </div>
-                            <span class="badge badge-warn">"NC-010 · NC-011"</span>
+                            <span class="badge badge-warn">"NC-011"</span>
                         </div>
                         <div class="card-body">
                             <dl class="kv">
@@ -423,8 +423,8 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 <dd>"Entity and relation writes are not idempotent (retries append versions) and upserts replace the whole props map; props must be flat scalars. Metric ACK means buffered, not durable until metrics.flush or graceful shutdown; unknown relation identities are skipped and counted in skipped_unknown_relations."</dd>
                                 <dt>"Metric windows"</dt>
                                 <dd>"POST /v1/query/path with weight=metric and POST /v1/query/traverse with a metric predicate require a non-empty window (from < to); missing windows are rejected with 400 rather than falling back to hop weighting. Metric PATH treats missing samples or an absent series as cost 1.0 and clamps negative aggregates to 0.0, and always reports hops == edges.length with nodes.length == hops + 1. In TRAVERSE, edges without samples never pass the predicate."</dd>
-                                <dt>"NC-010"</dt>
-                                <dd>"DURING can return an edge whose endpoints are dead throughout the window (010a), and same-valid_from corrections leave zero-length stale versions (010b). The graph and history views cross-check endpoint presence and hide or mark zero-length versions; compare DURING with AS OF at the window end or use history for authoritative state."</dd>
+                                <dt>"DURING and history"</dt>
+                                <dd>"DURING returns each element's earliest positive-length interval overlapping [from, to), not clipped to the window. For relations the reported interval is the effective existence interval: the relation version intersected with both endpoint lifetimes, so edges whose endpoints are dead throughout the window are omitted. History lists positive-length resolved intervals with explicit absence markers; zero-length versions from same-valid_from corrections are omitted, so AS OF, DURING and history agree on the latest committed correction. Use AS OF at the window end for end-state queries."</dd>
                                 <dt>"NC-011"</dt>
                                 <dd>"When limit cuts inside a commit, changes pagination can drop commit siblings at page boundaries. Use a large limit (up to 100000) and/or resync from AS OF and history; the changes page warns when count == limit and offers a 100000-limit retry."</dd>
                                 <dt>"Retention (retention.gc)"</dt>

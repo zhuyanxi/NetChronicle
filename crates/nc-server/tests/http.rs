@@ -402,6 +402,109 @@ async fn during_window() {
 }
 
 #[tokio::test]
+async fn during_filters_edges_by_endpoint_liveness_and_window_boundaries() {
+    let (_d, h) = harness();
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "a", "valid_from": 1_000, "props": { "v": "a1" } },
+            { "kind": "container", "key": "b", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "c", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "a", "valid_from": 2_000, "op": "delete" }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "a", "valid_from": 3_000, "props": { "v": "a2" } }
+        ])),
+    )
+    .await;
+    // Late-written open-ended relation: its chain has no closing marker, so
+    // DURING must bound it by endpoint lifetime: [1500,2000) and [3000,∞).
+    post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"a"}, "dst": {"kind":"container","key":"b"},
+              "type": "e", "valid_from": 1_500, "props": { "late": "yes" } }
+        ])),
+    )
+    .await;
+
+    let (s, v) = get(&h, "/v1/graph/during?from=1900&to=2100").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["node_count"], 3, "{v}");
+    assert_eq!(v["edge_count"], 1, "{v}");
+    let node_a = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["key"] == "a")
+        .expect("A node");
+    assert_eq!(node_a["valid_from"], 1_000);
+    assert_eq!(node_a["valid_to"], 2_000);
+    assert_eq!(node_a["props"]["v"], "a1");
+    let edge = &v["edges"][0];
+    assert_eq!(edge["valid_from"], 1_500);
+    assert_eq!(edge["valid_to"], 2_000, "edge is bounded by A's death: {v}");
+    assert_eq!(edge["props"]["late"], "yes");
+
+    // A is absent throughout [2000,3000), so neither the node nor its edge
+    // appears. The same holds for windows ending exactly at A's restart.
+    for (from, to) in [(2_000, 3_000), (2_000, 2_001), (2_900, 3_000)] {
+        let (s, v) = get(&h, &format!("/v1/graph/during?from={from}&to={to}")).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["node_count"], 2, "[{from},{to}): {v}");
+        assert_eq!(v["edge_count"], 0, "[{from},{to}): {v}");
+    }
+
+    // A restarts at 3000; the relation's second effective interval is [3000,∞).
+    let (s, v) = get(&h, "/v1/graph/during?from=3100&to=3500").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["node_count"], 3, "{v}");
+    assert_eq!(v["edge_count"], 1, "{v}");
+    let node_a = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["key"] == "a")
+        .expect("A restarted");
+    assert_eq!(node_a["valid_from"], 3_000);
+    assert!(node_a["valid_to"].is_null());
+    assert_eq!(node_a["props"]["v"], "a2");
+    let edge = &v["edges"][0];
+    assert_eq!(edge["valid_from"], 3_000);
+    assert!(edge["valid_to"].is_null());
+
+    // Half-open boundary overlap: [1500, 2000) overlaps the effective interval.
+    let (s, v) = get(&h, "/v1/graph/during?from=1500&to=2000").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["edge_count"], 1, "{v}");
+    let edge = &v["edges"][0];
+    assert_eq!(edge["valid_from"], 1_500);
+    assert_eq!(edge["valid_to"], 2_000);
+    let node_a = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["key"] == "a")
+        .expect("A node");
+    assert_eq!(node_a["valid_from"], 1_000);
+    assert_eq!(node_a["valid_to"], 2_000);
+}
+
+#[tokio::test]
 async fn metrics_point_and_columnar_forms() {
     let (_d, h) = harness();
     post(

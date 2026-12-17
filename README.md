@@ -193,6 +193,12 @@ aggregates clamp to 0.0; the returned `cost`, `hops`, `nodes` and `edges` always
 route (`hops == edges.length`, `nodes.length == hops + 1`), and `max_depth` bounds the number
 of hops.
 
+`DURING` returns each element's earliest positive-length interval overlapping `[from, to)`,
+without clipping it to the window. Relation intervals are intersected with both endpoints'
+lifetimes, so late-written edges whose endpoints are dead throughout the window are omitted.
+Entity history lists positive-length resolved intervals and omits zero-length versions left by
+same-`valid_from` corrections; `AS OF`, `DURING` and history resolve to the corrected version.
+
 ---
 
 ## Data model in one page

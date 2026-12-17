@@ -275,12 +275,17 @@ impl VersionChain {
         })
     }
 
-    /// Every resolved interval of this chain that overlaps `[from, to)`.
+    /// Every positive-length resolved interval of this chain at `tx`, in
+    /// valid-time order.
     ///
-    /// Returned in valid-time order. A disappearance marker yields a view with
-    /// `present == false` so callers can report that the entity was absent
-    /// during this window rather than silently omitting it.
-    pub fn intervals_in(&self, from: Tick, to: Tick, tx: Option<u64>) -> Vec<VersionView> {
+    /// Disappearance markers are included (`present == false`). Zero-length
+    /// intervals are not observable and are omitted: a same-`vt_from`
+    /// correction overwrites its predecessor at the same valid instant (the
+    /// predecessor's derived end equals its start), and an explicit
+    /// `valid_to == valid_from` is empty by definition. At an older `tx` that
+    /// hides the later correction, the predecessor is positive-length again
+    /// and is returned.
+    fn resolved_intervals(&self, tx: Option<u64>) -> Vec<VersionView> {
         let tx = tx.unwrap_or(u64::MAX);
         let mut out = Vec::new();
         for i in 0..self.versions.len() {
@@ -289,25 +294,53 @@ impl VersionChain {
             }
             let end = self.effective_end(i, tx);
             let start = self.versions[i].vt_from;
-            let overlaps_window = start < to && end.is_none_or(|e| e > from);
-            if overlaps_window {
-                let v = &self.versions[i];
-                out.push(VersionView {
-                    index: i,
-                    vt_from: start,
-                    vt_to: end,
-                    commit_seq: v.commit_seq,
-                    ingest_ts: v.ingest_ts,
-                    present: !v.body.is_absent(),
-                    props: if v.body.is_absent() {
-                        Props::new()
-                    } else {
-                        self.state_at(i).unwrap_or_default()
-                    },
-                });
+            if end.is_some_and(|e| e <= start) {
+                continue;
             }
+            let v = &self.versions[i];
+            out.push(VersionView {
+                index: i,
+                vt_from: start,
+                vt_to: end,
+                commit_seq: v.commit_seq,
+                ingest_ts: v.ingest_ts,
+                present: !v.body.is_absent(),
+                props: if v.body.is_absent() {
+                    Props::new()
+                } else {
+                    self.state_at(i).unwrap_or_default()
+                },
+            });
         }
         out
+    }
+
+    /// Every positive-length resolved interval of this chain that overlaps
+    /// `[from, to)`, ordered by valid time.
+    ///
+    /// Overlap is half-open: an interval ending exactly at `from` or starting
+    /// exactly at `to` does not overlap. Zero-length versions (same-`vt_from`
+    /// corrections, explicit empty intervals) are omitted. A disappearance
+    /// marker yields a view with `present == false` so callers can report that
+    /// the entity was absent during this window rather than silently omitting
+    /// it.
+    pub fn intervals_in(&self, from: Tick, to: Tick, tx: Option<u64>) -> Vec<VersionView> {
+        self.resolved_intervals(tx)
+            .into_iter()
+            .filter(|v| v.vt_from < to && v.vt_to.is_none_or(|e| e > from))
+            .collect()
+    }
+
+    /// Every positive-length present interval of this chain at `tx`, ordered by
+    /// valid time. Disappearance markers and zero-length versions are omitted.
+    ///
+    /// Used to derive effective edge intervals for DURING: the union of these
+    /// intervals is the set of valid times at which the entity exists.
+    pub fn present_intervals(&self, tx: Option<u64>) -> Vec<VersionView> {
+        self.resolved_intervals(tx)
+            .into_iter()
+            .filter(|v| v.present)
+            .collect()
     }
 
     /// Cheap span check used to skip chains that cannot intersect a window.
@@ -613,6 +646,74 @@ mod tests {
         assert_eq!(views.len(), 3);
         assert_eq!(views[0].vt_to, Some(200));
         assert_eq!(views[2].vt_to, None);
+    }
+
+    #[test]
+    fn same_vt_from_correction_skips_zero_length_predecessor() {
+        let mut c = VersionChain::new(4);
+        c.insert(100, None, 1, 100, Some(p(&[("v", "old")])))
+            .unwrap();
+        c.insert(100, None, 2, 100, Some(p(&[("v", "new")])))
+            .unwrap();
+        c.insert(200, None, 3, 200, Some(p(&[("v", "later")])))
+            .unwrap();
+
+        let views = c.intervals_in(0, 300, None);
+        assert_eq!(views.len(), 2, "zero-length predecessor must be skipped");
+        assert_eq!((views[0].vt_from, views[0].vt_to), (100, Some(200)));
+        assert_eq!(views[0].props["v"], s("new"));
+        assert_eq!((views[1].vt_from, views[1].vt_to), (200, None));
+        assert_eq!(views[1].props["v"], s("later"));
+
+        // Before the correction was committed, the older version is the
+        // positive-length truth and the correction is invisible.
+        let old = c.intervals_in(0, 300, Some(1));
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].props["v"], s("old"));
+        assert_eq!(old[0].vt_to, None);
+        assert_eq!(c.as_of(150, Some(1)).unwrap().props["v"], s("old"));
+        assert_eq!(c.as_of(150, None).unwrap().props["v"], s("new"));
+
+        let present = c.present_intervals(None);
+        assert_eq!(present.len(), 2);
+        assert!(present
+            .iter()
+            .all(|v| v.present && v.vt_to.is_none_or(|e| e > v.vt_from)));
+    }
+
+    #[test]
+    fn explicit_zero_length_interval_is_not_observable() {
+        let mut c = VersionChain::new(4);
+        c.insert(100, Some(200), 1, 100, Some(p(&[("v", "a")])))
+            .unwrap();
+        c.insert(200, Some(200), 2, 200, Some(p(&[("v", "empty")])))
+            .unwrap();
+
+        assert!(c.intervals_in(200, 300, None).is_empty());
+        assert!(c.as_of(200, None).is_none());
+        let views = c.intervals_in(0, 300, None);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].props["v"], s("a"));
+        assert_eq!(views[0].vt_to, Some(200));
+        assert!(c.present_intervals(None).iter().all(|v| v.vt_from < 200));
+    }
+
+    #[test]
+    fn intervals_in_uses_half_open_window_boundaries() {
+        let mut c = VersionChain::new(4);
+        c.insert(100, None, 1, 100, Some(p(&[("v", "a")]))).unwrap();
+        c.insert(200, None, 2, 200, Some(p(&[("v", "b")]))).unwrap();
+        c.insert(300, Some(400), 3, 300, Some(p(&[("v", "c")])))
+            .unwrap();
+
+        assert!(c.intervals_in(0, 100, None).is_empty());
+        assert_eq!(c.intervals_in(100, 200, None)[0].props["v"], s("a"));
+        assert_eq!(c.intervals_in(200, 300, None)[0].props["v"], s("b"));
+        assert_eq!(c.intervals_in(300, 400, None)[0].props["v"], s("c"));
+        assert!(c.intervals_in(400, 500, None).is_empty());
+        assert!(c.intervals_in(100, 101, None).len() == 1);
+        assert_eq!(c.intervals_in(150, 200, None).len(), 1);
+        assert_eq!(c.intervals_in(150, 250, None).len(), 2);
     }
 
     #[test]

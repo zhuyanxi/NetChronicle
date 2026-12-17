@@ -259,6 +259,10 @@ Snapshot of the whole graph at one instant.
 With `metrics=true` each edge gains an object such as
 `{"rps.avg": 132.4, "rps.max": 201.0, "rps.p99": 198.0, ...}` aggregated over the window.
 
+For a same-`valid_from` correction, AS OF resolves to the version recorded by the latest commit
+at or before `tx`; at an older `tx` the correction is invisible and the earlier version is
+returned. At latest belief this is the same corrected version DURING and history report.
+
 ### `GET /v1/graph/during`
 
 Everything that existed at **any point** inside a window.
@@ -269,6 +273,26 @@ Everything that existed at **any point** inside a window.
 | `kind`, `rel`, `limit` | as above |
 
 Same response shape as `as-of`, with `window` instead of `as_of`.
+
+Semantics:
+
+* Each row describes the **earliest positive-length present interval** overlapping the half-open
+  window `[from, to)`. Overlap requires `interval.start < to && interval.end > from`: an
+  interval ending exactly at `from` or starting exactly at `to` does not overlap.
+* Zero-length versions (a same-`valid_from` correction's superseded predecessor, or an explicit
+  empty interval) and absence markers are never returned as rows. A corrected element therefore
+  reports the corrected version and its properties.
+* `valid_from`/`valid_to` are the resolved interval bounds and are **not clipped** to the query
+  window. An open-ended interval is reported with `valid_to: null`.
+* **Nodes** use the resolved version interval of the earliest overlapping present version.
+* **Relations** report the **effective existence interval**: the relation version interval
+  intersected with both endpoints' positive-length present intervals (adjacent endpoint versions
+  are merged). This enforces the endpoint invariant across time: an edge whose endpoints are dead
+  throughout the window is omitted, and a late-written open-ended edge is bounded by the
+  endpoint's lifetime instead of claiming to exist after the endpoint died. Properties come from
+  the relation version that produced the effective interval.
+* Each element appears at most once (its earliest overlapping interval); use entity history for
+  the full version chain. `limit` caps the returned rows, with nodes collected before relations.
 
 ### `GET /v1/graph/diff`
 
@@ -411,7 +435,7 @@ Contract:
 
 ### `GET /v1/entities/{kind}/{key}/history`
 
-Resolved version intervals for one vertex.
+Positive-length resolved version intervals for one vertex.
 
 | query param | meaning |
 |-------------|---------|
@@ -435,6 +459,18 @@ Resolved version intervals for one vertex.
 
 A version with `"present": false` is a disappearance marker: the entity was absent from
 `valid_from` until the next version.
+
+Semantics:
+
+* Rows are the positive-length resolved intervals overlapping `[from, to)`, ordered by valid
+  time; `valid_from`/`valid_to` are the resolved bounds and are not clipped to the window.
+  Open-ended intervals overlap any window. `version_count` is the number of returned rows.
+* Zero-length versions are omitted: a same-`valid_from` correction supersedes its predecessor at
+  that instant (`[t, t)` is not observable), so only the latest committed positive-length version
+  appears. At an older `tx` that hides the later correction, the earlier version is positive and
+  is shown instead.
+* Disappearance markers are explicit positive-length `present: false` rows. AS OF, DURING and
+  history at latest belief agree on the corrected version for a same-`valid_from` correction.
 
 ### `GET /v1/relations/{id}/metrics`
 

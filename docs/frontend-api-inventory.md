@@ -22,8 +22,10 @@ Sources read: [README.md](../README.md), [docs/api.md](api.md), [docs/architectu
 > `--no-workers`; the console now consumes the synchronous run response. NC-009 (2026-12-16) fixed
 > `(node, hops)` PATH search and `hops`/`cost`/`nodes`/`edges` consistency, required non-empty
 > metric windows for PATH/traverse (400 instead of `[at, at)` fallback), and removed the NC-009
-> console warning. Treat `docs/api.md` as the current contract and this inventory as the historical
-> audit behind the console.
+> console warning. NC-010 (2026-12-16) fixed DURING endpoint-liveness filtering over the window
+> (effective edge intervals) and omitted zero-length same-`valid_from` versions from history/DURING,
+> removing the NC-010a/010b console caveats. Treat `docs/api.md` as the current contract and this
+> inventory as the historical audit behind the console.
 
 ---
 

@@ -20,7 +20,7 @@ use crate::error::{NcError, NcResult};
 use crate::graph::store::{Direction, GraphInner, RelationRecord};
 use crate::graph::GraphStore;
 use crate::metrics::store::{AggKind, MetricStore, Owner};
-use crate::model::{PropValue, Props, Tick};
+use crate::model::{EntityId, PropValue, Props, Tick};
 
 /// Temporal coordinates shared by every query.
 #[derive(Debug, Clone, Copy, Default)]
@@ -410,6 +410,21 @@ impl<'a> QueryEngine<'a> {
     }
 
     /// Every vertex/edge that existed at any point inside a window.
+    ///
+    /// Each row describes the earliest positive-length interval overlapping
+    /// `[from, to)`; bounds are not clipped to the query window:
+    ///
+    /// * nodes return a resolved version interval (`vt_from`/`vt_to` from the
+    ///   chain at latest belief);
+    /// * relations return the **effective existence interval**: the relation
+    ///   version interval intersected with both endpoints' positive-length
+    ///   present intervals (adjacent endpoint versions are merged). Edges whose
+    ///   endpoints are dead throughout the window are therefore omitted, and a
+    ///   late-written edge is bounded by the endpoint's lifetime rather than
+    ///   claiming to exist after the endpoint died.
+    ///
+    /// Zero-length versions (same-`vt_from` corrections or explicit empty
+    /// intervals) and absence markers are never returned as rows.
     pub fn during(
         &self,
         from: Tick,
@@ -426,6 +441,13 @@ impl<'a> QueryEngine<'a> {
             ..Default::default()
         };
         self.graph.read(|g| {
+            // Endpoint lifetimes, merged across adjacent versions, are shared
+            // by every relation that touches the entity.
+            let live: HashMap<EntityId, Vec<(Tick, Option<Tick>)>> = g
+                .entities
+                .keys()
+                .map(|id| (*id, entity_present_intervals(g, *id)))
+                .collect();
             for (id, rec) in g.entities.iter() {
                 if !kinds.is_empty() && !kinds.iter().any(|k| k == g.name_of(rec.kind.0)) {
                     continue;
@@ -458,30 +480,36 @@ impl<'a> QueryEngine<'a> {
                 {
                     continue;
                 }
-                if rec.chain.intersects(from, to) {
-                    if let Some(view) = rec
-                        .chain
-                        .intervals_in(from, to, None)
-                        .into_iter()
-                        .find(|v| v.present)
-                    {
-                        if !endpoints_present(g, rec, view.vt_from, None) {
-                            continue;
-                        }
-                        out.edges.push(EdgeRow {
-                            id: id.0,
-                            src: rec.src.0,
-                            dst: rec.dst.0,
-                            rel_type: g.name_of(rec.rel_type.0).to_string(),
-                            vt_from: view.vt_from,
-                            vt_to: view.vt_to,
-                            props: view.props,
-                            metrics: None,
-                        });
-                        if out.edges.len() >= limit {
-                            out.truncated = true;
-                            break;
-                        }
+                if !rec.chain.intersects(from, to) {
+                    continue;
+                }
+                let src_live = live.get(&rec.src).map(Vec::as_slice).unwrap_or(&[]);
+                let dst_live = live.get(&rec.dst).map(Vec::as_slice).unwrap_or(&[]);
+                let chosen = rec
+                    .chain
+                    .intervals_in(from, to, None)
+                    .into_iter()
+                    .filter(|view| view.present)
+                    .find_map(|view| {
+                        edge_effective_intervals(view.vt_from, view.vt_to, src_live, dst_live)
+                            .into_iter()
+                            .find(|(start, end)| *start < to && end.is_none_or(|e| e > from))
+                            .map(|interval| (view, interval))
+                    });
+                if let Some((view, (vt_from, vt_to))) = chosen {
+                    out.edges.push(EdgeRow {
+                        id: id.0,
+                        src: rec.src.0,
+                        dst: rec.dst.0,
+                        rel_type: g.name_of(rec.rel_type.0).to_string(),
+                        vt_from,
+                        vt_to,
+                        props: view.props,
+                        metrics: None,
+                    });
+                    if out.edges.len() >= limit {
+                        out.truncated = true;
+                        break;
                     }
                 }
             }
@@ -927,6 +955,76 @@ fn metric_window(
         ))),
         None => Ok(None),
     }
+}
+
+/// Latest end of two half-open interval ends (`None` means +infinity).
+fn min_end(a: Option<Tick>, b: Option<Tick>) -> Option<Tick> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+/// Sorts positive-length intervals and merges overlapping or adjacent ones.
+///
+/// Adjacent versions of the same entity (for example props updates at K3 and
+/// K6) describe one continuous lifetime; merging them keeps an edge interval
+/// from being cut at a property-version boundary.
+fn merge_intervals(mut intervals: Vec<(Tick, Option<Tick>)>) -> Vec<(Tick, Option<Tick>)> {
+    intervals.sort_by_key(|(start, _)| *start);
+    let mut merged: Vec<(Tick, Option<Tick>)> = Vec::new();
+    for (start, end) in intervals {
+        if end.is_some_and(|end| end <= start) {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if last.1.is_none_or(|last_end| start <= last_end) {
+                last.1 = match (last.1, end) {
+                    (None, _) | (_, None) => None,
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                };
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// Merged positive-length lifetimes of one entity at latest belief.
+fn entity_present_intervals(g: &GraphInner, id: EntityId) -> Vec<(Tick, Option<Tick>)> {
+    let Some(rec) = g.entities.get(&id) else {
+        return Vec::new();
+    };
+    merge_intervals(
+        rec.chain
+            .present_intervals(None)
+            .into_iter()
+            .map(|view| (view.vt_from, view.vt_to))
+            .collect(),
+    )
+}
+
+/// Effective existence intervals of one relation version:
+/// `relation interval ∩ source lifetime ∩ destination lifetime`.
+fn edge_effective_intervals(
+    rel_start: Tick,
+    rel_end: Option<Tick>,
+    src: &[(Tick, Option<Tick>)],
+    dst: &[(Tick, Option<Tick>)],
+) -> Vec<(Tick, Option<Tick>)> {
+    let mut out = Vec::new();
+    for (src_start, src_end) in src {
+        for (dst_start, dst_end) in dst {
+            let start = rel_start.max(*src_start).max(*dst_start);
+            let end = min_end(rel_end, min_end(*src_end, *dst_end));
+            if end.is_none_or(|end| end > start) {
+                out.push((start, end));
+            }
+        }
+    }
+    merge_intervals(out)
 }
 
 /// True when both endpoints of an edge exist at the queried instant.

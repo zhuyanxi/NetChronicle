@@ -1262,9 +1262,9 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <div class="alert alert-info" role="note">
                                 (icon(Icon::Info))
                                 <div class="alert-body">
-                                    <p class="alert-title">"DURING returns the earliest overlapping version per element"</p>
+                                    <p class="alert-title">"DURING returns the earliest positive-length overlapping version per element"</p>
                                     <p>
-                                        "It answers “did this element exist at any point in the window?”, not “what was the state at the end?”. Use "
+                                        "It answers “did this element exist at any point in the window?”, not “what was the state at the end?”. Rows are not clipped to the window. A relation row requires both endpoints to be live over its effective interval (the relation interval intersected with both endpoint lifetimes), so edges whose endpoints are dead throughout the window are omitted. Use "
                                         <a href=(at_to.as_str())>"AS OF at the window end"</a>
                                         " or entity history for the end state and full version chain."
                                     </p>
@@ -1283,7 +1283,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 <div class="card-head">
                                     <div class="card-head-text">
                                         <h2 class="card-title" id="during-nodes-title">"Nodes present during the window"</h2>
-                                        <p class="card-desc">"Properties come from the earliest version overlapping the window; open history for the full chain."</p>
+                                        <p class="card-desc">"Properties come from the earliest positive-length version overlapping the window. Intervals are resolved version bounds, not clipped to the window; open history for the full chain."</p>
                                     </div>
                                     <span class="badge badge-neutral">(response.nodes.len())" rows"</span>
                                 </div>
@@ -1299,8 +1299,8 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                         <th scope="col">"ID"</th>
                                                         <th scope="col">"Kind"</th>
                                                         <th scope="col">"Key"</th>
-                                                        <th scope="col">"Overlapping interval"</th>
-                                                        <th scope="col">"Properties (earliest version)"</th>
+                                                        <th scope="col">"Resolved interval (not clipped)"</th>
+                                                        <th scope="col">"Properties (earliest overlapping version)"</th>
                                                         <th scope="col">"Actions"</th>
                                                     </tr>
                                                 </thead>
@@ -1337,7 +1337,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 <div class="card-head">
                                     <div class="card-head-text">
                                         <h2 class="card-title" id="during-edges-title">"Relations present during the window"</h2>
-                                        <p class="card-desc">"Any edge whose interval overlaps [from, to). The engine checks endpoint liveness at the version start; cross-check with AS OF for strict end-state."</p>
+                                        <p class="card-desc">"Edges with a positive-length effective interval overlapping [from, to). The effective interval intersects the relation version with both endpoint lifetimes, so edges whose endpoints are dead throughout the window are omitted; intervals are not clipped to the window."</p>
                                     </div>
                                     <span class="badge badge-neutral">(response.edges.len())" rows"</span>
                                 </div>
@@ -1353,7 +1353,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                         <th scope="col">"ID"</th>
                                                         <th scope="col">"Type"</th>
                                                         <th scope="col">"From → To"</th>
-                                                        <th scope="col">"Overlapping interval"</th>
+                                                        <th scope="col">"Effective interval (not clipped)"</th>
                                                         <th scope="col">"Properties"</th>
                                                         <th scope="col">"Actions"</th>
                                                     </tr>

@@ -162,7 +162,6 @@ async fn changes_feed_pagination_does_not_drop_commit_siblings() {
 }
 
 #[tokio::test]
-#[ignore = "blocked by NC-010: DURING checks endpoint existence only at the version start"]
 async fn during_hides_edge_after_endpoint_death() {
     let harness = AppHarness::new();
     post_entities(
@@ -202,7 +201,6 @@ async fn during_hides_edge_after_endpoint_death() {
 }
 
 #[tokio::test]
-#[ignore = "blocked by NC-010: same-vt_from correction leaves a zero-length stale version visible to DURING"]
 async fn during_uses_corrected_props_for_same_valid_from() {
     let harness = AppHarness::new();
     post_entities(
