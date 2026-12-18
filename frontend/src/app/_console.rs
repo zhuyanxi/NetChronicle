@@ -256,7 +256,7 @@ async fn load_overview(api: &ApiClient) -> Result<OverviewData, ApiError> {
         api.health(),
         api.stats(),
         api.jobs(),
-        api.changes(Some(0), Some(6)),
+        api.changes(Some("0"), Some(6)),
         api.as_of(&demo_query),
     );
     Ok(OverviewData {
@@ -543,14 +543,18 @@ async fn overview(cx: &Cx) -> Result<impl View> {
                             <div class="card-head">
                                 <div class="card-head-text">
                                     <h2 class="card-title" id="changes-mini-title">"Recent changes"</h2>
-                                    <p class="card-desc">"Newest entries from the in-memory change ring."</p>
+                                    <p class="card-desc">"First entries from the in-memory change ring (apply order). Open the full feed to page through or jump to latest."</p>
                                 </div>
                                 <a class="btn btn-sm btn-ghost" href="/changes">"Full feed"(icon(Icon::ChevronRight))</a>
                             </div>
                             <div class="card-body">
                                 if data.changes.changes.is_empty() {
                                     <p class="table-note">
-                                        "No changes recorded since this engine process started. The change ring is in-memory and resets on restart; write an event to populate it."
+                                        if data.changes.gap {
+                                            "The in-memory change ring is empty or was reset; older events are unavailable from the feed. Resync via AS OF and entity history."
+                                        } else {
+                                            "No changes recorded yet. The change ring is in-memory and resets on restart; write an event to populate it."
+                                        }
                                     </p>
                                 } else {
                                     <ul class="activity-list">
@@ -567,7 +571,13 @@ async fn overview(cx: &Cx) -> Result<impl View> {
                                         }
                                     </ul>
                                     <p class="table-note">
-                                        "cursor: "(data.changes.next_since)" · showing "(data.changes.count)" of the latest entries"
+                                        "next_cursor: "(data.changes.next_cursor)" · showing "(data.changes.count)" entries"
+                                        if data.changes.has_more {
+                                            " · more available"
+                                        }
+                                        if data.changes.gap {
+                                            " · gap: older events may have been dropped"
+                                        }
                                     </p>
                                 }
                             </div>

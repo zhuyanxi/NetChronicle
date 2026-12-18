@@ -8,10 +8,11 @@ const backend = process.env.E2E_BACKEND_URL || "http://127.0.0.1:18080";
 
 test.describe("change feed", () => {
   test("canonical feed shows 20 events, cursor paging and the metrics caveat", async ({ page }) => {
-    const response = await page.goto(`/changes?${q({ since: "0", limit: "100" })}`);
+    const response = await page.goto(`/changes?${q({ cursor: "0", limit: "100" })}`);
     expect(response.status()).toBe(200);
     await expect(page.locator("h1")).toHaveText("Change feed");
-    await expect(page.locator(".badge").filter({ hasText: "next_since 8" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "cursor 0" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "next_cursor 8" })).toBeVisible();
     await expect(page.locator(".badge").filter({ hasText: "count 20" })).toBeVisible();
     await expect(page.locator(".badge").filter({ hasText: "latest commit_seq 8" })).toBeVisible();
     await expect(page.locator(".badge").filter({ hasText: "20 event(s)" })).toBeVisible();
@@ -26,32 +27,59 @@ test.describe("change feed", () => {
 
     // Load newer advances the cursor to the end and shows the honest empty state.
     await page.getByRole("link", { name: "Load newer" }).click();
-    await expect(page).toHaveURL(/since=8/);
-    await expect(page.locator(".feed-empty")).toContainText("No changes after commit_seq 8");
+    await expect(page).toHaveURL(/cursor=8/);
+    await expect(page.locator(".feed-empty")).toContainText("No changes after cursor 8");
     await expect(page.locator(".badge").filter({ hasText: "count 0" })).toBeVisible();
 
     // Jump to latest uses health.commit_seq as the cursor.
-    await page.goto(`/changes?${q({ since: "0", limit: "100" })}`);
+    await page.goto(`/changes?${q({ cursor: "0", limit: "100" })}`);
     await page.getByRole("link", { name: "Jump to latest" }).click();
-    await expect(page).toHaveURL(/since=8/);
-    await expect(page.locator(".feed-empty")).toContainText("No changes after commit_seq 8");
+    await expect(page).toHaveURL(/cursor=8/);
+    await expect(page.locator(".feed-empty")).toContainText("No changes after cursor 8");
   });
 
-  test("a limit that cuts a commit raises the NC-011 pagination caveat", async ({ page }) => {
-    await page.goto(`/changes?${q({ since: "0", limit: "2" })}`);
+  test("cursor pages inside a commit without dropping siblings", async ({ page }) => {
+    await page.goto(`/changes?${q({ cursor: "0", limit: "2" })}`);
     await expect(page.locator(".badge").filter({ hasText: "count 2" })).toBeVisible();
-    await expect(page.locator(".badge").filter({ hasText: "next_since 1" })).toBeVisible();
-    await expect(page.locator(".alert-warn")).toContainText("Pagination caveat (NC-011)");
-    await expect(page.locator(".alert-warn")).toContainText("commit siblings can be dropped");
-    await expect(page.locator(".feed-item")).toHaveCount(2);
-    await page.getByRole("link", { name: "Retry with limit 100000" }).click();
-    await expect(page).toHaveURL(/limit=100000/);
-    await expect(page.locator(".feed-item")).toHaveCount(20);
+    await expect(page.locator(".badge").filter({ hasText: "next_cursor 1.1" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "has_more" })).toBeVisible();
+    await expect(page.locator(".alert-info").filter({ hasText: "More events are available" })).toContainText(
+      "next_cursor 1.1 continues from exactly the next event",
+    );
     await expect(page.locator(".alert-warn")).toHaveCount(0);
+    await expect(page.locator(".feed-item")).toHaveCount(2);
+
+    // Pages of 2 walk across commit boundaries without dropping siblings:
+    // (1,0-1) → (1,2-3) → (1,4)+(2,0) → (2,1-2).
+    await page.getByRole("link", { name: "Load next page" }).click();
+    await expect(page).toHaveURL(/cursor=1\.1/);
+    await expect(page.locator(".badge").filter({ hasText: "next_cursor 1.3" })).toBeVisible();
+    await expect(page.locator(".feed-item")).toHaveCount(2);
+    await page.getByRole("link", { name: "Load next page" }).click();
+    await expect(page).toHaveURL(/cursor=1\.3/);
+    await expect(page.locator(".badge").filter({ hasText: "next_cursor 2.0" })).toBeVisible();
+    await expect(page.locator(".feed-item")).toHaveCount(2);
+    await expect(page.locator(".feed-item")).toContainText(["event 4", "event 0"]);
+    await page.getByRole("link", { name: "Load next page" }).click();
+    await expect(page).toHaveURL(/cursor=2\.0/);
+    await expect(page.locator(".badge").filter({ hasText: "next_cursor 2.2" })).toBeVisible();
+    await expect(page.locator(".feed-item")).toHaveCount(2);
+    await expect(page.locator(".alert-warn")).toHaveCount(0);
+    await expect(page.locator("main")).not.toContainText("NC-011");
+
+    // With limit=1 the final event of commit 1 normalizes next_cursor to the
+    // commit boundary "1"; the next page then starts at commit 2.
+    await page.goto(`/changes?${q({ cursor: "1.3", limit: "1" })}`);
+    await expect(page.locator(".badge").filter({ hasText: "next_cursor 1" })).toBeVisible();
+    await expect(page.locator(".feed-item")).toHaveCount(1);
+    await page.getByRole("link", { name: "Load next page" }).click();
+    await expect(page).toHaveURL(/cursor=1&/);
+    await expect(page.locator(".badge").filter({ hasText: "next_cursor 2.0" })).toBeVisible();
+    await expect(page.locator(".feed-item")).toHaveCount(1);
   });
 
   test("entity and relation events link to AS OF snapshots and relation metrics", async ({ page }) => {
-    await page.goto(`/changes?${q({ since: "0", limit: "100" })}`);
+    await page.goto(`/changes?${q({ cursor: "0", limit: "100" })}`);
     const firstEntity = page.locator(".feed-item").first();
     await expect(firstEntity).toContainText("entity");
     await expect(firstEntity.getByRole("link", { name: "AS OF valid_from" })).toHaveAttribute(
@@ -66,9 +94,10 @@ test.describe("change feed", () => {
   });
 
   test("follow mode is URL state with a clear stop control", async ({ page }) => {
-    await page.goto(`/changes?${q({ since: "0", limit: "100" })}`);
+    await page.goto(`/changes?${q({ cursor: "0", limit: "100" })}`);
     await page.getByRole("link", { name: "Follow mode" }).click();
     await expect(page).toHaveURL(/follow=1/);
+    await expect(page).toHaveURL(/cursor=8/);
     await expect(page.locator(".live-bar")).toContainText("Follow cursor active");
     await expect(page.locator(".form-note").filter({ hasText: "automatic background polling" })).toContainText("automatic background polling is not enabled in this build");
     await page.getByRole("link", { name: "Stop following" }).click();
@@ -150,9 +179,9 @@ test.describe("write studio", () => {
     // Overview reflects the new entity and the change feed gained a commit.
     await page.goto("/");
     await expect(page.locator(".stat-card").filter({ hasText: "Entities" })).toContainText("6");
-    await page.goto(`/changes?${q({ since: "0", limit: "100" })}`);
+    await page.goto(`/changes?${q({ cursor: "0", limit: "100" })}`);
     await expect(page.locator(".badge").filter({ hasText: "count 21" })).toBeVisible();
-    await expect(page.locator(".badge").filter({ hasText: "next_since 9" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "next_cursor 9" })).toBeVisible();
   });
 
   test("relation and metrics batches write through and appear in the API", async ({ page, request }) => {
@@ -277,8 +306,11 @@ test.describe("API reference", () => {
     await expect(page.locator("main")).toContainText("Bitemporal");
     await expect(page.locator("main")).toContainText("half_open");
     await expect(page.locator("main")).toContainText("Design notes and known caveats");
-    await expect(page.locator("main")).toContainText("NC-011");
+    await expect(page.locator("main")).toContainText("Change feed cursor and gaps");
+    await expect(page.locator("main")).toContainText("has_more");
     await expect(page.locator("main")).toContainText("DURING and history");
+    await expect(page.locator("main")).toContainText("Topology tx and metric time");
+    await expect(page.locator("main")).toContainText("no tx parameter");
     await expect(page.locator("main")).toContainText("Metric windows");
     await expect(page.locator("main")).toContainText("retention.gc");
     await expect(page.locator("main")).toContainText("NC_RETENTION_DAYS=0");

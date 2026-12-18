@@ -6,14 +6,14 @@
 
 | 层 | 位置 | 运行方式 | 说明 |
 |---|---|---|---|
-| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs`、`regressions.rs` | `cargo test --workspace` | 当前默认 127 passed + 1 ignored；`--all-features` 200 passed + 1 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录/调度租约/PATH/DURING 回归已计入） |
-| 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 76 Rust tests + 148 smoke checks + 44 Playwright tests；详见 `frontend/docs/testing.md`，CI 接入见 NC-019 |
-| 查询/API 缺陷复现 | `crates/nc-server/tests/regressions.rs` | `cargo test -p nc-server --test regressions -- --ignored` | 当前以 `#[ignore]` 标记，按 NC 编号等待修复 |
+| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs`、`regressions.rs` | `cargo test --workspace` | 当前默认 137 passed + 0 ignored；`--all-features` 210 passed + 0 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录/调度租约/PATH/DURING/tx/changes 回归已计入） |
+| 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 76 Rust tests + 172 smoke checks + 44 Playwright tests；详见 `frontend/docs/testing.md`，CI 接入见 NC-019 |
+| 查询/API 缺陷复现 | `crates/nc-server/tests/regressions.rs` | `cargo test -p nc-server --test regressions` | 原 9 个 P1 复现已全部修复并取消 `#[ignore]`（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；随默认套件运行 |
 | 崩溃/恢复复现 | `crates/nc-core/tests/durability.rs`、`crates/nc-server/tests/crash_recovery.rs` | 需要 `test-failpoints` feature，见下 | 写 WAL、快照、提交、目录与子进程崩溃 |
 | 并发/可见性复现 | `crates/nc-core/tests/concurrency.rs` | 需要 `test-failpoints` feature | checkpoint/flush/GC 并发与失败注入 |
 | 测试辅助模块 | `crates/nc-core/tests/support/mod.rs`、`crates/nc-server/tests/support/mod.rs` | 由上述测试引用 | 临时目录、`AppHarness`、`ServerProcess`、最小 HTTP 客户端 |
 
-`nc-core` 的 `durability` / `concurrency` 与 `nc-server` 的 `crash_recovery` 在 `Cargo.toml` 中配置了 `required-features = ["test-failpoints"]`，默认构建不会编译它们。`regressions.rs` 不需要故障注入，默认会编译（其中用例以 `#[ignore]` 跳过）。
+`nc-core` 的 `durability` / `concurrency` 与 `nc-server` 的 `crash_recovery` 在 `Cargo.toml` 中配置了 `required-features = ["test-failpoints"]`，默认构建不会编译它们。`regressions.rs` 不需要故障注入，默认会编译并运行全部回归。
 
 ## 2. 运行命令
 
@@ -24,29 +24,25 @@ cargo test --workspace
 # 2) 启用故障注入后的常规套件（跳过已知缺陷复现；应全绿）
 cargo test --workspace --all-features
 
-# 3) 运行剩余已知缺陷复现（当前仅 NC-011 共 1 个，预期失败）
+# 3) 运行剩余被忽略的缺陷复现（当前已无；脚本保留给未来新增 repro）
 ./scripts/run-repro-tests.sh
 ```
 
-剩余复现均在 `regressions.rs`（`durability` / `concurrency` / `crash_recovery` 已无 `#[ignore]` 用例，随 `--all-features` 常规套件运行）：
+当前 `regressions.rs`、`durability` / `concurrency` / `crash_recovery` 均无 `#[ignore]` 用例；如需列出未来新增的忽略复现：
 
 ```bash
 cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 ```
 
-> 在对应 NC 任务完成前，带 `--ignored` 的运行会失败；失败信息即为缺陷证据。`./scripts/run-repro-tests.sh` 使用 `--no-fail-fast --test-threads=1` 跑完全部剩余复现。
+> `./scripts/run-repro-tests.sh` 保留 `--no-fail-fast --test-threads=1`，在新增 `#[ignore]` 复现时用于非阻塞观察；当前应报告 0 个 ignored 用例。
 
 ## 3. 已知缺陷复现矩阵
 
-截至 2026-12-16，NC-002–NC-010 已修复，原有 9 个 P1 复现中的 8 个（NC-006×2、NC-007×3、NC-009×1、NC-010×2）已取消 `#[ignore]` 并转为回归；剩余 **1 个** `#[ignore]` 复现对应 NC-011，按预期失败。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **200 passed / 1 ignored / 0 failed**，默认套件为 **127 passed / 1 ignored / 0 failed**；前端见 `frontend/docs/testing.md`（76 Rust tests + 148 smoke checks + 44 e2e）。
+截至 2026-12-18，NC-002–NC-012 已修复，原有 9 个 P1 复现全部取消 `#[ignore]` 并转为回归（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；NC-012 新增 DURING/DIFF `tx`、指标时间边界及测试。当前 **0 个** `#[ignore]` 复现。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **210 passed / 0 ignored / 0 failed**，默认套件为 **137 passed / 0 ignored / 0 failed**；前端见 `frontend/docs/testing.md`（76 Rust tests + 172 smoke checks + 44 e2e）。
 
-| 任务 | 复现用例 | 文件 | 当前症状 |
-|---|---|---|---|
-| NC-011 | `changes_feed_pagination_does_not_drop_commit_siblings` | `crates/nc-server/tests/regressions.rs` | `limit` 截断 commit 中间时，下一页丢失同 commit 剩余事件 |
+当前已知缺陷复现矩阵为空；后续任务（NC-012–NC-022）新增复现时再按同样格式登记。
 
-尚未预置复现用例的任务（NC-012–NC-022）在实施时应按同样格式补充测试。
-
-### 3.1 已修复回归（NC-002–NC-010）
+### 3.1 已修复回归（NC-002–NC-012）
 
 以下用例已取消 `#[ignore]` 并进入常规 feature-gated 套件，验证 WAL 重开追加、torn-tail 截断与损坏策略：
 
@@ -159,6 +155,26 @@ NC-010 回归（DURING 端点不变量、同 `vt_from` 纠正与零长度版本�
   - `nc-server/tests/http.rs` 新增 `during_filters_edges_by_endpoint_liveness_and_window_boundaries`（HTTP 级节点/边有效区间与边界）。
   - 前端：`/graph` 更新 DURING 文案与表头（earliest positive-length/effective interval，移除“仅在 version start 检查端点”）；`/history` 移除零长度徽标/告警/NC-010b 说明，改为正长度区间与纠正语义；`/api` 移除 NC-010 caveat，新增 “DURING and history”；fixtures 增加 DURING/history 正长度断言；pages/e2e/smoke 更新（smoke **148/148**、Playwright **44/44**）。
 
+NC-011 回归（变更 feed 游标、commit 内分页与 gap 语义）：
+
+- **光标模型**：`ChangeCursor` 编码 `(commit_seq, event_index)`；token `<commit_seq>` 表示“该 commit 全部事件之后”（兼容旧 `since`），`<commit_seq>.<event_index>` 表示该事件之后。`ChangeEvent` 在发布时记录稳定的 commit 内 `event_index`（即使 ring 丢弃同 commit 较早事件也保持稳定）。
+- **分页**：`GraphStore::change_page(cursor, limit)` 按 `(commit_seq,event_index)` 升序取事件；`next_cursor` 总是指向最后返回事件之后；若最后事件是该 commit 最后一个事件则归一化为边界 `<commit_seq>`，否则保留 commit 内位置；空页 `next_cursor == cursor`。`has_more` 独立于 `count == limit`。`changes_since(since, limit)` 保留为旧内部/兼容视图。
+- **gap/重启/溢出**：ring 非空时 `oldest_cursor = before_event(oldest retained)`；请求 cursor 小于该值时 `gap=true`，传入 `oldest_cursor` 可无 gap 恢复。ring 为空且 `commit_seq > 0` 时，cursor 早于最新 commit 边界即 `gap=true`（`oldest_cursor=null`），已处于最新边界则无误报。为让“重启清空”契约与文档一致，WAL 恢复与 `apply_ops` 重放不再向 change ring 发布事件（`ring_cap=0`）；ring 只记录 live commits。
+- **API**：`GET /v1/changes` 响应改为 `cursor/next_cursor/count/has_more/gap/oldest_cursor/changes`（`changes[]` 增加 `event_index`）；请求支持 `cursor` 与旧 `since` 别名，二者冲突或非法 token 返回 `400 invalid_argument`；移除 `since`/`next_since` 响应字段。`docs/api.md` 给出完整 cursor/gap 语义与推荐轮询/重同步流程；`docs/architecture.md` 说明 change ring、WAL 重放不复建 feed 与 cursor/gap。
+- **测试**：
+  - 取消最后一个 `#[ignore]`：`changes_feed_pagination_does_not_drop_commit_siblings` 改为跟随 `next_cursor` 验证同 commit 3 事件完整返回且末尾空页 `next_cursor` 稳定。
+  - `nc-core/src/graph/store.rs` 新增 4 个单测：`change_cursor_parses_and_orders`、`change_page_splits_commit_events_without_loss`、`change_page_reports_ring_overflow_gap`、`change_page_reports_gap_after_ring_reset`。
+  - `nc-server/tests/http.rs` 新增 `change_feed_paginates_within_commit_and_reports_ring_gap`（小 ring cap 2 的溢出 gap、`oldest_cursor`、边界归一化、legacy `since`、非法/冲突 cursor）与 `change_feed_reports_gap_after_restart`（真实 AppState 重开：ring 空、cursor 0 gap=true、最新边界 gap=false）；更新 `history_and_change_feed`。
+  - 前端：`/changes` 改用 `cursor` 表单/链接/URL（兼容 `since` 入口）；展示 `cursor/next_cursor`、`has_more`、`gap` 与 `oldest_cursor`，新增 gap/resync 与 has_more 提示，移除 NC-011 告警与 100000-limit 重试；概览预览改用 `cursor=0&limit=6` 并显示 `next_cursor`/`has_more`/`gap`；`/api` 移除 NC-011 caveat，改为 “Change feed cursor and gaps”；fixtures/mock 支持 commit 内游标与 `has_more`；pages/e2e/smoke 更新（smoke **156/156**、Playwright **44/44**）。
+
+NC-012 回归（DURING/DIFF `tx` 与指标时间边界）：
+
+- **引擎**：`QueryEngine::during_with_tx` / `diff_with_tx` 接收可选信念提交 `tx`；DURING 的版本选择、`intervals_in`、端点存活区间（`entity_present_intervals(..., tx)`）与属性全部按 `tx` 解析，并移除会误用最新信念的 `intersects` 预过滤；DIFF 对 `t1`/`t2` 的 `as_of` 与 `endpoints_present` 使用同一 `tx`。原 `during`/`diff` 保留为 `tx=None` 包装。
+- **API**：`DuringParams`/`DiffParams` 增加可选 `tx: u64`；`GET /v1/graph/during` 与 `/v1/graph/diff` 响应回显 `"tx"`（缺省 `null`）。`/v1/relations/{id}/metrics` 明确没有 `tx`；metric overlay/predicate/weight 始终聚合窗口内当前已存储样本（latest-wins，无提交维度）。
+- **测试**：`nc-core/tests/engine.rs` 新增 `during_and_diff_follow_the_belief_tx`（提交 1 建图、提交 2 变更、提交 3 删除；验 tx=0/1/2/3 下 DURING 属性/区间/端点有效区间与 DIFF 增删改）；`nc-server/tests/http.rs` 新增 `during_and_diff_accept_tx_and_report_the_belief`（5 个提交、tx 0–5 与 latest、响应 tx 回显）与 `tx_filters_topology_but_metric_values_stay_latest_wins`（提交 2 后采样 10@1000，提交 3 更新拓扑后采样 100@1500；tx=2 的 AS OF overlay 仍为 avg 55；TRAVERSE/PATH 在 tx=2 下用旧拓扑 + 最新指标 55；tx=1 看不到边；指标端点无 tx 字段）。
+- **前端**：`DuringQuery`/`DiffQuery` 与 `DuringResponse`/`DiffResponse` 增加 `tx`；`/graph` 的 AS OF/DURING/DIFF 表单均有 `Belief (tx)`，DIFF 同时把它传给 `/v1/graph/diff` 及前后两个 AS OF 快照；响应显示 `tx N`/`latest belief`，tab/reverse/AS OF window-end/表格 action 链接保留 tx。`/metrics`、`/api`（“Topology tx and metric time”）、`/graph` 提示明确指标仅有效时间/latest-wins、无事务时间；`/api` 移除旧 `tx` 缺口说明。fixtures 的 during/diff 增加 `"tx": null`，mock 回显 `tx`；routes/pages/e2e/smoke 更新（smoke **172/172**、Playwright **44/44**）。另为 graph 边增加 18px 透明命中区，修复 hint 变长后 Playwright 点击 SVG 边中心被 SVG 根元素截获的问题。
+- **文档**：`docs/api.md` 增加 “Time semantics: topology tx vs metric valid time”，DURING/DIFF 表与响应示例加入 `tx`，metrics 端点与 TRAVERSE/PATH 说明 `tx` 仅拓扑；`docs/architecture.md` 增加 metric time boundary、DURING/DIFF tx 与不变式 14；`README.md`/`README.zh-CN.md` 将 “Every answer is bitemporal” 改为精确的“拓扑双时态、指标仅有效时间”表述。
+
 ### 3.2 通过的基线用例
 
 这些用例与故障注入/子进程 helper 一起验证测试基座本身：
@@ -260,5 +276,5 @@ checkpoint 期间的 `wal.detach.*`、`wal.truncate.*` 与 `wal.attach.*` 均在
 ## 7. CI 建议
 
 - 默认门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace`。
-- 故障注入/崩溃套件：`cargo test --workspace --all-features` 已纳入必过门禁（含已转绿的 NC-002–NC-010 回归）；剩余 1 个 `#[ignore]` 复现（NC-011）可由 `./scripts/run-repro-tests.sh` 以非阻塞 job 观察，随对应任务完成后转绿并移出 ignore。
+- 故障注入/崩溃套件：`cargo test --workspace --all-features` 已纳入必过门禁（含已转绿的 NC-002–NC-011 全部回归）；当前无 `#[ignore]` 复现，`./scripts/run-repro-tests.sh` 保留用于未来新增。
 - 子进程测试仅依赖本机空闲端口与 `netchronicle` 二进制，不需要外部服务；在 Linux/macOS 上通过 `kill -TERM` 验证优雅退出，非 Unix 平台由 helper 回退为强杀。

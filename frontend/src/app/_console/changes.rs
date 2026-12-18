@@ -1,9 +1,12 @@
-//! `/changes` — incremental change feed with cursor and resync warnings.
+//! `/changes` — incremental change feed with a cursor, pagination and resync.
 //!
-//! The feed is a cursor over the in-memory change ring: the form and links
-//! update `since` and `limit`, and every state is a plain shareable URL. The
-//! page also compares the cursor with `health.commit_seq` so an empty ring
-//! after a backend restart is not mistaken for "nothing changed".
+//! The feed is addressed by an opaque cursor: `<commit_seq>` means "after every
+//! event of that commit" and `<commit_seq>.<event_index>` points inside a
+//! commit, so a page limit never drops sibling events. `next_cursor` always
+//! advances to the next event (or stays put on an empty page), `has_more`
+//! reports whether another page is waiting, and `gap` / `oldest_cursor` make
+//! ring overflow and backend restarts explicit instead of looking like "no
+//! changes".
 
 use topcoat::{
     Result,
@@ -16,7 +19,7 @@ use crate::client::models::{Change, ChangesResponse, Health};
 use crate::client::{ApiClient, ApiError, ConsoleState, encode_segment};
 use crate::components::{backend_error, error_status, page_header};
 use crate::ui::{Icon, PageMeta, icon};
-use crate::util::parse::{parse_opt_u64, parse_opt_usize, truthy};
+use crate::util::parse::{parse_opt_usize, truthy};
 use crate::util::time::{format_rfc3339, format_ts};
 
 const DEFAULT_LIMIT: usize = 100;
@@ -24,6 +27,8 @@ const MAX_LIMIT: usize = 100_000;
 
 #[query_params(error = bad_request)]
 struct ChangesQuery {
+    cursor: Option<String>,
+    /// Legacy alias accepted for bookmarked links; new links always use `cursor`.
     since: Option<String>,
     limit: Option<String>,
     follow: Option<String>,
@@ -45,37 +50,66 @@ fn follow_suffix(follow: bool) -> &'static str {
     if follow { "&follow=1" } else { "" }
 }
 
-fn reload_href(since: u64, limit: usize, follow: bool) -> String {
+fn reload_href(cursor: &str, limit: usize, follow: bool) -> String {
     format!(
-        "/changes?since={since}&limit={limit}{}",
+        "/changes?cursor={}&limit={limit}{}",
+        enc(cursor),
         follow_suffix(follow)
     )
 }
 
-fn next_href(next_since: u64, limit: usize, follow: bool) -> String {
+fn next_href(cursor: &str, limit: usize, follow: bool) -> String {
     format!(
-        "/changes?since={next_since}&limit={limit}{}",
+        "/changes?cursor={}&limit={limit}{}",
+        enc(cursor),
         follow_suffix(follow)
     )
 }
 
 fn latest_href(commit_seq: u64, limit: usize, follow: bool) -> String {
     format!(
-        "/changes?since={commit_seq}&limit={limit}{}",
+        "/changes?cursor={commit_seq}&limit={limit}{}",
         follow_suffix(follow)
     )
 }
 
 async fn load_feed(
     api: &ApiClient,
-    since: u64,
+    cursor: &str,
     limit: usize,
 ) -> Result<(ChangesResponse, Health), ApiError> {
-    let (changes, health) = tokio::join!(api.changes(Some(since), Some(limit)), api.health(),);
+    let (changes, health) = tokio::join!(api.changes(Some(cursor), Some(limit)), api.health(),);
     match (changes, health) {
         (Ok(changes), Ok(health)) => Ok((changes, health)),
         (Err(error), _) => Err(error),
         (_, Err(error)) => Err(error),
+    }
+}
+
+/// Local cursor syntax check mirroring the backend's accepted tokens.
+fn valid_cursor(token: &str) -> bool {
+    let (commit, index) = match token.split_once('.') {
+        Some((commit, index)) => {
+            if index.contains('.') {
+                return false;
+            }
+            (commit, Some(index))
+        }
+        None => (token, None),
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !digits(commit) || commit.parse::<u64>().is_err() {
+        return false;
+    }
+    match index {
+        None => true,
+        Some(index) => {
+            digits(index)
+                && index
+                    .parse::<u64>()
+                    .map(|value| value < u32::MAX as u64)
+                    .unwrap_or(false)
+        }
     }
 }
 
@@ -106,13 +140,32 @@ async fn page(cx: &Cx) -> Result<impl View> {
             parse_error = Some(message);
         }
     };
-    let since = match parse_opt_u64("since", query.since.as_deref()) {
-        Ok(Some(value)) => value,
-        Ok(None) => 0,
-        Err(message) => {
-            set_error(message);
-            0
+    let cursor_raw = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let since_raw = query
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cursor = match (cursor_raw, since_raw) {
+        (Some(cursor), Some(since)) if cursor != since => {
+            set_error("cursor and since disagree; supply only cursor.".to_string());
+            cursor.to_string()
         }
+        (Some(cursor), _) => cursor.to_string(),
+        (None, Some(since)) => since.to_string(),
+        (None, None) => "0".to_string(),
+    };
+    let cursor = if valid_cursor(&cursor) {
+        cursor
+    } else {
+        set_error(format!(
+            "cursor must be '<commit_seq>' or '<commit_seq>.<event_index>', got {cursor:?}"
+        ));
+        "0".to_string()
     };
     let limit = match parse_opt_usize("limit", query.limit.as_deref()) {
         Ok(Some(value)) if (1..=MAX_LIMIT).contains(&value) => value,
@@ -128,13 +181,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
     };
     let follow = truthy(query.follow.as_deref());
 
-    let since_input = query
-        .since
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("0")
-        .to_string();
+    let cursor_input = cursor.clone();
     let limit_input = query
         .limit
         .as_deref()
@@ -146,7 +193,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
     let loaded: Option<Result<(ChangesResponse, Health), ApiError>> = if parse_error.is_some() {
         None
     } else {
-        Some(load_feed(&state.api, since, limit).await)
+        Some(load_feed(&state.api, &cursor, limit).await)
     };
     let status = if parse_error.is_some() {
         StatusCode::BAD_REQUEST
@@ -156,11 +203,11 @@ async fn page(cx: &Cx) -> Result<impl View> {
             _ => StatusCode::OK,
         }
     };
-    let latest_href = loaded
+    let jump_latest_href = loaded
         .as_ref()
         .and_then(|result| result.as_ref().ok())
         .map(|(_, health)| latest_href(health.commit_seq, limit, follow));
-    let reload = reload_href(since, limit, follow);
+    let reload = reload_href(&cursor, limit, follow);
 
     Ok(view! {
         (status)
@@ -181,30 +228,27 @@ async fn page(cx: &Cx) -> Result<impl View> {
                 <div class="card-head">
                     <div class="card-head-text">
                         <h2 class="card-title">"Fetch the change feed"</h2>
-                        <p class="card-desc">"The cursor is the last commit sequence you have consumed. Raise the limit so one commit is never split across pages."</p>
+                        <p class="card-desc">"The cursor addresses a position in the feed: commit_seq advances past a whole commit, while commit_seq.event_index continues inside a commit. Follow next_cursor to page without dropping events."</p>
                     </div>
                 </div>
                 <div class="card-body">
                     <div class="form-grid">
                         <div class="field">
-                            <label class="field-label" for="changes-since">"Since cursor" <span class="optional">"commit_seq"</span></label>
-                            <span class="field-hint" id="changes-since-hint">"Return events with commit_seq greater than this value. Default 0 (from the beginning of the in-memory ring)."</span>
+                            <label class="field-label" for="changes-cursor">"Cursor" <span class="optional">"commit_seq[.event_index]"</span></label>
+                            <span class="field-hint" id="changes-cursor-hint">"Opaque cursor returned as next_cursor. Default 0 starts at the oldest retained event; legacy since=<commit_seq> is accepted as an alias."</span>
                             <input
                                 class="input input-mono"
-                                id="changes-since"
-                                name="since"
-                                type="number"
-                                min="0"
-                                step="1"
-                                value=(since_input.as_str())
-                                inputmode="numeric"
-                                aria-describedby="changes-since-hint"
+                                id="changes-cursor"
+                                name="cursor"
+                                type="text"
+                                value=(cursor_input.as_str())
+                                aria-describedby="changes-cursor-hint"
                                 autocomplete="off"
                             >
                         </div>
                         <div class="field">
                             <label class="field-label" for="changes-limit">"Limit" <span class="optional">"1–100000"</span></label>
-                            <span class="field-hint" id="changes-limit-hint">"Default 100. Events are returned in apply order; a limit larger than any single commit avoids NC-011 page-boundary loss."</span>
+                            <span class="field-hint" id="changes-limit-hint">"Default 100. Events are returned in apply order; a page can end inside a commit and next_cursor carries the exact event position."</span>
                             <input
                                 class="input input-mono"
                                 id="changes-limit"
@@ -228,14 +272,14 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             (icon(Icon::Search))
                             "Load changes"
                         </button>
-                        if let Some(href) = &latest_href {
+                        if let Some(href) = &jump_latest_href {
                             <a class="btn btn-ghost" href=(href.as_str())>
                                 (icon(Icon::ArrowRight))
                                 "Jump to latest"
                             </a>
                         }
                         <a class="btn btn-ghost" href="/changes">"Reset cursor"</a>
-                        <span class="form-note">"The feed is an in-memory ring and resets when the backend restarts; metrics ingestion is not included."</span>
+                        <span class="form-note">"The feed is an in-memory ring for live commits and resets when the backend restarts; metrics ingestion is not included. Responses set gap=true when events after your cursor may have been lost."</span>
                     </div>
                 </div>
             </form>
@@ -251,36 +295,42 @@ async fn page(cx: &Cx) -> Result<impl View> {
             } else if let Some(result) = &loaded {
                 match result {
                     Ok((changes, health)) => {
-                        let load_newer = next_href(changes.next_since, limit, follow);
+                        let load_href = next_href(&changes.next_cursor, limit, follow);
+                        let load_label = if changes.has_more {
+                            "Load next page"
+                        } else {
+                            "Load newer"
+                        };
                         let follow_href = format!(
-                            "/changes?since={}&limit={}&follow=1",
-                            changes.next_since, limit
+                            "/changes?cursor={}&limit={limit}&follow=1",
+                            enc(&changes.next_cursor)
                         );
-                        let stop_follow = next_href(changes.next_since, limit, false);
-                        let raise_limit_href = format!(
-                            "/changes?since={}&limit={}{}",
-                            changes.since,
-                            MAX_LIMIT,
-                            follow_suffix(follow)
-                        );
-                        let ring_empty = changes.count == 0
-                            && changes.since == 0
-                            && health.commit_seq > 0;
-                        let page_full = changes.count == limit;
+                        let stop_follow = next_href(&changes.next_cursor, limit, false);
+                        let resume_href = changes
+                            .oldest_cursor
+                            .as_deref()
+                            .map(|cursor| next_href(cursor, limit, follow));
+                        let continue_latest = latest_href(health.commit_seq, limit, follow);
 
                         <div class="row wrap between" role="group" aria-label="Change feed summary">
                             <div class="row wrap">
-                                <span class="badge badge-neutral">"since "(changes.since)</span>
-                                <span class="badge badge-info">"next_since "(changes.next_since)</span>
+                                <span class="badge badge-neutral">"cursor "(changes.cursor.as_str())</span>
+                                <span class="badge badge-info">"next_cursor "(changes.next_cursor.as_str())</span>
                                 <span class="badge badge-lime">"count "(changes.count)</span>
+                                if changes.has_more {
+                                    <span class="badge badge-info">"has_more"</span>
+                                }
+                                if changes.gap {
+                                    <span class="badge badge-warn">"gap"</span>
+                                }
                                 <span class="badge badge-gold">"latest commit_seq "(health.commit_seq)</span>
                                 <span class="badge badge-neutral">"limit "(limit)</span>
                             </div>
                             <div class="row wrap">
                                 if changes.count > 0 {
-                                    <a class="btn btn-sm" href=(load_newer.as_str())>
+                                    <a class="btn btn-sm" href=(load_href.as_str())>
                                         (icon(Icon::ArrowRight))
-                                        "Load newer"
+                                        (load_label)
                                     </a>
                                 }
                                 if follow {
@@ -296,8 +346,8 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 <span class="dot" aria-hidden="true"></span>
                                 (if follow { "Follow cursor active" } else { "Manual snapshot" })
                             </span>
-                            <span class="mono xsmall">"cursor "(changes.next_since)</span>
-                            <span class="mono xsmall">"since "(changes.since)</span>
+                            <span class="mono xsmall">"cursor "(changes.cursor.as_str())</span>
+                            <span class="mono xsmall">"next_cursor "(changes.next_cursor.as_str())</span>
                             <span class="mono xsmall">"latest commit "(health.commit_seq)</span>
                         </div>
 
@@ -307,40 +357,41 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             </p>
                         }
 
-                        if ring_empty {
+                        if changes.gap {
                             <div class="alert alert-warn" role="alert">
                                 (icon(Icon::Alert))
                                 <div class="alert-body">
-                                    <p class="alert-title">"Change ring is empty or was reset"</p>
+                                    <p class="alert-title">"Feed gap detected"</p>
                                     <p>
-                                        "change ring is empty/reset (in-memory, cleared on backend restart); commit_seq is "
-                                        (health.commit_seq)
-                                        " — use AS OF/history for older state."
+                                        "Events after cursor "(changes.cursor.as_str())" may have been dropped: the in-memory change ring overflowed or the backend restarted. This page only shows events still retained."
                                     </p>
+                                    if let Some(oldest) = changes.oldest_cursor.as_deref() {
+                                        <p>
+                                            "Earliest cursor still servable: "
+                                            <span class="mono">(oldest)</span>
+                                            ". Resuming from it returns the oldest retained events; reconcile by commit_seq/event_index because retained events may repeat."
+                                        </p>
+                                    } else {
+                                        <p>"The retained ring is empty, so there is no cursor to resume from. Reconstruct state via AS OF/entity history, then continue from the latest commit boundary."</p>
+                                    }
                                     <div class="row wrap">
-                                        <a class="btn btn-sm btn-ghost" href="/graph">"Open AS OF"</a>
+                                        if let Some(href) = &resume_href {
+                                            <a class="btn btn-sm btn-ghost" href=(href.as_str())>"Resume from oldest retained"</a>
+                                        }
+                                        <a class="btn btn-sm btn-ghost" href=(continue_latest.as_str())>"Continue from latest"</a>
+                                        <a class="btn btn-sm btn-ghost" href="/graph">"Resync via AS OF"</a>
                                         <a class="btn btn-sm btn-ghost" href="/history">"Open entity history"</a>
                                     </div>
                                 </div>
                             </div>
-                        }
-
-                        if page_full {
-                            <div class="alert alert-warn" role="status">
-                                (icon(Icon::Alert))
+                        } else if changes.has_more {
+                            <div class="alert alert-info" role="status">
+                                (icon(Icon::Info))
                                 <div class="alert-body">
-                                    <p class="alert-title">"Pagination caveat (NC-011)"</p>
+                                    <p class="alert-title">"More events are available (has_more)"</p>
                                     <p>
-                                        "This page filled the requested limit ("
-                                        (limit)
-                                        "). When a limit cuts inside a commit, commit siblings can be dropped at page boundaries: next_since jumps to that commit's sequence and the remaining events of the cut commit are never returned by paging with since=next_since."
+                                        "This page reached limit "(limit)". next_cursor "(changes.next_cursor.as_str())" continues from exactly the next event, even when a commit spans pages."
                                     </p>
-                                    <p>"Use a larger limit (up to 100000) so a commit is not split, or resync from AS OF and entity history rather than trusting the cursor alone."</p>
-                                    <div class="row wrap">
-                                        <a class="btn btn-sm btn-ghost" href=(raise_limit_href.as_str())>"Retry with limit 100000"</a>
-                                        <a class="btn btn-sm btn-ghost" href="/graph">"Resync via AS OF"</a>
-                                        <a class="btn btn-sm btn-ghost" href="/changes">"Start from cursor 0"</a>
-                                    </div>
                                 </div>
                             </div>
                         }
@@ -357,17 +408,17 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <div class="card-head">
                                 <div class="card-head-text">
                                     <h2 class="card-title" id="changes-feed-title">"Change events"</h2>
-                                    <p class="card-desc">"Events in apply order: commit ascending, entity events in batch order, then cascade relation events. Entity ids have no lookup endpoint, so entity links open AS OF at valid_from."</p>
+                                    <p class="card-desc">"Events in apply order: commit ascending, event_index ascending (entity events in batch order, then cascade relation events). Entity ids have no lookup endpoint, so entity links open AS OF at valid_from."</p>
                                 </div>
                                 <span class="badge badge-neutral">(changes.changes.len())" event(s)"</span>
                             </div>
                             <div class="card-body">
                                 if changes.changes.is_empty() {
                                     <div class="feed-empty">
-                                        if changes.since == 0 && health.commit_seq > 0 {
-                                            "The feed returned no events. The in-memory ring is empty or was reset by a backend restart, while the graph is already at commit_seq "(health.commit_seq)". Use AS OF and entity history for state written before this process started."
+                                        if changes.gap {
+                                            "The feed has no retained events at or after cursor "(changes.cursor.as_str())". The in-memory ring is empty or was reset; use AS OF and entity history for state written before this process started."
                                         } else {
-                                            "No changes after commit_seq "(changes.next_since)". Write to the graph or advance the cursor to see new events."
+                                            "No changes after cursor "(changes.cursor.as_str())". Write to the graph or advance the cursor to see new events."
                                         }
                                     </div>
                                 } else {
@@ -381,6 +432,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                 <span class="feed-seq">"#"(change.commit_seq)</span>
                                                 <span class=(kind_class)>(change.kind.as_str())</span>
                                                 <span class="feed-id">"id "(change.id)</span>
+                                                <span class="subtle xsmall">"event "(change.event_index)</span>
                                                 if change.absent {
                                                     <span class="badge badge-coral">"absent"</span>
                                                 }
@@ -401,7 +453,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                         }
                                     </ol>
                                     <p class="table-note">
-                                        "cursor: "(changes.next_since)" · showing "(changes.changes.len())" of count "(changes.count)" · latest commit "(health.commit_seq)
+                                        "cursor "(changes.cursor.as_str())" → next_cursor "(changes.next_cursor.as_str())" · showing "(changes.changes.len())" of count "(changes.count)" · latest commit "(health.commit_seq)
                                     </p>
                                 }
                             </div>

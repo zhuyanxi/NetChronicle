@@ -389,6 +389,10 @@ impl<'a> QueryEngine<'a> {
         if with_metrics {
             if let Some((from, to)) = ctx.window {
                 for e in out.edges.iter_mut() {
+                    // Metric samples carry valid time only (no commit dimension)
+                    // and are latest-wins: `tx` filtered topology above; the
+                    // overlay always aggregates the samples currently stored in
+                    // the window, regardless of the belief commit.
                     e.metrics = Some(self.metric_snapshot(e.id, from, to));
                 }
             }
@@ -433,6 +437,26 @@ impl<'a> QueryEngine<'a> {
         rel_types: &[String],
         limit: usize,
     ) -> NcResult<Subgraph> {
+        self.during_with_tx(from, to, None, kinds, rel_types, limit)
+    }
+
+    /// DURING as believed at transaction time `tx` (`None` = latest belief).
+    ///
+    /// `tx` filters every topology decision: which versions exist, how their
+    /// valid intervals resolve, both endpoints' lifetimes for effective edge
+    /// intervals, and the properties returned for the earliest overlapping
+    /// version. A same-`valid_from` correction is invisible at an older `tx`,
+    /// so the predecessor interval is positive again and its props are shown.
+    /// Metrics have no transaction time; DURING never returns metric values.
+    pub fn during_with_tx(
+        &self,
+        from: Tick,
+        to: Tick,
+        tx: Option<u64>,
+        kinds: &[String],
+        rel_types: &[String],
+        limit: usize,
+    ) -> NcResult<Subgraph> {
         if from >= to {
             return Err(NcError::Invalid("window must be non-empty".into()));
         }
@@ -446,31 +470,33 @@ impl<'a> QueryEngine<'a> {
             let live: HashMap<EntityId, Vec<(Tick, Option<Tick>)>> = g
                 .entities
                 .keys()
-                .map(|id| (*id, entity_present_intervals(g, *id)))
+                .map(|id| (*id, entity_present_intervals(g, *id, tx)))
                 .collect();
             for (id, rec) in g.entities.iter() {
                 if !kinds.is_empty() && !kinds.iter().any(|k| k == g.name_of(rec.kind.0)) {
                     continue;
                 }
-                if rec.chain.intersects(from, to) {
-                    if let Some(view) = rec
-                        .chain
-                        .intervals_in(from, to, None)
-                        .into_iter()
-                        .find(|v| v.present)
-                    {
-                        out.nodes.push(NodeRow {
-                            id: id.0,
-                            kind: g.name_of(rec.kind.0).to_string(),
-                            key: rec.key.clone(),
-                            vt_from: view.vt_from,
-                            vt_to: view.vt_to,
-                            props: view.props,
-                        });
-                        if out.nodes.len() >= limit {
-                            out.truncated = true;
-                            break;
-                        }
+                // Do not pre-filter with the latest-belief `intersects` span:
+                // at an older tx a version hidden from the latest chain may
+                // still overlap the window (and a later correction may hide
+                // an interval that was positive then).
+                if let Some(view) = rec
+                    .chain
+                    .intervals_in(from, to, tx)
+                    .into_iter()
+                    .find(|v| v.present)
+                {
+                    out.nodes.push(NodeRow {
+                        id: id.0,
+                        kind: g.name_of(rec.kind.0).to_string(),
+                        key: rec.key.clone(),
+                        vt_from: view.vt_from,
+                        vt_to: view.vt_to,
+                        props: view.props,
+                    });
+                    if out.nodes.len() >= limit {
+                        out.truncated = true;
+                        break;
                     }
                 }
             }
@@ -480,14 +506,11 @@ impl<'a> QueryEngine<'a> {
                 {
                     continue;
                 }
-                if !rec.chain.intersects(from, to) {
-                    continue;
-                }
                 let src_live = live.get(&rec.src).map(Vec::as_slice).unwrap_or(&[]);
                 let dst_live = live.get(&rec.dst).map(Vec::as_slice).unwrap_or(&[]);
                 let chosen = rec
                     .chain
-                    .intervals_in(from, to, None)
+                    .intervals_in(from, to, tx)
                     .into_iter()
                     .filter(|view| view.present)
                     .find_map(|view| {
@@ -525,6 +548,23 @@ impl<'a> QueryEngine<'a> {
         kinds: &[String],
         rel_types: &[String],
     ) -> NcResult<DiffResult> {
+        self.diff_with_tx(t1, t2, None, kinds, rel_types)
+    }
+
+    /// DIFF as believed at transaction time `tx` (`None` = latest belief).
+    ///
+    /// The same `tx` is applied to both snapshots and to endpoint liveness at
+    /// t1/t2, so before/after and the resulting delta describe one consistent
+    /// historical belief. Metrics are not part of DIFF and have no transaction
+    /// time.
+    pub fn diff_with_tx(
+        &self,
+        t1: Tick,
+        t2: Tick,
+        tx: Option<u64>,
+        kinds: &[String],
+        rel_types: &[String],
+    ) -> NcResult<DiffResult> {
         if t1 == t2 {
             return Err(NcError::Invalid(
                 "diff requires two distinct instants".into(),
@@ -536,8 +576,8 @@ impl<'a> QueryEngine<'a> {
                 if !kinds.is_empty() && !kinds.iter().any(|k| k == g.name_of(rec.kind.0)) {
                     continue;
                 }
-                let a = rec.chain.as_of(t1, None);
-                let b = rec.chain.as_of(t2, None);
+                let a = rec.chain.as_of(t1, tx);
+                let b = rec.chain.as_of(t2, tx);
                 match (a, b) {
                     (None, None) => {}
                     (None, Some(_)) => {
@@ -586,12 +626,12 @@ impl<'a> QueryEngine<'a> {
                 }
                 let a = rec
                     .chain
-                    .as_of(t1, None)
-                    .filter(|_| endpoints_present(g, rec, t1, None));
+                    .as_of(t1, tx)
+                    .filter(|_| endpoints_present(g, rec, t1, tx));
                 let b = rec
                     .chain
-                    .as_of(t2, None)
-                    .filter(|_| endpoints_present(g, rec, t2, None));
+                    .as_of(t2, tx)
+                    .filter(|_| endpoints_present(g, rec, t2, tx));
                 let base = |present_before, present_after, changes| EdgeDelta {
                     id: id.0,
                     src: rec.src.0,
@@ -992,14 +1032,18 @@ fn merge_intervals(mut intervals: Vec<(Tick, Option<Tick>)>) -> Vec<(Tick, Optio
     merged
 }
 
-/// Merged positive-length lifetimes of one entity at latest belief.
-fn entity_present_intervals(g: &GraphInner, id: EntityId) -> Vec<(Tick, Option<Tick>)> {
+/// Merged positive-length lifetimes of one entity at transaction time `tx`.
+fn entity_present_intervals(
+    g: &GraphInner,
+    id: EntityId,
+    tx: Option<u64>,
+) -> Vec<(Tick, Option<Tick>)> {
     let Some(rec) = g.entities.get(&id) else {
         return Vec::new();
     };
     merge_intervals(
         rec.chain
-            .present_intervals(None)
+            .present_intervals(tx)
             .into_iter()
             .map(|view| (view.vt_from, view.vt_to))
             .collect(),

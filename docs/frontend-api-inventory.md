@@ -24,8 +24,15 @@ Sources read: [README.md](../README.md), [docs/api.md](api.md), [docs/architectu
 > metric windows for PATH/traverse (400 instead of `[at, at)` fallback), and removed the NC-009
 > console warning. NC-010 (2026-12-16) fixed DURING endpoint-liveness filtering over the window
 > (effective edge intervals) and omitted zero-length same-`valid_from` versions from history/DURING,
-> removing the NC-010a/010b console caveats. Treat `docs/api.md` as the current contract and this
-> inventory as the historical audit behind the console.
+> removing the NC-010a/010b console caveats. NC-011 (2026-12-17) replaced the `since`/`next_since`
+> change-feed contract with opaque `cursor`/`next_cursor` values (commit-internal `event_index`),
+> `has_more`, `gap` and `oldest_cursor`, removed the NC-011 pagination caveat, and stopped WAL replay
+> from repopulating the change ring. NC-012 (2026-12-18) added optional belief `tx` to DURING and
+> DIFF (DIFF applies one `tx` to both snapshots and endpoint liveness), documented and surfaced the
+> boundary that transaction time applies to topology only while metric samples are valid-time
+> only/latest-wins with no commit dimension, and removed the old "DURING/DIFF have no tx" caveat.
+> Treat `docs/api.md` as the current contract and this inventory as the historical audit behind the
+> console.
 
 ---
 

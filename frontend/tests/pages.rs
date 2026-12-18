@@ -530,6 +530,10 @@ async fn metrics_renders_chart_summary_and_accessible_table() {
             "error_count",
             "Reading this series",
             "ACK and durability",
+            "Time boundary",
+            "no commit_seq or transaction time",
+            "no tx parameter",
+            "valid-time only (latest-wins, no transaction time)",
             "raw points",
         ],
     );
@@ -627,16 +631,18 @@ async fn metrics_without_id_renders_relation_picker() {
 #[tokio::test]
 async fn changes_renders_feed_cursor_and_semantics_notes() {
     let app = TestApp::new();
-    let response = app.get("/changes?since=0&limit=100").await;
+    let response = app.get("/changes?cursor=0&limit=100").await;
     assert_eq!(response.status, StatusCode::OK);
     assert_contains(
         &response.body,
         &[
             "<title>Change feed · NetChronicle Console</title>",
             "<h1>Change feed</h1>",
-            "next_since 8",
+            "cursor 0",
+            "next_cursor 8",
             "count 20",
             "20 event(s)",
+            "event 0",
             "Metrics are not in the change feed",
             "Change events",
             ">#5<",
@@ -653,56 +659,132 @@ async fn changes_renders_feed_cursor_and_semantics_notes() {
         .into_iter()
         .find(|request| request.path == "/v1/changes")
         .expect("changes request");
-    assert_eq!(changes_request.query("since"), Some("0"));
+    assert_eq!(changes_request.query("cursor"), Some("0"));
+    assert_eq!(changes_request.query("since"), None);
     assert_eq!(changes_request.query("limit"), Some("100"));
 }
 
 #[tokio::test]
-async fn changes_warns_about_pagination_and_empty_ring() {
+async fn changes_pages_within_commit_and_reports_gap() {
     let app = TestApp::new();
-    // A small limit relative to the events returns triggers the NC-011 caveat.
-    let response = app.get("/changes?since=0&limit=2").await;
+    // limit=2 cuts commit 1 (which has five events); next_cursor carries the
+    // intra-commit position and no NC-011 warning is shown.
+    let response = app.get("/changes?cursor=0&limit=2").await;
     assert_eq!(response.status, StatusCode::OK);
     assert_contains(
         &response.body,
         &[
-            "Pagination caveat (NC-011)",
-            "Retry with limit 100000",
-            "100000",
+            "next_cursor 1.1",
+            "count 2",
+            "has_more",
+            "More events are available (has_more)",
+            "Load next page",
         ],
     );
+    for stale in [
+        "Pagination caveat (NC-011)",
+        "Retry with limit 100000",
+        "commit siblings can be dropped",
+        "NC-011",
+    ] {
+        assert!(
+            !response.body.contains(stale),
+            "old NC-011 workaround {stale:?} must be gone"
+        );
+    }
+    let next = app.get("/changes?cursor=1.1&limit=2").await;
+    assert_eq!(next.status, StatusCode::OK);
+    assert_contains(&next.body, &["count 2", "More events are available"]);
+    let next_request = app
+        .backend
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|request| request.path == "/v1/changes")
+        .expect("second changes request");
+    assert_eq!(next_request.query("cursor"), Some("1.1"));
 
-    // Cursor at the latest commit with no newer events.
-    let response = app.get("/changes?since=8&limit=100").await;
+    // Cursor at the latest committed boundary with no newer events: a caught-up
+    // empty page is not a gap.
+    let response = app.get("/changes?cursor=8&limit=100").await;
     assert_eq!(response.status, StatusCode::OK);
     assert_contains(
         &response.body,
-        &[
-            "No changes after commit_seq 8",
-            "cursor 8",
-            "latest commit 8",
-        ],
+        &["No changes after cursor 8", "cursor 8", "latest commit 8"],
     );
+    assert!(!response.body.contains("Feed gap detected"));
 
-    // An empty feed from the start while the graph already has commits means
-    // the in-memory ring was reset by a backend restart.
-    let restarted = TestApp::with_handler(|request| {
+    // A gap with retained events points at the oldest cursor still servable.
+    let gapped = TestApp::with_handler(|request| {
         if request.path == "/v1/changes" {
-            return MockResponse::ok(r#"{"since":0,"next_since":0,"count":0,"changes":[]}"#);
+            return MockResponse::ok(
+                r#"{"cursor":"0","next_cursor":"7","count":1,"has_more":false,"gap":true,"oldest_cursor":"7","changes":[{"commit_seq":8,"event_index":0,"ingested_at":1705315080000000,"kind":"relation","id":7,"valid_from":1705315080000000,"absent":false}]}"#,
+            );
         }
         canonical_handler(request)
     });
-    let response = restarted.get("/changes?since=0&limit=100").await;
+    let response = gapped.get("/changes?cursor=0&limit=100").await;
     assert_eq!(response.status, StatusCode::OK);
     assert_contains(
         &response.body,
         &[
-            "Change ring is empty or was reset",
-            "commit_seq is 8",
-            "The feed returned no events",
-            "Open AS OF",
+            "Feed gap detected",
+            "Events after cursor 0 may have been dropped",
+            "Earliest cursor still servable",
+            "Resume from oldest retained",
+            "Continue from latest",
+            "Resync via AS OF",
+            "Open entity history",
         ],
     );
+    assert!(response.body.contains("cursor=7&amp;limit=100"));
+
+    // A gap with an empty ring has no oldest_cursor to resume from.
+    let reset = TestApp::with_handler(|request| {
+        if request.path == "/v1/changes" {
+            return MockResponse::ok(
+                r#"{"cursor":"0","next_cursor":"0","count":0,"has_more":false,"gap":true,"oldest_cursor":null,"changes":[]}"#,
+            );
+        }
+        canonical_handler(request)
+    });
+    let response = reset.get("/changes?cursor=0&limit=100").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_contains(
+        &response.body,
+        &[
+            "Feed gap detected",
+            "no cursor to resume from",
+            "The feed has no retained events at or after cursor 0",
+            "Continue from latest",
+            "Resync via AS OF",
+        ],
+    );
+    assert!(!response.body.contains("Resume from oldest retained"));
+
+    // Invalid cursors and conflicting cursor/since are rejected locally.
+    let before = app
+        .backend
+        .paths()
+        .iter()
+        .filter(|path| *path == "/v1/changes")
+        .count();
+    let response = app.get("/changes?cursor=bogus").await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_contains(
+        &response.body,
+        &["Check the query fields", "cursor must be"],
+    );
+    let response = app.get("/changes?cursor=1&since=2").await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_contains(&response.body, &["cursor and since disagree"]);
+    let after = app
+        .backend
+        .paths()
+        .iter()
+        .filter(|path| *path == "/v1/changes")
+        .count();
+    assert_eq!(after, before, "local validation must not call the backend");
 }
 
 // ---------------------------------------------------------------------------
@@ -1182,9 +1264,13 @@ async fn api_page_renders_capabilities_endpoints_and_caveats() {
             "/v1/query/path",
             "Endpoint reference",
             "Design notes and known caveats",
-            "NC-011",
+            "Change feed cursor and gaps",
+            "has_more",
             "DURING and history",
             "effective existence interval",
+            "Topology tx and metric time",
+            "no tx parameter",
+            "metrics: valid-time only",
             "Metric windows",
             "hops == edges.length",
             "retention.gc",

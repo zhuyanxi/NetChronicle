@@ -329,6 +329,9 @@ pub struct DuringParams {
     pub from: TimeSpec,
     /// Window end.
     pub to: TimeSpec,
+    /// Transaction-time belief; filters topology only (metrics have no transaction time).
+    #[serde(default)]
+    pub tx: Option<u64>,
     /// Comma separated kinds.
     #[serde(default)]
     pub kind: Option<String>,
@@ -347,6 +350,10 @@ pub struct DiffParams {
     pub t1: TimeSpec,
     /// Second instant.
     pub t2: TimeSpec,
+    /// Transaction-time belief applied to both snapshots and endpoint liveness;
+    /// metrics have no transaction time.
+    #[serde(default)]
+    pub tx: Option<u64>,
     /// Comma separated kinds.
     #[serde(default)]
     pub kind: Option<String>,
@@ -356,6 +363,9 @@ pub struct DiffParams {
 }
 
 /// Query parameters of GET /v1/relations/{id}/metrics.
+///
+/// Metric samples are valid-time only and latest-wins; there is no `tx`
+/// parameter on this endpoint (transaction time applies to topology only).
 #[derive(Debug, Clone, Deserialize)]
 pub struct MetricParams {
     /// Metric name.
@@ -386,9 +396,14 @@ pub struct HistoryParams {
 /// Query parameters of GET /v1/changes.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ChangeParams {
-    /// Return changes with a commit sequence greater than this.
+    /// Opaque change-feed cursor: `<commit_seq>` or
+    /// `<commit_seq>.<event_index>`. Omitted means `"0"` (start of the feed).
     #[serde(default)]
-    pub since: Option<u64>,
+    pub cursor: Option<String>,
+    /// Legacy alias for `cursor`; a plain number keeps the old
+    /// `commit_seq > since` meaning. Pass only one of `cursor` / `since`.
+    #[serde(default)]
+    pub since: Option<String>,
     /// Page size.
     #[serde(default)]
     pub limit: Option<usize>,

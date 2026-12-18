@@ -411,7 +411,6 @@ impl ApiClient {
         from: &str,
         to: &str,
         step: Option<i64>,
-        tx: Option<u64>,
     ) -> Result<MetricsResponse, ApiError> {
         let path = format!("/v1/relations/{relation_id}/metrics");
         let mut query: Vec<(&str, String)> = vec![
@@ -422,21 +421,18 @@ impl ApiClient {
         if let Some(step) = step.filter(|step| *step > 0) {
             query.push(("step", step.to_string()));
         }
-        if let Some(tx) = tx {
-            query.push(("tx", tx.to_string()));
-        }
         let value = self.get(&path, &query).await?;
         self.decode(value, &path)
     }
 
     pub async fn changes(
         &self,
-        since: Option<u64>,
+        cursor: Option<&str>,
         limit: Option<usize>,
     ) -> Result<ChangesResponse, ApiError> {
         let mut query: Vec<(&str, String)> = Vec::new();
-        if let Some(since) = since {
-            query.push(("since", since.to_string()));
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor.to_string()));
         }
         if let Some(limit) = limit {
             query.push(("limit", limit.to_string()));
@@ -534,6 +530,8 @@ pub struct DuringQuery {
     pub kind: Option<String>,
     pub rel: Option<String>,
     pub limit: Option<usize>,
+    /// Transaction-time belief; filters topology only (metrics have no tx).
+    pub tx: Option<u64>,
 }
 
 impl DuringQuery {
@@ -548,6 +546,9 @@ impl DuringQuery {
         if let Some(limit) = self.limit {
             pairs.push(("limit", limit.to_string()));
         }
+        if let Some(tx) = self.tx {
+            pairs.push(("tx", tx.to_string()));
+        }
         pairs
     }
 }
@@ -559,6 +560,8 @@ pub struct DiffQuery {
     pub t2: String,
     pub kind: Option<String>,
     pub rel: Option<String>,
+    /// Transaction-time belief applied to both snapshots and endpoint liveness.
+    pub tx: Option<u64>,
 }
 
 impl DiffQuery {
@@ -569,6 +572,9 @@ impl DiffQuery {
         }
         if let Some(rel) = &self.rel {
             pairs.push(("rel", rel.clone()));
+        }
+        if let Some(tx) = self.tx {
+            pairs.push(("tx", tx.to_string()));
         }
         pairs
     }

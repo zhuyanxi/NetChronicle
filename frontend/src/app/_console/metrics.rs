@@ -336,7 +336,6 @@ async fn load_metrics(api: &ApiClient, params: &MetricsParams) -> Result<Metrics
                 &params.from_rfc,
                 &params.to_rfc,
                 params.step,
-                None,
             )
             .await?;
         Ok(MetricsLoaded::Series(response))
@@ -607,7 +606,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
             <div class="card-head">
                 <div class="card-head-text">
                     <h2 class="card-title">"Metric series query"</h2>
-                    <p class="card-desc">"Read, aggregate and downsample the columnar metric series attached to one relation. Leave the relation id empty to pick a live relation from the snapshot."</p>
+                    <p class="card-desc">"Read, aggregate and downsample the columnar metric series attached to one relation. Leave the relation id empty to pick a live relation from the snapshot. Metrics are valid-time only (latest-wins, no transaction time); at only selects the picker's topology snapshot."</p>
                 </div>
             </div>
             <div class="card-body">
@@ -1080,6 +1079,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                     <ul class="small">
                                         <li>"ACK and durability: accepted samples enter the engine's in-memory hot buffer and become durable only after a metrics.flush job seals a segment (or a graceful shutdown flushes). Retrying the same relation, metric and timestamp overwrites rather than duplicates."</li>
                                         <li>"Series belong to the relation identity, not to one version: samples can cover periods when the edge was closed, and the same series continues after a reopen. Overlay edge validity from AS OF, DURING or history."</li>
+                                        <li>"Time boundary: metric samples carry valid time (ts) only and are latest-wins; they have no commit_seq or transaction time. Topology tx (the graph belief setting) and the picker's at instant never filter metric samples or values, and this endpoint has no tx parameter. A tx-filtered AS OF/TRAVERSE/PATH uses only the samples currently stored in its valid-time window."</li>
                                         <li>"Summary statistics use the raw points in the requested window; percentiles are nearest-rank. Step buckets carry count, avg, min and max only, and are anchored at the window start."</li>
                                     </ul>
                                 </div>

@@ -209,6 +209,154 @@ fn as_of_during_and_diff() {
 }
 
 #[test]
+fn during_and_diff_follow_the_belief_tx() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cat) = open(tmp.path());
+    // Commit 1: A/B exist from 500, C exists from 1000, A->B exists from 1000.
+    db.ingest_graph(
+        &[
+            ent("container", "A", 500, &[]),
+            ent("container", "B", 500, &[]),
+            ent("container", "C", 1_000, &[("phase", "old")]),
+        ],
+        &[rel("A", "B", "calls", 1_000, &[("state", "old")])],
+    )
+    .unwrap();
+    // Commit 2: C and the edge change at valid time 2000.
+    db.ingest_graph(
+        &[ent("container", "C", 2_000, &[("phase", "new")])],
+        &[rel("A", "B", "calls", 2_000, &[("state", "new")])],
+    )
+    .unwrap();
+    // Commit 3: B disappears at 3000; the incident edge ends with it.
+    db.ingest_graph(&[gone("container", "B", 3_000)], &[])
+        .unwrap();
+    assert_eq!(db.stats().commit_seq, 3);
+
+    let eid = |key: &str| {
+        db.graph()
+            .entity_id(&EntityRef::new("container", key))
+            .unwrap()
+    };
+    let a = eid("A");
+    let b = eid("B");
+    let c = eid("C");
+    let rel_id = db.graph().relation_id(a, b, "calls").unwrap();
+    let engine = db.query();
+
+    // DURING [2200, 2600) at three belief commits. tx=1 predates both the
+    // 2000 update and the 3000 deletion; tx=2 hides only the deletion; tx=3
+    // bounds the edge by B's lifetime.
+    let d1 = engine
+        .during_with_tx(2_200, 2_600, Some(1), &[], &[], 100)
+        .unwrap();
+    let c1 = d1.nodes.iter().find(|n| n.id == c.0).expect("C at tx1");
+    assert_eq!(c1.props["phase"], PropValue::Str("old".into()));
+    assert_eq!((c1.vt_from, c1.vt_to), (1_000, None));
+    let e1 = d1
+        .edges
+        .iter()
+        .find(|e| e.id == rel_id.0)
+        .expect("edge at tx1");
+    assert_eq!(e1.props["state"], PropValue::Str("old".into()));
+    assert_eq!((e1.vt_from, e1.vt_to), (1_000, None));
+    assert_eq!(d1.edges.len(), 1);
+    assert_eq!(d1.nodes.len(), 3);
+
+    let d2 = engine
+        .during_with_tx(2_200, 2_600, Some(2), &[], &[], 100)
+        .unwrap();
+    let c2 = d2.nodes.iter().find(|n| n.id == c.0).expect("C at tx2");
+    assert_eq!(c2.props["phase"], PropValue::Str("new".into()));
+    assert_eq!((c2.vt_from, c2.vt_to), (2_000, None));
+    let e2 = d2
+        .edges
+        .iter()
+        .find(|e| e.id == rel_id.0)
+        .expect("edge at tx2");
+    assert_eq!(e2.props["state"], PropValue::Str("new".into()));
+    assert_eq!((e2.vt_from, e2.vt_to), (2_000, None));
+    assert_eq!(d2.edges.len(), 1);
+
+    let d3 = engine
+        .during_with_tx(2_200, 2_600, Some(3), &[], &[], 100)
+        .unwrap();
+    let e3 = d3
+        .edges
+        .iter()
+        .find(|e| e.id == rel_id.0)
+        .expect("edge at tx3");
+    assert_eq!(e3.props["state"], PropValue::Str("new".into()));
+    assert_eq!(
+        (e3.vt_from, e3.vt_to),
+        (2_000, Some(3_000)),
+        "B's deletion at commit 3 bounds the effective edge interval"
+    );
+    assert_eq!(d3.nodes.len(), 3);
+    // tx=0 is before any commit: nothing existed in that belief.
+    let d0 = engine
+        .during_with_tx(2_200, 2_600, Some(0), &[], &[], 100)
+        .unwrap();
+    assert!(d0.nodes.is_empty());
+    assert!(d0.edges.is_empty());
+    // The legacy wrapper is exactly latest belief.
+    let latest = engine.during(2_200, 2_600, &[], &[], 100).unwrap();
+    assert_eq!(latest.nodes.len(), d3.nodes.len());
+    assert_eq!(latest.edges.len(), d3.edges.len());
+    assert_eq!(
+        (latest.edges[0].vt_from, latest.edges[0].vt_to),
+        (2_000, Some(3_000))
+    );
+
+    // DIFF 1500 -> 3500 at the same belief commits.
+    let df1 = engine
+        .diff_with_tx(1_500, 3_500, Some(1), &[], &[])
+        .unwrap();
+    assert_eq!(df1.nodes_added + df1.nodes_removed + df1.nodes_changed, 0);
+    assert_eq!(df1.edges_added + df1.edges_removed + df1.edges_changed, 0);
+
+    let df2 = engine
+        .diff_with_tx(1_500, 3_500, Some(2), &[], &[])
+        .unwrap();
+    assert_eq!(df2.nodes_changed, 1, "C changed at t2 under tx2");
+    assert_eq!(df2.nodes_removed, 0, "B's deletion is invisible at tx2");
+    assert_eq!(df2.edges_changed, 1, "A->B changed props");
+    assert_eq!(df2.edges_removed, 0);
+    assert_eq!(df2.edges_added, 0);
+
+    let df3 = engine
+        .diff_with_tx(1_500, 3_500, Some(3), &[], &[])
+        .unwrap();
+    assert_eq!(df3.nodes_removed, 1, "B is gone at t2 under tx3");
+    assert_eq!(df3.nodes_changed, 1, "C changed between t1 and t2");
+    assert_eq!(df3.edges_removed, 1, "A->B ends with B at tx3");
+    assert_eq!(df3.edges_changed, 0, "removed is not also changed");
+    let removed_node = df3
+        .nodes
+        .iter()
+        .find(|n| n.id == b.0)
+        .expect("B reported removed");
+    assert!(removed_node.present_before && !removed_node.present_after);
+    let removed_edge = df3
+        .edges
+        .iter()
+        .find(|e| e.id == rel_id.0)
+        .expect("edge reported removed");
+    assert!(removed_edge.present_before && !removed_edge.present_after);
+
+    // tx=0 predates all commits: the diff is empty.
+    let df0 = engine
+        .diff_with_tx(1_500, 3_500, Some(0), &[], &[])
+        .unwrap();
+    assert_eq!(df0.nodes_added + df0.nodes_removed + df0.nodes_changed, 0);
+    assert_eq!(df0.edges_added + df0.edges_removed + df0.edges_changed, 0);
+    // The legacy wrapper is latest belief == tx3 here.
+    let latest_diff = engine.diff(1_500, 3_500, &[], &[]).unwrap();
+    assert_eq!(latest_diff.nodes_removed, df3.nodes_removed);
+    assert_eq!(latest_diff.edges_removed, df3.edges_removed);
+}
+
+#[test]
 fn property_change_is_reported_by_diff() {
     let tmp = tempfile::tempdir().unwrap();
     let (db, _cat) = open(tmp.path());

@@ -51,6 +51,38 @@ pub fn fixture(name: &str) -> &'static str {
     }
 }
 
+/// Parses a change-feed cursor token: `<commit>` or `<commit>.<index>`.
+fn parse_feed_cursor(token: &str) -> Option<(u64, u32)> {
+    let (commit, index) = match token.split_once('.') {
+        Some((commit, index)) => {
+            if index.contains('.') {
+                return None;
+            }
+            (commit, Some(index))
+        }
+        None => (token, None),
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !digits(commit) {
+        return None;
+    }
+    let commit: u64 = commit.parse().ok()?;
+    let index = match index {
+        None => u32::MAX,
+        Some(index) => {
+            if !digits(index) {
+                return None;
+            }
+            let value: u64 = index.parse().ok()?;
+            if value >= u32::MAX as u64 {
+                return None;
+            }
+            value as u32
+        }
+    };
+    Some((commit, index))
+}
+
 // ---------------------------------------------------------------------------
 // Mock backend
 // ---------------------------------------------------------------------------
@@ -313,10 +345,17 @@ pub fn canonical_handler(request: &MockRequest) -> MockResponse {
             MockResponse::ok(r#"{"queued":true,"run_id":43,"job":"metrics.flush"}"#)
         }
         ("GET", "/v1/changes") => {
-            let since = request
-                .query("since")
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(0);
+            let raw = request
+                .query("cursor")
+                .or_else(|| request.query("since"))
+                .unwrap_or("0");
+            let Some((cursor_commit, cursor_index)) = parse_feed_cursor(raw) else {
+                return MockResponse::error(
+                    400,
+                    "invalid_argument",
+                    &format!("invalid cursor '{raw}'"),
+                );
+            };
             let limit = request
                 .query("limit")
                 .and_then(|value| value.parse::<usize>().ok())
@@ -324,39 +363,92 @@ pub fn canonical_handler(request: &MockRequest) -> MockResponse {
             let parsed: serde_json::Value = serde_json::from_str(fixture("changes")).unwrap();
             let all = parsed["changes"].as_array().cloned().unwrap_or_default();
             let mut filtered: Vec<serde_json::Value> = all
-                .into_iter()
-                .filter(|change| change["commit_seq"].as_u64().unwrap_or(0) > since)
-                .collect();
-            let truncated = filtered.len() > limit;
-            filtered.truncate(limit);
-            let next_since = filtered
                 .iter()
-                .filter_map(|change| change["commit_seq"].as_u64())
-                .max()
-                .unwrap_or(since);
+                .filter(|change| {
+                    let commit = change["commit_seq"].as_u64().unwrap_or(0);
+                    let index = change["event_index"].as_u64().unwrap_or(0) as u32;
+                    (commit, index) > (cursor_commit, cursor_index)
+                })
+                .cloned()
+                .collect();
+            let has_more = filtered.len() > limit;
+            filtered.truncate(limit);
+            let cursor = if cursor_index == u32::MAX {
+                cursor_commit.to_string()
+            } else {
+                format!("{cursor_commit}.{cursor_index}")
+            };
+            let next_cursor = match filtered.last() {
+                Some(last) => {
+                    let commit = last["commit_seq"].as_u64().unwrap_or(0);
+                    let index = last["event_index"].as_u64().unwrap_or(0) as u32;
+                    let more_in_commit = all.iter().any(|change| {
+                        change["commit_seq"].as_u64() == Some(commit)
+                            && change["event_index"].as_u64().unwrap_or(0) as u32 > index
+                    });
+                    if more_in_commit {
+                        format!("{commit}.{index}")
+                    } else {
+                        commit.to_string()
+                    }
+                }
+                None => cursor.clone(),
+            };
+            let oldest_cursor = all.first().map(|first| {
+                let commit = first["commit_seq"].as_u64().unwrap_or(0);
+                let index = first["event_index"].as_u64().unwrap_or(0) as u32;
+                if index > 0 {
+                    format!("{commit}.{}", index - 1)
+                } else {
+                    commit.saturating_sub(1).to_string()
+                }
+            });
             let body = serde_json::json!({
-                "since": since,
-                "next_since": next_since,
+                "cursor": cursor,
+                "next_cursor": next_cursor,
                 "count": filtered.len(),
+                "has_more": has_more,
+                "gap": false,
+                "oldest_cursor": oldest_cursor,
                 "changes": filtered,
             });
-            let _ = truncated;
             MockResponse::ok(body.to_string())
         }
         ("GET", "/v1/graph/as-of") => {
             let t = request.query("t").unwrap_or("");
             let metrics = request.query("metrics").unwrap_or("");
-            if metrics == "true" && request.query("from").is_some() && request.query("to").is_some()
+            let raw = if metrics == "true"
+                && request.query("from").is_some()
+                && request.query("to").is_some()
             {
-                MockResponse::ok(fixture("asof-k5-metrics"))
+                fixture("asof-k5-metrics")
             } else if t.contains("10:36:00") || t.contains("1705314960000000") {
-                MockResponse::ok(fixture("asof-k12"))
+                fixture("asof-k12")
             } else {
-                MockResponse::ok(fixture("asof-k5"))
+                fixture("asof-k5")
+            };
+            let mut value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            if let Some(tx) = request.query("tx").and_then(|raw| raw.parse::<u64>().ok()) {
+                value["tx"] = serde_json::json!(tx);
             }
+            MockResponse::ok(value.to_string())
         }
-        ("GET", "/v1/graph/during") => MockResponse::ok(fixture("during-k0-k20")),
-        ("GET", "/v1/graph/diff") => MockResponse::ok(fixture("diff-k5-k17")),
+        ("GET", "/v1/graph/during") => {
+            let mut value: serde_json::Value =
+                serde_json::from_str(fixture("during-k0-k20")).unwrap();
+            if let Some(tx) = request.query("tx").and_then(|raw| raw.parse::<u64>().ok()) {
+                value["tx"] = serde_json::json!(tx);
+            }
+            MockResponse::ok(value.to_string())
+        }
+        ("GET", "/v1/graph/diff") => {
+            let mut value: serde_json::Value =
+                serde_json::from_str(fixture("diff-k5-k17")).unwrap();
+            if let Some(tx) = request.query("tx").and_then(|raw| raw.parse::<u64>().ok()) {
+                value["tx"] = serde_json::json!(tx);
+            }
+            MockResponse::ok(value.to_string())
+        }
         ("POST", "/v1/query/traverse") => {
             if request.body.contains("\"metric\"") {
                 MockResponse::ok(fixture("traverse-t2"))

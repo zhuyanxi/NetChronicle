@@ -119,10 +119,18 @@ def main():
         "DURING [2024-01-15 10:30:00 UTC", "5 nodes · 7 edges",
         "earliest positive-length overlapping version", "effective interval",
     ])
+    page_check(base, "/graph?mode=during&from=2024-01-15T10%3A30%3A00Z&to=2024-01-15T10%3A40%3A00Z&tx=1", [
+        "DURING [2024-01-15 10:30:00 UTC", "tx 1", "5 nodes · 0 edges",
+        "resolved at belief tx 1",
+    ], name="GET /graph during tx=1")
     page_check(base, "/graph?mode=diff&t1=2024-01-15T10%3A32%3A30Z&t2=2024-01-15T10%3A38%3A30Z", [
         "DIFF 2024-01-15 10:32:30 UTC", "2 nodes changed", "2 edges removed",
         "Node changes", "Relation changes", "Reverse diff",
     ])
+    page_check(base, "/graph?mode=diff&t1=2024-01-15T10%3A32%3A30Z&t2=2024-01-15T10%3A38%3A30Z&tx=1", [
+        "DIFF 2024-01-15 10:32:30 UTC", "tx 1", "No structural or property changes",
+        "0 nodes changed",
+    ], name="GET /graph diff tx=1")
     page_check(base, "/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&limit=0", [
         "Check the query fields", "limit must be at least 1",
     ], status=400, name="GET /graph invalid limit")
@@ -154,15 +162,20 @@ def main():
 
     page_check(base, "/metrics?id=1&name=rps&from=1705314600000000&to=1705315200000000&names=rps%2Clatency_p99%2Cerror_count&src=container%3Adocker%3A%2F%2Fapi-7d9&dst=container%3Adocker%3A%2F%2Fdb-1&type=calls", [
         "Relation metrics", "avg", "215", "chart-svg", "Data table", "docker://api-7d9",
+        "Time boundary", "no tx parameter",
     ], name="GET /metrics R1 rps")
 
     page_check(base, "/metrics?id=1&name=rps&from=1705314600000000&to=1705315200000000&step=60000000", [
         "Relation metrics", "step", "215", "10 rows",
     ], name="GET /metrics R1 rps step=60s")
 
-    page_check(base, "/changes?since=0&limit=100", [
-        "Change feed", "next_since 8", "count 20", "entity", "relation", "20 event(s)",
+    page_check(base, "/changes?cursor=0&limit=100", [
+        "Change feed", "cursor 0", "next_cursor 8", "count 20", "entity", "relation", "20 event(s)",
     ], name="GET /changes")
+
+    page_check(base, "/changes?cursor=0&limit=2", [
+        "next_cursor 1.1", "count 2", "has_more", "More events are available",
+    ], name="GET /changes page inside commit")
 
     page_check(base, "/jobs", [
         "Jobs & workers", "metrics.flush", "graph.checkpoint", "catalog.persist", "retention.gc",
@@ -177,7 +190,8 @@ def main():
     page_check(base, "/api", [
         "API reference", "Capabilities", "Swagger", "OpenAPI", "/v1/query/traverse",
         "Endpoint reference", "17 endpoints", "Single writer", "Metric windows",
-        "DURING and history",
+        "DURING and history", "Change feed cursor and gaps", "Topology tx and metric time",
+        "no tx parameter",
     ], name="GET /api")
 
     page_check(base, "/does-not-exist", [

@@ -79,7 +79,8 @@ A same-`vt_from` correction is appended after the version it supersedes (the sor
 Such zero-length versions are not observable intervals. `intervals_in` / `present_intervals`
 skip them, while `as_of` resolves the last committed version at `vt_from` — the corrected
 version at latest belief, or the earlier version at a `tx` that hides the correction. History
-and DURING therefore show only the corrected positive-length version and agree with AS OF.
+and DURING at the same `tx` therefore show only the positive-length version resolved at that
+belief and agree with AS OF.
 
 ### 2.2 Anchor + delta
 
@@ -141,6 +142,16 @@ introduced after the last snapshot. It happens before the response and before ch
 published, so a crash loses only unacknowledged batches (or replays a fully written batch). The
 alternative ordering (log then apply) would need a redo-only recovery mode; this engine
 deliberately has one recovery mode.
+
+**Change feed.** Phase 5 publishes one change event per applied op into an in-memory ring
+ordered by `(commit_seq, event_index)`, where `event_index` is the zero-based offset inside the
+commit (entity events first, then cascade relations). The ring is bounded by `change_ring`
+(default 65536) and drops the oldest events when full. Recovery replays WAL ops with change
+publication disabled, so the feed starts empty after a restart; it is not rebuilt from the WAL.
+`GET /v1/changes` therefore uses opaque cursors (`<commit_seq>` or
+`<commit_seq>.<event_index>`), reports `has_more`, `gap` and `oldest_cursor`, and never treats a
+ring reset or overflow as "no changes": a cursor older than the oldest servable position gets
+`gap: true`, while a cursor at the latest commit boundary remains gap-free.
 
 ### 2.5 Durability
 
@@ -207,6 +218,15 @@ are lost on process crash. With `--no-workers` or a repeatedly failing `metrics.
 nothing seals the buffer automatically and the loss window keeps growing until a manual job,
 graceful shutdown, or a later successful flush. This is the ACK contract; the sections below
 describe exactly what a successful flush guarantees.
+
+**Metric time boundary.** Metric points carry valid time (`ts`) only: there is no commit
+sequence, transaction-time dimension or per-sample provenance. Ingestion is latest-wins for the
+same `(series, ts)`. `tx` is a topology concept — it selects graph versions, resolved intervals
+and endpoint liveness — and never filters metric samples: AS OF metric overlays, TRAVERSE metric
+predicates and PATH metric weights always aggregate the samples currently stored in the
+requested valid-time window. `GET /v1/relations/{id}/metrics` has no `tx` parameter. True
+bitemporal metrics would require a sample commit dimension plus storage/query changes and are a
+Backlog design item, not an implicit promise of this release.
 
 ### 3.2 Point encoding
 
@@ -382,7 +402,10 @@ removes the row.
 
 ## 4. Queries
 
-All five queries take `TimeContext { at, window, tx }`. There is no query language; the API
+The query engine shares one temporal model. AS OF, TRAVERSE and PATH take
+`TimeContext { at, window, tx }`; DURING and DIFF also accept an optional belief commit `tx`,
+which resolves every topology decision (versions, resolved intervals, endpoint liveness and
+properties); DIFF applies the same `tx` to both snapshots. There is no query language; the API
 shape *is* the query model, which keeps the temporal semantics in one place instead of spread
 across a parser, a planner and an executor.
 
@@ -396,6 +419,8 @@ across a parser, a planner and an executor.
 
 Metric predicates are evaluated through a per-query cache keyed by relation id, because a
 traversal typically tests the same edge once but a fan-in node can be reached from many paths.
+`tx` filters topology only; metric predicates, overlays and weights aggregate every sample
+currently stored in the valid-time window, because metric samples have no transaction time.
 
 `path` keeps the hop count in its search state instead of collapsing states by node: within
 `max_depth`, the cheapest way to reach a node may need more hops than a more expensive way, and
@@ -412,7 +437,7 @@ version with both endpoints' merged positive-length lifetimes, producing an effe
 interval. That extends the endpoint invariant from a point read to intervals: a late-written
 open-ended edge cannot appear after an endpoint died, and endpoint gaps split or remove edge
 existence. History uses the same positive-length resolved intervals (including explicit absence
-markers), so AS OF, DURING and history agree on same-`vt_from` corrections.
+markers), so AS OF, DURING and history at the same `tx` agree on same-`vt_from` corrections.
 
 ## 5. Concurrency
 
@@ -528,6 +553,11 @@ terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding 
 13. **Zero-length intervals are not observable.** A same-`vt_from` correction's superseded
     predecessor (and an explicit empty interval) is skipped by history and DURING;
     AS OF, DURING and history resolve to the last committed version at that instant.
+14. **Transaction time is a topology concept; metrics are valid-time only.** `tx` selects graph
+    versions, resolved intervals, endpoint liveness and properties (DURING and DIFF included,
+    with one `tx` for both DIFF snapshots). Metric samples have no commit dimension and are
+    latest-wins; metric overlays, predicates and weights always aggregate the samples currently
+    stored in the requested window, and `/v1/relations/{id}/metrics` has no `tx` parameter.
 
 ## 8. File formats at a glance
 

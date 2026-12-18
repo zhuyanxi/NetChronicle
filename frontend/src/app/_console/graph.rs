@@ -237,6 +237,7 @@ async fn load_graph(api: &ApiClient, params: &GraphParams) -> Result<GraphData, 
                     kind: params.kind.clone(),
                     rel: params.rel.clone(),
                     limit: params.limit,
+                    tx: params.tx,
                 })
                 .await?;
             response.nodes.sort_by_key(|node| node.id);
@@ -249,15 +250,18 @@ async fn load_graph(api: &ApiClient, params: &GraphParams) -> Result<GraphData, 
                 t2: params.t2.clone(),
                 kind: params.kind.clone(),
                 rel: params.rel.clone(),
+                tx: params.tx,
             };
             let before_query = AsOfQuery {
                 t: Some(params.t1.clone()),
+                tx: params.tx,
                 kind: params.kind.clone(),
                 rel: params.rel.clone(),
                 ..Default::default()
             };
             let after_query = AsOfQuery {
                 t: Some(params.t2.clone()),
+                tx: params.tx,
                 kind: params.kind.clone(),
                 rel: params.rel.clone(),
                 ..Default::default()
@@ -289,35 +293,47 @@ fn enc(value: &str) -> String {
     encode_segment(value)
 }
 
-fn history_href(kind: &str, key: &str) -> String {
-    format!("/history?kind={}&key={}", enc(kind), enc(key))
+fn tx_suffix(tx: Option<u64>) -> String {
+    tx.map(|tx| format!("&tx={tx}")).unwrap_or_default()
+}
+
+fn history_href(kind: &str, key: &str, tx: Option<u64>) -> String {
+    format!(
+        "/history?kind={}&key={}{}",
+        enc(kind),
+        enc(key),
+        tx_suffix(tx)
+    )
 }
 
 fn selector_string(kind: &str, key: &str) -> String {
     format!("{kind}:{key}")
 }
 
-fn traverse_href(kind: &str, key: &str, at: &str) -> String {
+fn traverse_href(kind: &str, key: &str, at: &str, tx: Option<u64>) -> String {
     format!(
-        "/traverse?start={}&at={}&max_depth=3&direction=out",
+        "/traverse?start={}&at={}&max_depth=3&direction=out{}",
         enc(&selector_string(kind, key)),
-        enc(at)
+        enc(at),
+        tx_suffix(tx)
     )
 }
 
-fn path_from_href(kind: &str, key: &str, at: &str) -> String {
+fn path_from_href(kind: &str, key: &str, at: &str, tx: Option<u64>) -> String {
     format!(
-        "/path?src={}&at={}",
+        "/path?src={}&at={}{}",
         enc(&selector_string(kind, key)),
-        enc(at)
+        enc(at),
+        tx_suffix(tx)
     )
 }
 
-fn path_to_href(kind: &str, key: &str, at: &str) -> String {
+fn path_to_href(kind: &str, key: &str, at: &str, tx: Option<u64>) -> String {
     format!(
-        "/path?dst={}&at={}",
+        "/path?dst={}&at={}{}",
         enc(&selector_string(kind, key)),
-        enc(at)
+        enc(at),
+        tx_suffix(tx)
     )
 }
 
@@ -488,7 +504,7 @@ fn as_of_graph(
         .nodes
         .iter()
         .map(|node| {
-            GraphNodeInput::from_node(node, history_href(&node.kind, &node.key))
+            GraphNodeInput::from_node(node, history_href(&node.kind, &node.key, params.tx))
                 .with_aria(format!("{} {}, open history", node.kind, node.key))
         })
         .collect();
@@ -535,6 +551,7 @@ fn as_of_graph(
 fn during_graph(
     response: &DuringResponse,
     refs: &HashMap<u64, NodeRef>,
+    tx: Option<u64>,
 ) -> (
     Vec<GraphNodeInput>,
     Vec<GraphEdgeInput>,
@@ -548,7 +565,7 @@ fn during_graph(
         .nodes
         .iter()
         .map(|node| {
-            GraphNodeInput::from_node(node, history_href(&node.kind, &node.key))
+            GraphNodeInput::from_node(node, history_href(&node.kind, &node.key, tx))
                 .with_aria(format!("{} {}, open history", node.kind, node.key))
         })
         .collect();
@@ -591,6 +608,7 @@ fn diff_graph(
     response: &DiffResponse,
     before: &AsOfResponse,
     after: &AsOfResponse,
+    tx: Option<u64>,
 ) -> (
     Vec<GraphNodeInput>,
     Vec<GraphEdgeInput>,
@@ -643,11 +661,12 @@ fn diff_graph(
             _ => None,
         };
         let href = format!(
-            "/history?kind={}&key={}&from={}&to={}",
+            "/history?kind={}&key={}&from={}&to={}{}",
             enc(&node.kind),
             enc(&node.key),
             enc(&t1),
-            enc(&t2)
+            enc(&t2),
+            tx_suffix(tx)
         );
         let mut input = GraphNodeInput::from_node(
             &Node {
@@ -790,6 +809,9 @@ fn tab_href(mode: Mode, params: &GraphParams) -> String {
                 enc(&params.from),
                 enc(&params.to)
             );
+            if let Some(tx) = params.tx {
+                href.push_str(&format!("&tx={tx}"));
+            }
             if let Some(kind) = &params.kind {
                 href.push_str(&format!("&kind={}", enc(kind)));
             }
@@ -807,6 +829,9 @@ fn tab_href(mode: Mode, params: &GraphParams) -> String {
                 enc(&params.t1),
                 enc(&params.t2)
             );
+            if let Some(tx) = params.tx {
+                href.push_str(&format!("&tx={tx}"));
+            }
             if let Some(kind) = &params.kind {
                 href.push_str(&format!("&kind={}", enc(kind)));
             }
@@ -934,7 +959,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 inputmode="numeric"
                                 placeholder="latest"
                             >
-                            <span class="field-hint">"Read the graph as believed at commit N. Empty = latest."</span>
+                            <span class="field-hint">"Read topology and props as believed at commit N. Empty = latest. The metric overlay still uses latest stored samples (valid time only), not tx."</span>
                         </div>
                         <div class="field">
                             <label class="field-label" for="graph-kind">"Kinds" <span class="optional">"comma separated"</span></label>
@@ -979,6 +1004,11 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <span class="field-hint">"Exclusive end. Must be later than from."</span>
                         </div>
                         <div class="field">
+                            <label class="field-label" for="graph-tx">"Belief (tx)" <span class="optional">"optional"</span></label>
+                            <input class="input input-mono" id="graph-tx" name="tx" type="number" min="0" step="1" value=(tx_value.as_str()) inputmode="numeric" placeholder="latest">
+                            <span class="field-hint">"Read versions, effective intervals, endpoint lifetimes and props as believed at commit N. Empty = latest. Topology only; metrics are not part of DURING."</span>
+                        </div>
+                        <div class="field">
                             <label class="field-label" for="graph-kind-d">"Kinds" <span class="optional">"comma separated"</span></label>
                             <input class="input" id="graph-kind-d" name="kind" type="text" value=(kind_value.as_str()) placeholder="container,service" autocomplete="off" spellcheck="false">
                         </div>
@@ -1001,6 +1031,11 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <label class="field-label" for="graph-t2">"Second instant (t2)" <span class="req">"*"</span></label>
                             <input class="input input-mono" id="graph-t2" name="t2" type="text" value=(params.t2.as_str()) placeholder="2024-01-15T10:39:00Z" autocomplete="off" spellcheck="false" required=(true)>
                             <span class="field-hint">"Must differ from t1. The comparison is t2 relative to t1."</span>
+                        </div>
+                        <div class="field">
+                            <label class="field-label" for="graph-tx">"Belief (tx)" <span class="optional">"optional"</span></label>
+                            <input class="input input-mono" id="graph-tx" name="tx" type="number" min="0" step="1" value=(tx_value.as_str()) inputmode="numeric" placeholder="latest">
+                            <span class="field-hint">"Both t1/t2 snapshots and the diff use this belief commit. Empty = latest. DIFF compares topology and props only; metrics have no transaction time."</span>
                         </div>
                         <div class="field">
                             <label class="field-label" for="graph-kind-x">"Kinds" <span class="optional">"comma separated"</span></label>
@@ -1116,7 +1151,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                         <tr>
                                                             <th scope="row" class="mono">(node.id)</th>
                                                             <td>kind_badge(kind: node.kind.as_str())</td>
-                                                            <td><a class="cell-key" href=(history_href(&node.kind, &node.key)) title=(node.key.as_str())>(node.key.as_str())</a></td>
+                                                            <td><a class="cell-key" href=(history_href(&node.kind, &node.key, params.tx)) title=(node.key.as_str())>(node.key.as_str())</a></td>
                                                             <td class="mono xsmall nowrap">
                                                                 (format_ts(node.valid_from))
                                                                 <br>
@@ -1125,10 +1160,10 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                             <td>prop_tags(props: &node.props)</td>
                                                             <td>
                                                                 <div class="table-actions">
-                                                                    <a class="btn btn-sm btn-ghost" href=(history_href(&node.kind, &node.key))>"History"</a>
-                                                                    <a class="btn btn-sm btn-ghost" href=(traverse_href(&node.kind, &node.key, &at))>"Traverse"</a>
-                                                                    <a class="btn btn-sm btn-ghost" href=(path_from_href(&node.kind, &node.key, &at)) title="Use as path source">"From"</a>
-                                                                    <a class="btn btn-sm btn-ghost" href=(path_to_href(&node.kind, &node.key, &at)) title="Use as path destination">"To"</a>
+                                                                    <a class="btn btn-sm btn-ghost" href=(history_href(&node.kind, &node.key, params.tx))>"History"</a>
+                                                                    <a class="btn btn-sm btn-ghost" href=(traverse_href(&node.kind, &node.key, &at, params.tx))>"Traverse"</a>
+                                                                    <a class="btn btn-sm btn-ghost" href=(path_from_href(&node.kind, &node.key, &at, params.tx)) title="Use as path source">"From"</a>
+                                                                    <a class="btn btn-sm btn-ghost" href=(path_to_href(&node.kind, &node.key, &at, params.tx)) title="Use as path destination">"To"</a>
                                                                 </div>
                                                             </td>
                                                         </tr>
@@ -1175,13 +1210,13 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                             <td><span class="badge badge-neutral">(edge.rel_type.as_str())</span></td>
                                                             <td class="mono xsmall">
                                                                 if let Some(src) = src {
-                                                                    <a href=(history_href(&src.kind, &src.key))>(src.key.as_str())</a>
+                                                                    <a href=(history_href(&src.kind, &src.key, params.tx))>(src.key.as_str())</a>
                                                                 } else {
                                                                     <span>"#"(edge.src)</span>
                                                                 }
                                                                 <span aria-hidden="true">" → "</span>
                                                                 if let Some(dst) = dst {
-                                                                    <a href=(history_href(&dst.kind, &dst.key))>(dst.key.as_str())</a>
+                                                                    <a href=(history_href(&dst.kind, &dst.key, params.tx))>(dst.key.as_str())</a>
                                                                 } else {
                                                                     <span>"#"(edge.dst)</span>
                                                                 }
@@ -1214,7 +1249,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                                 <div class="table-actions">
                                                                     <a class="btn btn-sm btn-ghost" href=(metrics_href(edge, src, dst, from, to))>"Metrics"</a>
                                                                     if let Some(src) = src {
-                                                                        <a class="btn btn-sm btn-ghost" href=(traverse_href(&src.kind, &src.key, &at))>"Traverse"</a>
+                                                                        <a class="btn btn-sm btn-ghost" href=(traverse_href(&src.kind, &src.key, &at, params.tx))>"Traverse"</a>
                                                                     }
                                                                 </div>
                                                             </td>
@@ -1239,16 +1274,26 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         }
                         GraphData::During { response } => {
                             let refs = node_refs(&response.nodes);
-                            let (nodes, edges, legend, empty_message) = during_graph(response, &refs);
+                            let (nodes, edges, legend, empty_message) =
+                                during_graph(response, &refs, response.tx);
                             let from = format_rfc3339(response.window.from);
                             let to = format_rfc3339(response.window.to);
                             let from_label = format_ts(response.window.from);
                             let to_label = format_ts(response.window.to);
-                            let at_to = format!("/graph?mode=as-of&t={}", enc(&to));
+                            let at_to = format!(
+                                "/graph?mode=as-of&t={}{}",
+                                enc(&to),
+                                tx_suffix(response.tx)
+                            );
 
                             <div class="row wrap between" aria-label="Query summary">
                                 <div class="row wrap">
                                     <span class="badge badge-lime">(format!("DURING [{from_label}, {to_label})"))</span>
+                                    if let Some(tx) = response.tx {
+                                        <span class="badge badge-info">(format!("tx {tx}"))</span>
+                                    } else {
+                                        <span class="badge badge-neutral">"latest belief"</span>
+                                    }
                                     <span class="badge badge-neutral">(format!("{} nodes · {} edges existed at some point", response.node_count, response.edge_count))</span>
                                     if response.truncated {
                                         <span class="badge badge-warn">"truncated · raise limit"</span>
@@ -1268,6 +1313,13 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                         <a href=(at_to.as_str())>"AS OF at the window end"</a>
                                         " or entity history for the end state and full version chain."
                                     </p>
+                                    if let Some(tx) = response.tx {
+                                        <p>
+                                            "Versions, effective intervals, endpoint lifetimes and properties are resolved at belief tx "
+                                            (tx)
+                                            "; an older belief can show a predecessor interval that was later superseded."
+                                        </p>
+                                    }
                                 </div>
                             </div>
 
@@ -1309,7 +1361,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                         <tr>
                                                             <th scope="row" class="mono">(node.id)</th>
                                                             <td>kind_badge(kind: node.kind.as_str())</td>
-                                                            <td><a class="cell-key" href=(history_href(&node.kind, &node.key)) title=(node.key.as_str())>(node.key.as_str())</a></td>
+                                                            <td><a class="cell-key" href=(history_href(&node.kind, &node.key, params.tx)) title=(node.key.as_str())>(node.key.as_str())</a></td>
                                                             <td class="mono xsmall nowrap">
                                                                 (format_ts(node.valid_from))
                                                                 <br>
@@ -1318,10 +1370,10 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                             <td>prop_tags(props: &node.props)</td>
                                                             <td>
                                                                 <div class="table-actions">
-                                                                    <a class="btn btn-sm btn-ghost" href=(history_href(&node.kind, &node.key))>"History"</a>
-                                                                    <a class="btn btn-sm btn-ghost" href=(traverse_href(&node.kind, &node.key, &to))>"Traverse"</a>
-                                                                    <a class="btn btn-sm btn-ghost" href=(path_from_href(&node.kind, &node.key, &to))>"From"</a>
-                                                                    <a class="btn btn-sm btn-ghost" href=(path_to_href(&node.kind, &node.key, &to))>"To"</a>
+                                                                    <a class="btn btn-sm btn-ghost" href=(history_href(&node.kind, &node.key, params.tx))>"History"</a>
+                                                                    <a class="btn btn-sm btn-ghost" href=(traverse_href(&node.kind, &node.key, &to, params.tx))>"Traverse"</a>
+                                                                    <a class="btn btn-sm btn-ghost" href=(path_from_href(&node.kind, &node.key, &to, params.tx))>"From"</a>
+                                                                    <a class="btn btn-sm btn-ghost" href=(path_to_href(&node.kind, &node.key, &to, params.tx))>"To"</a>
                                                                 </div>
                                                             </td>
                                                         </tr>
@@ -1367,13 +1419,13 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                             <td><span class="badge badge-neutral">(edge.rel_type.as_str())</span></td>
                                                             <td class="mono xsmall">
                                                                 if let Some(src) = src {
-                                                                    <a href=(history_href(&src.kind, &src.key))>(src.key.as_str())</a>
+                                                                    <a href=(history_href(&src.kind, &src.key, params.tx))>(src.key.as_str())</a>
                                                                 } else {
                                                                     <span>"#"(edge.src)</span>
                                                                 }
                                                                 <span aria-hidden="true">" → "</span>
                                                                 if let Some(dst) = dst {
-                                                                    <a href=(history_href(&dst.kind, &dst.key))>(dst.key.as_str())</a>
+                                                                    <a href=(history_href(&dst.kind, &dst.key, params.tx))>(dst.key.as_str())</a>
                                                                 } else {
                                                                     <span>"#"(edge.dst)</span>
                                                                 }
@@ -1409,7 +1461,8 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             }
                         }
                         GraphData::Diff { response, before, after } => {
-                            let (nodes, edges, legend, empty_message, refs) = diff_graph(response, before, after);
+                            let (nodes, edges, legend, empty_message, refs) =
+                                diff_graph(response, before, after, response.tx);
                             let t1 = format_rfc3339(response.t1);
                             let t2 = format_rfc3339(response.t2);
                             let t1_label = format_ts(response.t1);
@@ -1417,16 +1470,22 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             let summary = &response.summary;
                             let changed = !response.nodes.is_empty() || !response.edges.is_empty();
                             let reverse_href = format!(
-                                "/graph?mode=diff&t1={}&t2={}{}{}",
+                                "/graph?mode=diff&t1={}&t2={}{}{}{}",
                                 enc(&t2),
                                 enc(&t1),
                                 params.kind.as_deref().map(|k| format!("&kind={}", enc(k))).unwrap_or_default(),
                                 params.rel.as_deref().map(|r| format!("&rel={}", enc(r))).unwrap_or_default(),
+                                tx_suffix(response.tx),
                             );
 
                             <div class="row wrap between" aria-label="Diff summary">
                                 <div class="row wrap">
                                     <span class="badge badge-lime">(format!("DIFF {t1_label} → {t2_label}"))</span>
+                                    if let Some(tx) = response.tx {
+                                        <span class="badge badge-info">(format!("tx {tx}"))</span>
+                                    } else {
+                                        <span class="badge badge-neutral">"latest belief"</span>
+                                    }
                                     <span class="diff-stat added"><span class="n">(summary.nodes_added)</span>" nodes added"</span>
                                     <span class="diff-stat removed"><span class="n">(summary.nodes_removed)</span>" nodes removed"</span>
                                     <span class="diff-stat changed"><span class="n">(summary.nodes_changed)</span>" nodes changed"</span>
@@ -1436,7 +1495,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 </div>
                                 <div class="row wrap">
                                     <a class="chip" href=(reverse_href.as_str())>"Reverse diff"(icon(Icon::Refresh))</a>
-                                    <a class="chip" href=(format!("/graph?mode=as-of&t={}", enc(&t2)))>"AS OF t2"</a>
+                                    <a class="chip" href=(format!("/graph?mode=as-of&t={}{}", enc(&t2), tx_suffix(response.tx)))>"AS OF t2"</a>
                                 </div>
                             </div>
 
@@ -1488,12 +1547,12 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                             <td><span class=(state_class)>(state)</span></td>
                                                             <th scope="row" class="mono">(node.id)</th>
                                                             <td>kind_badge(kind: node.kind.as_str())</td>
-                                                            <td><a class="cell-key" href=(history_href(&node.kind, &node.key)) title=(node.key.as_str())>(node.key.as_str())</a></td>
+                                                            <td><a class="cell-key" href=(history_href(&node.kind, &node.key, params.tx)) title=(node.key.as_str())>(node.key.as_str())</a></td>
                                                             <td>prop_changes(changes: &node.changes)</td>
                                                             <td>
                                                                 <div class="table-actions">
-                                                                    <a class="btn btn-sm btn-ghost" href=(history_href(&node.kind, &node.key))>"History"</a>
-                                                                    <a class="btn btn-sm btn-ghost" href=(traverse_href(&node.kind, &node.key, &t2))>"Traverse"</a>
+                                                                    <a class="btn btn-sm btn-ghost" href=(history_href(&node.kind, &node.key, params.tx))>"History"</a>
+                                                                    <a class="btn btn-sm btn-ghost" href=(traverse_href(&node.kind, &node.key, &t2, params.tx))>"Traverse"</a>
                                                                 </div>
                                                             </td>
                                                         </tr>
@@ -1541,13 +1600,13 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                             <td><span class="badge badge-neutral">(edge.rel_type.as_str())</span></td>
                                                             <td class="mono xsmall">
                                                                 if let Some(src) = src {
-                                                                    <a href=(history_href(&src.kind, &src.key))>(src.key.as_str())</a>
+                                                                    <a href=(history_href(&src.kind, &src.key, params.tx))>(src.key.as_str())</a>
                                                                 } else {
                                                                     <span>"#"(edge.src)</span>
                                                                 }
                                                                 <span aria-hidden="true">" → "</span>
                                                                 if let Some(dst) = dst {
-                                                                    <a href=(history_href(&dst.kind, &dst.key))>(dst.key.as_str())</a>
+                                                                    <a href=(history_href(&dst.kind, &dst.key, params.tx))>(dst.key.as_str())</a>
                                                                 } else {
                                                                     <span>"#"(edge.dst)</span>
                                                                 }

@@ -272,7 +272,7 @@ pub fn scenario_links(edge_id: Option<u64>) -> Vec<ScenarioLink> {
     links.push(ScenarioLink {
         title: "Feed after the seed".into(),
         detail: "20 change events across 8 commits".into(),
-        href: "/changes?since=0&limit=100".into(),
+        href: "/changes?cursor=0&limit=100".into(),
     });
     links
 }

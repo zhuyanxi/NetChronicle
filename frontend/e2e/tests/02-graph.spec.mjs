@@ -118,6 +118,23 @@ test.describe("graph explorer", () => {
     // Window-end shortcut jumps to AS OF.
     await page.getByRole("link", { name: "AS OF window end" }).first().click();
     await expect(page.locator(".badge").filter({ hasText: "AS OF 2024-01-15 10:40:00 UTC" })).toBeVisible();
+
+    // Belief tx=1 is before the relation commits: the five seed entities
+    // existed, but no edges did. The selected belief is shown and preserved
+    // in the AS OF window-end link and table action links.
+    await page.goto(`/graph?${q({ mode: "during", from: K(0), to: K20, tx: "1" })}`);
+    await expect(page.locator("#graph-tx")).toHaveValue("1");
+    await expect(page.locator(".badge").filter({ hasText: "tx 1" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "5 nodes · 0 edges existed at some point" })).toBeVisible();
+    await expect(page.locator(".alert-info")).toContainText("resolved at belief tx 1");
+    await expect(page.getByRole("region", { name: "Nodes present during the window" }).locator("tbody tr")).toHaveCount(5);
+    await expect(page.getByRole("region", { name: "Relations present during the window" }).locator("tbody tr")).toHaveCount(0);
+    await expect(
+      page.getByRole("region", { name: "Nodes present during the window" }).getByRole("link", { name: "History" }).first(),
+    ).toHaveAttribute("href", /tx=1/);
+    await page.getByRole("link", { name: "AS OF window end" }).first().click();
+    await expect(page).toHaveURL(/tx=1/);
+    await expect(page.locator(".badge").filter({ hasText: "tx 1" })).toBeVisible();
   });
 
   test("DIFF shows added, removed and changed nodes and edges", async ({ page }) => {
@@ -156,6 +173,23 @@ test.describe("graph explorer", () => {
     const url = new URL(page.url());
     expect(url.searchParams.get("t1")).toBe(K17);
     expect(url.searchParams.get("t2")).toBe(K5);
+
+    // Belief tx=1 predates all relation commits and the later updates: DIFF
+    // compares two empty-change snapshots at that belief and shows tx 1.
+    await page.goto(`/graph?${q({ mode: "diff", t1: K5, t2: K17, tx: "1" })}`);
+    await expect(page.locator("#graph-tx")).toHaveValue("1");
+    await expect(page.locator(".badge").filter({ hasText: "tx 1" })).toBeVisible();
+    await expect(page.locator(".empty-title")).toHaveText("No structural or property changes");
+    await expect(page.locator(".diff-stat").filter({ hasText: "0 nodes changed" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "AS OF t2" })).toHaveAttribute("href", /tx=1/);
+
+    // Reverse diff keeps the belief commit while swapping the instants.
+    await page.getByRole("link", { name: "Reverse diff" }).click();
+    const txUrl = new URL(page.url());
+    expect(txUrl.searchParams.get("t1")).toBe(K17);
+    expect(txUrl.searchParams.get("t2")).toBe(K5);
+    expect(txUrl.searchParams.get("tx")).toBe("1");
+    await expect(page.locator(".badge").filter({ hasText: "tx 1" })).toBeVisible();
   });
 
   test("metric overlay warns when the window is incomplete", async ({ page }) => {

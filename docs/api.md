@@ -25,6 +25,22 @@ accepted, these forms also work:
 
 Intervals are **half-open**, `[valid_from, valid_to)`, and `null` means "still open".
 
+### Time semantics: topology tx vs metric valid time
+
+* **Topology (entities and relations)** is bitemporal: `vt_from`/`valid_from` is valid time and
+  `commit_seq` is transaction time. `tx=N` reads the topology, properties, resolved intervals
+  and endpoint liveness as believed at commit `N`; omitted `tx` means latest belief. `AS OF`,
+  `DURING`, `DIFF`, entity history, `TRAVERSE` and `PATH` all accept `tx`. `DIFF` applies one
+  `tx` to both `t1` and `t2` snapshots and their endpoint-liveness checks.
+* **Metric samples are valid-time only**: each sample has `ts` (valid time) and a value; there is
+  no `commit_seq` or transaction time on a sample, and a later sample for the same
+  `(series, timestamp)` overwrites the earlier one (latest-wins). `tx` filters which nodes and
+  edges exist, but **never filters metric samples or values**. `as_of?metrics=true`, TRAVERSE
+  metric predicates and PATH metric weights always aggregate every sample currently stored in
+  the requested valid-time window, regardless of `tx`. `GET /v1/relations/{id}/metrics` has no
+  `tx` parameter. Metric bitemporality (sample commit dimension) is intentionally out of scope
+  and tracked in the Backlog.
+
 ### Identifiers
 
 * **Vertices** are addressed by `{ "kind": "...", "key": "..." }` on write, and by dense
@@ -229,7 +245,7 @@ Snapshot of the whole graph at one instant.
 | query param | meaning |
 |-------------|---------|
 | `t` | valid time to read (default: now) |
-| `tx` | transaction time: "what did we believe at commit N" (default: latest) |
+| `tx` | transaction-time belief: "what topology did we believe at commit N" (default: latest); the metric overlay is valid-time only |
 | `kind` | comma separated vertex kinds to include |
 | `rel` | comma separated relation types to include |
 | `limit` | page size, default 1000, max 100000 |
@@ -258,6 +274,9 @@ Snapshot of the whole graph at one instant.
 
 With `metrics=true` each edge gains an object such as
 `{"rps.avg": 132.4, "rps.max": 201.0, "rps.p99": 198.0, ...}` aggregated over the window.
+The overlay is valid-time only (latest-wins, no transaction time): `tx` selects the topology
+belief, but the aggregate always uses all metric samples currently stored in `[from, to)`.
+`/v1/relations/{id}/metrics` has no `tx` parameter.
 
 For a same-`valid_from` correction, AS OF resolves to the version recorded by the latest commit
 at or before `tx`; at an older `tx` the correction is invisible and the earlier version is
@@ -270,15 +289,21 @@ Everything that existed at **any point** inside a window.
 | query param | meaning |
 |-------------|---------|
 | `from`, `to` | window, required, `from < to` |
+| `tx` | transaction-time belief: versions, resolved intervals, endpoint lifetimes and properties as believed at commit N (default: latest) |
 | `kind`, `rel`, `limit` | as above |
 
-Same response shape as `as-of`, with `window` instead of `as_of`.
+Same response shape as `as-of`, with `window` instead of `as_of`; the response echoes `"tx"`
+(`null` for latest belief).
 
 Semantics:
 
 * Each row describes the **earliest positive-length present interval** overlapping the half-open
   window `[from, to)`. Overlap requires `interval.start < to && interval.end > from`: an
   interval ending exactly at `from` or starting exactly at `to` does not overlap.
+* All of the above is resolved at the requested `tx`: an older belief hides later commits, so a
+  same-`valid_from` correction that superseded its predecessor is invisible and the earlier
+  positive-length version (with its old properties) is returned; endpoint lifetimes used for
+  effective edge intervals are likewise the lifetimes believed at `tx`.
 * Zero-length versions (a same-`valid_from` correction's superseded predecessor, or an explicit
   empty interval) and absence markers are never returned as rows. A corrected element therefore
   reports the corrected version and its properties.
@@ -301,12 +326,14 @@ Structural and property differences between two instants.
 | query param | meaning |
 |-------------|---------|
 | `t1`, `t2` | the two instants, required and distinct |
+| `tx` | transaction-time belief applied to both snapshots and endpoint liveness (default: latest) |
 | `kind`, `rel` | filters |
 
 ```json
 {
   "t1": 1700000000000000,
   "t2": 1700003600000000,
+  "tx": null,
   "summary": {
     "nodes_added": 1, "nodes_removed": 0, "nodes_changed": 2,
     "edges_added": 0, "edges_removed": 2, "edges_changed": 0
@@ -323,6 +350,9 @@ Structural and property differences between two instants.
 ```
 
 A changed entity carries `changes: [{ "key": "phase", "before": "Pending", "after": "Running" }]`.
+Both `t1`/`t2` snapshots are read with the same `tx`, so added/removed/changed rows and endpoint
+liveness describe one historical belief. The response echoes `"tx"` (`null` for latest belief).
+DIFF has no metric component; metric samples have no transaction time.
 
 ### `POST /v1/query/traverse`
 
@@ -348,7 +378,7 @@ satisfy a predicate over a window.
 | `start` | required | one or more selectors |
 | `at` | now | the valid instant the walk uses (set it explicitly for historical data) |
 | `window` | none | aggregation window `[from, to)`; required and non-empty (`from < to`) when `metric` is set; a provided window is validated even without `metric` |
-| `tx` | latest | transaction time |
+| `tx` | latest | transaction-time belief for topology only; metric predicate samples are latest-wins |
 | `max_depth` | 3 | hop bound (`0` returns only the start vertices; `u8`) |
 | `direction` | `out` | `out`, `in` or `both` |
 | `rel_types` | all | relation types to follow |
@@ -362,6 +392,9 @@ When `metric` is set, a missing `window` or an empty/inverted window (`from >= t
 `400 invalid_argument`; the engine no longer falls back to the empty `[at, at)` window (which
 would silently leave only the start vertices in the result). Edges with no samples in the
 window never satisfy the predicate. The response's `as_of` is the resolved `at` value.
+`tx` filters topology only: which nodes and edges exist (and their properties). When the metric
+predicate runs, it aggregates the samples currently stored in `window` — metric samples have no
+commit dimension and are not filtered by `tx`.
 
 ```json
 {
@@ -408,7 +441,7 @@ only routes with at most that many edges are considered.
 | `at` | now | valid instant the route is evaluated at |
 | `direction` | `out` | `out`, `in` or `both` |
 | `rel_types` | all | relation types to follow |
-| `tx` | latest | transaction-time belief |
+| `tx` | latest | transaction-time belief for topology only; metric weights use latest-wins samples in `window` |
 
 ```json
 { "as_of": 1700000000000000, "tx": null,
@@ -441,7 +474,7 @@ Positive-length resolved version intervals for one vertex.
 |-------------|---------|
 | `from` | window start, default one hour ago |
 | `to` | window end, default now |
-| `tx` | belief at a given commit |
+| `tx` | transaction-time belief for the entity version chain (default: latest); metrics do not participate in history |
 
 ```json
 {
@@ -497,27 +530,84 @@ Semantics:
 With `step` the series becomes
 `{ "resolution": "step", "step_us": 60000000, "points": [{ "ts", "count", "avg", "min", "max" }] }`.
 
+Metric samples have **no transaction time**: there is no `tx` parameter on this endpoint, no
+`commit_seq` on a point, and a later sample for the same `(series, timestamp)` overwrites the
+earlier one (latest-wins). Aggregation, downsampling and summaries always use the samples
+currently stored in the requested valid-time window, regardless of topology `tx`; see
+[Time semantics](#time-semantics-topology-tx-vs-metric-valid-time). Making metrics bitemporal
+would require a sample commit dimension, storage and query design and is tracked in the Backlog
+(not implemented in this release).
+
 ### `GET /v1/changes`
 
 Incremental change feed for keeping a historical and a live view in sync.
 
 | query param | meaning |
 |-------------|---------|
-| `since` | return changes with `commit_seq &gt; since` (default 0) |
-| `limit` | page size |
+| `cursor` | opaque feed cursor: `<commit_seq>` (after every event of that commit), `<commit_seq>.<event_index>` (after one event), or `0` (default, start at the oldest retained event) |
+| `since` | deprecated alias for `cursor`; a plain number keeps the legacy `commit_seq > since` meaning. Supplying both `cursor` and `since` with different positions is `400` |
+| `limit` | page size, default from server config (clamped `1..=100000`) |
 
 ```json
 {
-  "since": 0, "next_since": 2, "count": 2,
+  "cursor": "0",
+  "next_cursor": "1.1",
+  "count": 2,
+  "has_more": true,
+  "gap": false,
+  "oldest_cursor": "0",
   "changes": [
-    { "commit_seq": 1, "ingested_at": 1700000000000000,
-      "kind": "entity", "id": 1, "valid_from": 1700000000000000, "absent": false }
+    { "commit_seq": 1, "event_index": 0, "ingested_at": 1700000000000000,
+      "kind": "entity", "id": 1, "valid_from": 1700000000000000, "absent": false },
+    { "commit_seq": 1, "event_index": 1, "ingested_at": 1700000000000000,
+      "kind": "entity", "id": 2, "valid_from": 1700000000000000, "absent": false }
   ]
 }
 ```
 
-Poll with `since = next_since`. The feed is a bounded in-memory ring (default 65536 entries);
-for a longer backlog, replay the WAL or re-snapshot.
+Semantics:
+
+* Events are ordered by `(commit_seq, event_index)` ascending — apply order. `event_index` is the
+  zero-based offset inside its commit (entity events in batch order, then cascade relation events).
+* `cursor` is the normalized cursor the page was requested from. `next_cursor` is always a string
+  and identifies the position after the last returned event. When the last returned event is the
+  final event of its commit, `next_cursor` is normalized to the plain commit boundary (`"8"`);
+  if the limit cut inside a commit it stays `"8.2"` and the next page resumes at event `2`.
+  For an empty page `next_cursor == cursor`, so polling never loses its place.
+* `has_more` is true exactly when more retained events follow this page (it is not inferred from
+  `count == limit`).
+* The returned `valid_from`/`ingested_at` remain epoch microseconds; `commit_seq` and
+  `event_index` identify the event position.
+* The feed is a bounded in-memory ring of **live** commits (`change_ring`, default 65536 entries);
+  metrics ingestion is not included. WAL replay restores graph state but does not repopulate the
+  feed, so a restarted process starts with an empty ring.
+* `gap` is true when events after the requested cursor may have been dropped: the ring overflowed
+  its capacity or the backend restarted while the graph had commits beyond the cursor. When the
+  ring is non-empty, `oldest_cursor` is the earliest cursor that still returns a retained event
+  (passing it as `cursor` resumes without a gap); when the ring is empty it is `null`.
+  A cursor already at the latest commit boundary after a restart has `gap: false` — nothing after
+  it was lost.
+* A missing/malformed cursor token is `400 invalid_argument`.
+
+Recommended polling loop:
+
+```text
+cursor = "0"
+loop:
+  page = GET /v1/changes?cursor={cursor}&limit=100
+  if page.gap:
+      resync graph state via AS OF / entity history
+      cursor = page.oldest_cursor if present else health.commit_seq
+      continue
+  handle page.changes (dedupe by (commit_seq, event_index) when resuming after a gap)
+  cursor = page.next_cursor
+  if page.has_more: continue immediately
+  else: wait for new commits, then poll again from cursor
+```
+
+The old response fields `since` / `next_since` are replaced by `cursor` / `next_cursor`. The
+legacy `since=<commit_seq>` request parameter is still accepted for existing bookmarks/scripts;
+new clients should send `cursor`.
 
 ---
 

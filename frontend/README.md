@@ -15,12 +15,12 @@ testable with HTTP.
 | Page | Route | What you can do | Backend endpoints |
 |---|---|---|---|
 | **Overview** | `/` | Engine health, startup reconciliation, storage counters, demo-timeline shortcuts, job and change previews | `GET /v1/health`, `/v1/stats`, `/v1/jobs`, `/v1/changes`, `/v1/graph/as-of` |
-| **Graph explorer** | `/graph` | **AS OF** snapshot with optional belief `tx` and edge metric overlay; **DURING** window (earliest positive-length overlap, endpoint-lifetime-aware for edges); **DIFF** with added/removed/changed nodes and edges; SVG graph + complete tables | `GET /v1/graph/as-of`, `/v1/graph/during`, `/v1/graph/diff` |
+| **Graph explorer** | `/graph` | **AS OF** snapshot with optional belief `tx` and edge metric overlay; **DURING** window (earliest positive-length overlap, endpoint-lifetime-aware for edges, optional belief `tx`); **DIFF** with optional `tx` applied to both snapshots and added/removed/changed nodes and edges; SVG graph + complete tables | `GET /v1/graph/as-of`, `/v1/graph/during`, `/v1/graph/diff` |
 | **Traverse** | `/traverse` | Breadth-first walk from a start entity with direction, depth, relation types and an optional metric predicate (`avg(rps) >= 180`, over a non-empty window) | `POST /v1/query/traverse`, `GET /v1/graph/as-of` |
 | **Path finder** | `/path` | Least-cost route by hops or by an aggregated edge metric under a required non-empty window; consistent cost/hops/nodes/edges and step table | `POST /v1/query/path`, `GET /v1/graph/as-of` |
 | **Entity history** | `/history` | Positive-length resolved version intervals, present/absent markers, property diffs, entity picker; zero-length same-valid_from corrections omitted | `GET /v1/entities/{kind}/{key}/history`, `GET /v1/graph/as-of` |
-| **Relation metrics** | `/metrics` | Series chart (raw points or step buckets), summary statistics, accessible data table, metric-name chips, relation picker | `GET /v1/relations/{id}/metrics`, `GET /v1/graph/as-of` |
-| **Change feed** | `/changes` | Cursor-based incremental feed, follow-mode URL state, NC-011 pagination warning, reset/in-memory-ring warning, snapshot/metrics links | `GET /v1/changes`, `GET /v1/health` |
+| **Relation metrics** | `/metrics` | Series chart (raw points or step buckets), summary statistics, accessible data table, metric-name chips, relation picker; explicit valid-time-only/latest-wins boundary (no transaction time) | `GET /v1/relations/{id}/metrics`, `GET /v1/graph/as-of` |
+| **Change feed** | `/changes` | Cursor pagination (`commit_seq[.event_index]`, `next_cursor`, `has_more`), `gap`/`oldest_cursor` resync state, follow-mode URL state, snapshot/metrics links | `GET /v1/changes`, `GET /v1/health` |
 | **Write studio** | `/write` | JSON batch editors for entities, relations and metrics; error-preserving drafts; seed the canonical demo scenario | `POST /v1/entities`, `/v1/relations`, `/v1/metrics`, plus the seed batches |
 | **Jobs & workers** | `/jobs` | Four scheduled jobs; manual **Run now** queues + polls with workers, or executes synchronously with `--no-workers`; run history | `GET /v1/jobs`, `GET /v1/jobs/{name}`, `POST /v1/jobs/{name}/run`, `GET /v1/health` |
 | **API reference** | `/api` | Capabilities, all 17 JSON endpoints with console shortcuts, Swagger/OpenAPI links, design notes and known caveats | `GET /v1/capabilities`, `GET /v1/health` |
@@ -176,7 +176,7 @@ browser ──HTTP──▶ topcoat console (Rust, 127.0.0.1:3000)
 | Topcoat runtime **not** enabled | Signals/shards/procedures/`live!` were researched and verified in a probe (`docs/research/topcoat-runtime.md`). This app's state is URL-driven and its interactivity is graph/chart DOM behaviour, so full-page navigation plus one small delegated script is simpler, works with the no-JS fallback, and avoids shipping the 48 KB runtime and WebSocket/experimental surface. The SSR framework, layouts, components, forms, error boundaries and asset system are all used. |
 | Query-parameter routes, not path params for keys | Entity keys contain slashes (`docker://api-7d9`); query encoding is unambiguous and keeps pickers/shareable forms trivial. The API client still percent-encodes path segments for `/v1/entities/{kind}/{key}/history`. |
 | Read pages fetch client-side? No — server-side only | No CORS on the engine; the console is a BFF/proxy. The browser only talks to the console (cookies, forms, assets, optional JSON copy). |
-| Live change feed = cursor + follow URL state | The change feed is an in-memory ring that resets on restart and is not rebuilt from WAL; metrics are not in it. The page surfaces those limits, warns when the ring is empty while `commit_seq > 0`, warns about NC-011 when a page fills `limit`, and keeps "follow" as explicit URL state instead of promising background polling. |
+| Live change feed = opaque cursor + follow URL state | The change feed is an in-memory ring of live commits; it resets on restart and is not rebuilt from WAL, and metrics are not in it. Cursors can point inside a commit (`commit_seq.event_index`) so a page limit never drops siblings. The page reports `has_more`, surfaces `gap`/`oldest_cursor` when events may have been lost, and keeps "follow" as explicit URL state instead of promising background polling. |
 | No client-side table sorting | Read endpoints return unstable array order; the console sorts by id server-side for stable rendering and keeps tables semantically ordered (newest runs first, feed in apply order). No misleading clickable headers. |
 | Server-rendered SVG + small JS vs canvas library | No chart/graph dependency, first paint contains the picture, tests can inspect links/tables, and the accessibility story (names, descriptions, data tables) is straightforward. |
 | Canonical scenario from the API audit | A deterministic 2024 timeline with deleted/recreated entities, multiple edge types, metric churn and known defects exercises every page and gives exact test expectations; the CLI `netchronicle demo` (2023, 5 containers) still works with the console, but the demo shortcuts only appear for the canonical topology. |
@@ -193,15 +193,28 @@ The audit found live defects and traps; the console handles them explicitly inst
   `cost`, `hops`, `nodes` and `edges` always describe one route (`hops == edges.length`). `TRAVERSE`
   skips edges without samples. `/path` and `/traverse` state the window requirement in their forms,
   and `/api` documents it under "Metric windows".
+* **Topology tx vs metric time** — AS OF, DURING, DIFF, history, TRAVERSE and PATH accept a belief
+  commit `tx`; `/graph` has a `Belief (tx)` field for all three modes, DIFF passes the same `tx` to
+  the diff and both AS OF snapshots, and table/action links keep `tx`. Metric samples are
+  valid-time only and latest-wins: `tx` filters which nodes and edges exist, never the samples
+  used by metric overlays, predicates or weights. `/metrics`, `/graph` hints and `/api` document
+  this boundary; the metrics endpoint has no `tx` parameter, and metric bitemporality is a
+  Backlog design item.
 * **DURING & history semantics** — DURING returns each element's earliest positive-length interval
   overlapping `[from, to)`, not clipped to the window; relation rows report the effective interval
   intersected with both endpoint lifetimes, so late-written edges whose endpoints are dead
   throughout the window are omitted. History lists positive-length resolved intervals with explicit
   absence markers and omits zero-length versions left by same-`valid_from` corrections, so AS OF,
-  DURING and history agree on the corrected version. `/graph` explains the interval semantics and
+  DURING and history agree on the corrected version at the same `tx`; an older belief hides later
+  corrections and endpoint deletions. `/graph` explains the interval semantics and
   links to AS OF at the window end; `/api` documents it under "DURING and history".
-* **NC-011** — when `limit` cuts inside a commit, paging with `since=next_since` can drop commit
-  siblings. `/changes` warns when `count == limit` and offers a 100000-limit retry; entity links open
+* **Change feed cursor & gaps** — `GET /v1/changes` pages by an opaque cursor that can address an
+  event inside a commit (`commit_seq` after a whole commit, `commit_seq.event_index` after one
+  event); `next_cursor` never drops commit siblings and `has_more` is independent of `count == limit`.
+  The feed is an in-memory ring for live commits and its WAL replay does not repopulate it, so after
+  overflow or restart `gap: true` marks events that may have been lost and `oldest_cursor` (when
+  present) is the earliest servable resume point. `/changes` shows the gap alert with
+  resume/resync links; legacy `since=<commit_seq>` request links remain accepted. Entity links open
   AS OF at `valid_from` because the feed has no key lookup.
 * **Retention trap** — with workers + default `NC_RETENTION_DAYS=7`, `retention.gc` deletes the fixed
   2024 metric segments. Stack scripts run the backend with `NC_RETENTION_DAYS=0`; `/api`, `/jobs` and
@@ -224,7 +237,7 @@ The audit found live defects and traps; the console handles them explicitly inst
 ```bash
 cd frontend
 ./scripts/test.sh     # Rust unit + in-process integration tests (mock backend, fixtures)
-./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (148 checks)
+./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (172 checks)
 ./scripts/e2e.sh      # Playwright browser suite against a fresh real stack
 ```
 
@@ -239,12 +252,14 @@ Rust total: **76 tests** (29 unit + 15 route + 32 page).
   `Router::handle` against a mock backend replaying fixtures captured from the canonical scenario.
   Covers the shell/overview, hashed assets + immutable cache headers, security headers, 404 inside
   the shell, backend-unreachable 502 and degraded health, theme cookie lifecycle (System/Light/Dark,
-  removal, open-redirect rejection), AS OF/DURING/DIFF rendering and query validation, backend 400/503
+  removal, open-redirect rejection), AS OF/DURING/DIFF rendering with belief `tx` propagation and
+  query validation, backend 400/503
   mirroring and empty results.
 * **Page tests (`tests/pages.rs`, 32):** traverse (including metric-window validation), path
   (metric/hop routes, local window validation, backend 400 mirroring, no stale NC-009 warning),
   history (positive-length timeline, no zero-length warning),
-  metrics (raw, step, missing series, picker), changes (cursor, pagination caveat, empty ring),
+  metrics (raw, step, missing series, picker, metric time boundary copy), changes (cursor paging inside a commit, `has_more`,
+  `gap`/`oldest_cursor`, invalid cursor, caught-up empty state),
   write studio (all three batch types, invalid JSON, backend error preserving draft, seed action
   batch order, PRG flashes), jobs (list, async run-now wait + PRG, synchronous `--no-workers`
   success/failure without polling, workers-disabled warning, missing
@@ -255,10 +270,10 @@ Rust total: **76 tests** (29 unit + 15 route + 32 page).
 
 ### Smoke test (`scripts/smoke.sh`)
 
-Starts a fresh real backend + console via `scripts/stack.sh`, runs `scripts/smoke_check.py` (148
+Starts a fresh real backend + console via `scripts/stack.sh`, runs `scripts/smoke_check.py` (172
 assertions: every page, validation errors, hashed assets, theme POST, write → backend persistence,
 invalid JSON draft preservation, job run → flash, health/stats), then tears the stack down. Latest
-run: **148/148 passed**.
+run: **172/172 passed**.
 
 ### Browser E2E (`scripts/e2e.sh`)
 
@@ -271,17 +286,19 @@ real stack. Specs:
   cookie persistence, mobile modal navigation + Escape/return focus + no overflow, skip link,
   labelled controls, table roles/captions, 404, invalid-query 400 with preserved form, backend 400.
 * `02-graph.spec.mjs` — AS OF + metric overlay, DURING (positive-length/effective interval
-  semantics), DIFF states and counts, node/edge click navigation, zoom/pan/reset, NC-011-style
-  validation, ARIA validation bridge.
+  semantics and belief `tx`), DIFF states/counts and `tx` applied to both snapshots (reverse diff
+  keeps `tx`), node/edge click navigation, zoom/pan/reset, DURING validation, ARIA validation bridge.
 * `03-query.spec.mjs` — traverse T2/T1, empty/guidance and validation states, 404; path P2/P1/P4,
   failover route, metric-window validation, no stale inconsistency warning; history positive-length
-  timeline + picker + 404; metrics chart/summary/table/hover readout/step mode/chips/404 + picker.
-* `04-ops.spec.mjs` — change feed cursor/pagination/follow/links, write studio samples + invalid
-  JSON + entity/relation/metrics writes verified through the real backend + seed; jobs run-now PRG
-  for two jobs; API reference endpoint table, Swagger/OpenAPI links, single-writer, metric-window
-  and DURING/history caveats and clipboard copy.
+  timeline + picker + 404; metrics chart/summary/table/hover readout/step mode/chips/404 + picker +
+  valid-time-only boundary copy.
+* `04-ops.spec.mjs` — change feed commit-internal cursor paging/has_more/follow/links, write studio
+  samples + invalid JSON + entity/relation/metrics writes verified through the real backend + seed;
+  jobs run-now PRG for two jobs; API reference endpoint table, Swagger/OpenAPI links, single-writer,
+  metric-window, DURING/history, topology-tx/metric-time and change-feed cursor caveats and
+  clipboard copy.
 
-Latest run: **44/44 tests passed** (26.6 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
+Latest run: **44/44 tests passed** (29.6 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
 
 ### Screenshots
 

@@ -426,8 +426,16 @@ pub async fn graph_view(
                             >
                                 <title>(edge.aria.as_str())</title>
                                 if edge.is_loop {
+                                    <path class="edge-hit" d=(edge.loop_d.as_str())></path>
                                     <path class="edge-line" d=(edge.loop_d.as_str())></path>
                                 } else {
+                                    <line
+                                        class="edge-hit"
+                                        x1=(edge.start.x)
+                                        y1=(edge.start.y)
+                                        x2=(edge.end.x)
+                                        y2=(edge.end.y)
+                                    ></line>
                                     <line
                                         class="edge-line"
                                         x1=(edge.start.x)

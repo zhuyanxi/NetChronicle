@@ -205,7 +205,9 @@ def verify(base):
     check((p["found"], p["hops"], p["cost"], p["nodes"], p["edges"]) == (False, 0, 0.0, [], []), "path dead", p)
 
     c = get("/v1/changes?since=0")
-    check((c["count"], c["next_since"]) == (20, 8), "changes count", (c["count"], c["next_since"]))
+    check((c["count"], c["next_cursor"], c["has_more"], c["gap"]) == (20, "8", False, False),
+          "changes page", (c["count"], c["next_cursor"], c["has_more"], c["gap"]))
+    check(c["cursor"] == "0" and c["oldest_cursor"] == "0", "changes cursors", c)
     check(len([x for x in c["changes"] if x["commit_seq"] == 5]) == 4, "changes commit 5 cascade")
     c5 = [x for x in c["changes"] if x["commit_seq"] == 5]
     check([(x["kind"], x["id"], x["absent"]) for x in c5] ==

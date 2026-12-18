@@ -192,6 +192,8 @@ pub enum ChangeKind {
 pub struct ChangeEvent {
     /// Commit sequence.
     pub commit_seq: u64,
+    /// Zero-based position of this event inside its commit, in apply order.
+    pub event_index: u32,
     /// Wall clock.
     pub ingest_ts: Tick,
     /// Vertex or edge.
@@ -202,6 +204,127 @@ pub struct ChangeEvent {
     pub vt_from: Tick,
     /// True when the version is a disappearance marker.
     pub absent: bool,
+}
+
+/// Position in the incremental change feed.
+///
+/// An event is identified by `(commit_seq, event_index)`, where `event_index`
+/// is its zero-based offset inside the commit in apply order. The synthetic
+/// value `u32::MAX` means "after every event of `commit_seq`"; parsing a plain
+/// numeric token (`"8"`) produces that boundary, preserving the legacy
+/// `since=8` meaning of "commits after 8".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChangeCursor {
+    /// Commit sequence.
+    pub commit_seq: u64,
+    /// Event offset inside the commit; `u32::MAX` = after all events of the commit.
+    pub event_index: u32,
+}
+
+impl ChangeCursor {
+    /// Start of the feed: every event after commit 0.
+    pub fn start() -> Self {
+        Self::after_commit(0)
+    }
+
+    /// Position after every event of `commit_seq` (legacy `since` semantics).
+    pub fn after_commit(commit_seq: u64) -> Self {
+        Self {
+            commit_seq,
+            event_index: u32::MAX,
+        }
+    }
+
+    /// Position of one concrete change event.
+    pub fn event(commit_seq: u64, event_index: u32) -> Self {
+        Self {
+            commit_seq,
+            event_index,
+        }
+    }
+
+    /// Earliest cursor that returns the event at `(commit_seq, event_index)`.
+    pub fn before_event(commit_seq: u64, event_index: u32) -> Self {
+        if event_index > 0 {
+            Self::event(commit_seq, event_index - 1)
+        } else {
+            Self::after_commit(commit_seq.saturating_sub(1))
+        }
+    }
+
+    /// Parses an opaque token: `<commit_seq>` or `<commit_seq>.<event_index>`.
+    pub fn parse(token: &str) -> NcResult<Self> {
+        let invalid = || {
+            NcError::Invalid(format!(
+                "invalid cursor '{token}': expected '<commit_seq>' or '<commit_seq>.<event_index>'"
+            ))
+        };
+        if token.is_empty() {
+            return Err(NcError::Invalid(
+                "cursor must not be empty; use '0' for the start of the feed".into(),
+            ));
+        }
+        let (commit_part, index_part) = match token.split_once('.') {
+            Some((commit, index)) => {
+                if index.contains('.') {
+                    return Err(invalid());
+                }
+                (commit, Some(index))
+            }
+            None => (token, None),
+        };
+        if commit_part.is_empty() || !commit_part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let commit_seq: u64 = commit_part.parse().map_err(|_| invalid())?;
+        let event_index = match index_part {
+            None => u32::MAX,
+            Some(index) => {
+                if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(invalid());
+                }
+                let value: u64 = index.parse().map_err(|_| invalid())?;
+                if value >= u32::MAX as u64 {
+                    return Err(invalid());
+                }
+                value as u32
+            }
+        };
+        Ok(Self {
+            commit_seq,
+            event_index,
+        })
+    }
+
+    /// Canonical token for this cursor.
+    pub fn token(&self) -> String {
+        if self.event_index == u32::MAX {
+            self.commit_seq.to_string()
+        } else {
+            format!("{}.{}", self.commit_seq, self.event_index)
+        }
+    }
+}
+
+/// One page of the incremental change feed.
+#[derive(Debug, Clone)]
+pub struct ChangePage {
+    /// Normalized cursor the page was requested from.
+    pub cursor: ChangeCursor,
+    /// Cursor to pass to the next request. Equals `cursor` for an empty page.
+    /// Normalized to the commit boundary (`"N"`) when the last returned event
+    /// was the final event of its commit, otherwise `"N.M"`.
+    pub next_cursor: ChangeCursor,
+    /// Returned events in apply order.
+    pub changes: Vec<ChangeEvent>,
+    /// True when more retained events follow this page.
+    pub has_more: bool,
+    /// True when events after the requested cursor may have been dropped by the
+    /// in-memory ring (overflow or restart/reset).
+    pub gap: bool,
+    /// Earliest cursor that still returns a retained event without a gap; `None`
+    /// when the ring is empty.
+    pub oldest_cursor: Option<ChangeCursor>,
 }
 
 /// Everything the store keeps under one writer lock.
@@ -466,6 +589,7 @@ fn push_op_change(inner: &mut GraphInner, op: &GraphOp, ring_cap: usize) {
             ..
         } => ChangeEvent {
             commit_seq: *commit_seq,
+            event_index: 0,
             ingest_ts: *ingest_ts,
             kind: ChangeKind::Entity,
             id: *id,
@@ -481,6 +605,7 @@ fn push_op_change(inner: &mut GraphInner, op: &GraphOp, ring_cap: usize) {
             ..
         } => ChangeEvent {
             commit_seq: *commit_seq,
+            event_index: 0,
             ingest_ts: *ingest_ts,
             kind: ChangeKind::Relation,
             id: *id,
@@ -491,10 +616,19 @@ fn push_op_change(inner: &mut GraphInner, op: &GraphOp, ring_cap: usize) {
     push_change(inner, event, ring_cap);
 }
 
-fn push_change(inner: &mut GraphInner, ev: ChangeEvent, ring_cap: usize) {
+fn push_change(inner: &mut GraphInner, mut ev: ChangeEvent, ring_cap: usize) {
     if ring_cap == 0 {
         return;
     }
+    // Events of one commit are published together; deriving the offset from
+    // the previous retained event keeps it stable even when the ring drops
+    // older events of the same commit.
+    ev.event_index = inner
+        .changes
+        .back()
+        .filter(|last| last.commit_seq == ev.commit_seq)
+        .map(|last| last.event_index.saturating_add(1))
+        .unwrap_or(0);
     inner.changes.push_back(ev);
     while inner.changes.len() > ring_cap {
         inner.changes.pop_front();
@@ -1444,15 +1578,77 @@ impl GraphStore {
         Ok(id)
     }
 
-    /// Changes recorded at or after a commit sequence.
+    /// Changes recorded after `since` (legacy `commit_seq > since` view).
+    ///
+    /// Prefer [`Self::change_page`] for new callers: it carries a cursor that
+    /// can address events inside a commit and reports ring gaps.
     pub fn changes_since(&self, since: u64, limit: usize) -> Vec<ChangeEvent> {
+        self.change_page(ChangeCursor::after_commit(since), limit)
+            .changes
+    }
+
+    /// Reads one page of the incremental change feed after `cursor`.
+    ///
+    /// Ordering is `(commit_seq, event_index)` ascending, which is apply order.
+    /// The cursor can point inside a commit so a page limit never drops sibling
+    /// events. `gap` is true when the requested cursor is older than the oldest
+    /// position the in-memory ring can still serve; `oldest_cursor` is the
+    /// earliest cursor that still returns a retained event (passing it as
+    /// `cursor` resumes without a gap).
+    pub fn change_page(&self, cursor: ChangeCursor, limit: usize) -> ChangePage {
         let g = self.inner.read();
-        g.changes
-            .iter()
-            .filter(|c| c.commit_seq > since)
-            .take(limit)
-            .cloned()
-            .collect()
+        let (gap, oldest_cursor) = match g.changes.front() {
+            Some(first) => {
+                let resume = ChangeCursor::before_event(first.commit_seq, first.event_index);
+                (cursor < resume, Some(resume))
+            }
+            None => {
+                // A fresh graph (commit_seq == 0) has lost nothing. With commits
+                // already applied, an empty ring means the in-memory feed was
+                // cleared or restarted; only a cursor already at the latest
+                // commit boundary is known to be lossless.
+                let latest = ChangeCursor::after_commit(g.commit_seq);
+                (g.commit_seq > 0 && cursor < latest, None)
+            }
+        };
+        let mut changes = Vec::new();
+        let mut has_more = false;
+        for event in g.changes.iter() {
+            let position = ChangeCursor::event(event.commit_seq, event.event_index);
+            if position <= cursor {
+                continue;
+            }
+            if changes.len() >= limit {
+                has_more = true;
+                break;
+            }
+            changes.push(event.clone());
+        }
+        let next_cursor = match changes.last() {
+            Some(last) => {
+                let last_position = ChangeCursor::event(last.commit_seq, last.event_index);
+                let more_in_commit = g.changes.iter().any(|event| {
+                    event.commit_seq == last.commit_seq
+                        && ChangeCursor::event(event.commit_seq, event.event_index) > last_position
+                });
+                if more_in_commit {
+                    last_position
+                } else {
+                    // The whole commit has been consumed; advance to its
+                    // boundary so polling naturally stays on commit edges.
+                    ChangeCursor::after_commit(last.commit_seq)
+                }
+            }
+            None => cursor,
+        };
+        ChangePage {
+            cursor,
+            next_cursor,
+            changes,
+            has_more,
+            gap,
+            oldest_cursor,
+        }
     }
 }
 
@@ -1615,5 +1811,240 @@ mod tests {
         assert!(inner.relation_lookup.is_empty());
         assert!(inner.out_adj.is_empty());
         assert!(inner.in_adj.is_empty());
+    }
+
+    fn entity_event(key: &str, vt: Tick) -> EntityEvent {
+        EntityEvent {
+            entity: EntityRef::new("c", key),
+            vt_from: vt,
+            vt_to: None,
+            props: Some(Props::new()),
+            ingest_ts: vt,
+        }
+    }
+
+    #[test]
+    fn change_cursor_parses_and_orders() {
+        assert_eq!(ChangeCursor::parse("0").unwrap(), ChangeCursor::start());
+        assert_eq!(
+            ChangeCursor::parse("8").unwrap(),
+            ChangeCursor::after_commit(8)
+        );
+        assert_eq!(
+            ChangeCursor::parse("8.2").unwrap(),
+            ChangeCursor::event(8, 2)
+        );
+        assert_eq!(ChangeCursor::start().token(), "0");
+        assert_eq!(ChangeCursor::after_commit(8).token(), "8");
+        assert_eq!(ChangeCursor::event(8, 2).token(), "8.2");
+        assert!(ChangeCursor::event(8, 0) < ChangeCursor::event(8, 1));
+        assert!(ChangeCursor::event(8, 1) < ChangeCursor::after_commit(8));
+        assert!(ChangeCursor::after_commit(8) < ChangeCursor::event(9, 0));
+        assert_eq!(ChangeCursor::before_event(8, 2), ChangeCursor::event(8, 1));
+        assert_eq!(
+            ChangeCursor::before_event(8, 0),
+            ChangeCursor::after_commit(7)
+        );
+        assert_eq!(ChangeCursor::before_event(1, 0), ChangeCursor::start());
+        for bad in [
+            "",
+            "abc",
+            "8.",
+            ".2",
+            "8.2.3",
+            "8.-1",
+            "8.4294967295",
+            " 8",
+            "+8",
+            "8. 1",
+        ] {
+            assert!(
+                ChangeCursor::parse(bad).is_err(),
+                "cursor {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn change_page_splits_commit_events_without_loss() {
+        let store = GraphStore::new(4, 16);
+        let committed = store
+            .commit(
+                &[
+                    entity_event("a", 100),
+                    entity_event("b", 100),
+                    entity_event("c", 100),
+                ],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(committed.commit_seq, 1);
+
+        // limit=2 cuts inside likely one commit; the second page must contain the
+        // third sibling, and the cursor must normalize to the commit boundary.
+        let first = store.change_page(ChangeCursor::start(), 2);
+        assert_eq!(first.cursor, ChangeCursor::start());
+        assert_eq!(first.changes.len(), 2);
+        assert_eq!(
+            first
+                .changes
+                .iter()
+                .map(|event| (event.commit_seq, event.event_index))
+                .collect::<Vec<_>>(),
+            vec![(1, 0), (1, 1)]
+        );
+        assert!(first.has_more);
+        assert!(!first.gap);
+        assert_eq!(first.oldest_cursor, Some(ChangeCursor::start()));
+        assert_eq!(first.next_cursor.token(), "1.1");
+
+        let second = store.change_page(first.next_cursor, 2);
+        assert_eq!(second.cursor.token(), "1.1");
+        assert_eq!(second.changes.len(), 1);
+        assert_eq!(
+            (second.changes[0].commit_seq, second.changes[0].event_index),
+            (1, 2)
+        );
+        assert!(!second.has_more);
+        assert!(!second.gap);
+        assert_eq!(
+            second.next_cursor.token(),
+            "1",
+            "finishing a commit normalizes the cursor to its boundary"
+        );
+
+        let collected: Vec<u64> = first
+            .changes
+            .iter()
+            .chain(second.changes.iter())
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(collected.len(), 3);
+        assert_eq!(
+            collected.iter().copied().collect::<HashSet<_>>().len(),
+            3,
+            "all three siblings returned exactly once"
+        );
+
+        // limit=1 walks each event; once the final event of the commit is
+        // returned the cursor becomes the plain commit boundary.
+        let p1 = store.change_page(ChangeCursor::start(), 1);
+        assert_eq!(p1.next_cursor.token(), "1.0");
+        assert!(p1.has_more);
+        let p2 = store.change_page(p1.next_cursor, 1);
+        assert_eq!(p2.next_cursor.token(), "1.1");
+        assert!(p2.has_more);
+        let p3 = store.change_page(p2.next_cursor, 1);
+        assert_eq!(p3.next_cursor.token(), "1");
+        assert!(!p3.has_more);
+        assert_eq!(p3.changes[0].event_index, 2);
+
+        // An empty page keeps the requested cursor and reports no more work.
+        let empty = store.change_page(ChangeCursor::parse("1").unwrap(), 10);
+        assert!(empty.changes.is_empty());
+        assert!(!empty.has_more);
+        assert!(!empty.gap);
+        assert_eq!(empty.next_cursor.token(), "1");
+
+        // A later commit is returned from the boundary; its single event
+        // normalizes to the new boundary.
+        store.commit(&[entity_event("d", 200)], &[]).unwrap();
+        let next = store.change_page(ChangeCursor::parse("1").unwrap(), 10);
+        assert_eq!(next.changes.len(), 1);
+        assert_eq!(next.changes[0].commit_seq, 2);
+        assert_eq!(next.next_cursor.token(), "2");
+        assert!(!next.has_more);
+        assert!(!next.gap);
+
+        // Legacy helper keeps the old `commit_seq > since` view.
+        assert_eq!(store.changes_since(0, 10).len(), 4);
+        assert_eq!(store.changes_since(1, 10).len(), 1);
+        assert!(store.changes_since(2, 10).is_empty());
+    }
+
+    #[test]
+    fn change_page_reports_ring_overflow_gap() {
+        let store = GraphStore::new(4, 2);
+        store
+            .commit(&[entity_event("a", 100), entity_event("b", 100)], &[])
+            .unwrap();
+        store.commit(&[entity_event("c", 200)], &[]).unwrap();
+        // Ring capacity 2 dropped commit 1's first event; the oldest retained
+        // event is (1, 1), so resuming is possible from "1.0".
+        let page = store.change_page(ChangeCursor::start(), 10);
+        assert!(page.gap, "starting from 0 lost commit 1 event 0");
+        assert_eq!(page.changes.len(), 2);
+        assert_eq!(
+            page.changes
+                .iter()
+                .map(|event| (event.commit_seq, event.event_index))
+                .collect::<Vec<_>>(),
+            vec![(1, 1), (2, 0)]
+        );
+        assert!(!page.has_more);
+        assert_eq!(page.next_cursor.token(), "2");
+        assert_eq!(page.oldest_cursor.unwrap().token(), "1.0");
+
+        // Resuming at the oldest servable cursor is gap-free.
+        let resumed = store.change_page(ChangeCursor::parse("1.0").unwrap(), 10);
+        assert!(!resumed.gap);
+        assert_eq!(resumed.changes.len(), 2);
+        assert_eq!(resumed.oldest_cursor.unwrap().token(), "1.0");
+
+        // A legacy plain cursor after commit 1 only asks for commit 2, which is
+        // fully retained even though commit 1 lost an event.
+        let after_one = store.change_page(ChangeCursor::parse("1").unwrap(), 10);
+        assert!(!after_one.gap);
+        assert_eq!(after_one.changes.len(), 1);
+        assert_eq!(after_one.changes[0].commit_seq, 2);
+        assert_eq!(after_one.next_cursor.token(), "2");
+
+        // One-event page from the start is still a gap; its boundary-normalized
+        // cursor ("1") resumes at commit 2 without repeating the event.
+        let first = store.change_page(ChangeCursor::start(), 1);
+        assert!(first.gap);
+        assert_eq!(first.changes.len(), 1);
+        assert_eq!(
+            (first.changes[0].commit_seq, first.changes[0].event_index),
+            (1, 1)
+        );
+        assert_eq!(first.next_cursor.token(), "1");
+        assert!(first.has_more);
+        let second = store.change_page(first.next_cursor, 1);
+        assert!(!second.gap);
+        assert_eq!(second.changes[0].commit_seq, 2);
+        assert!(!second.has_more);
+    }
+
+    #[test]
+    fn change_page_reports_gap_after_ring_reset() {
+        // Model a restarted process: committed state exists (commit_seq > 0)
+        // but the in-memory ring starts empty.
+        let mut inner = GraphInner::new();
+        inner.commit_seq = 3;
+        let restarted = GraphStore::from_inner(inner, 4, 16, None);
+
+        let fresh = restarted.change_page(ChangeCursor::start(), 10);
+        assert!(fresh.gap);
+        assert!(fresh.changes.is_empty());
+        assert!(fresh.oldest_cursor.is_none());
+        assert!(!fresh.has_more);
+        assert_eq!(fresh.next_cursor.token(), "0");
+
+        let older = restarted.change_page(ChangeCursor::parse("2").unwrap(), 10);
+        assert!(older.gap, "cursor 2 missed commit 3 after the restart");
+        assert_eq!(older.next_cursor.token(), "2");
+
+        // The latest boundary is lossless: no commit follows it.
+        let latest = restarted.change_page(ChangeCursor::after_commit(3), 10);
+        assert!(!latest.gap);
+        assert!(latest.changes.is_empty());
+        assert_eq!(latest.next_cursor.token(), "3");
+
+        // A fresh graph with no commits has nothing to lose.
+        let empty = GraphStore::new(4, 16);
+        let page = empty.change_page(ChangeCursor::start(), 10);
+        assert!(!page.gap);
+        assert!(page.oldest_cursor.is_none());
     }
 }

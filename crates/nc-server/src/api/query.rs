@@ -5,6 +5,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use nc_core::graph::store::Direction;
+use nc_core::graph::ChangeCursor;
 use nc_core::metrics::store::{AggKind, Owner};
 use nc_core::model::EntityRef;
 use nc_core::query::{MetricPredicate, PathWeight, TimeContext};
@@ -133,6 +134,7 @@ pub async fn get_as_of(
     params(
         ("from" = String, Query, description = "Window start, inclusive", example = json!("2024-01-15T10:30:00Z")),
         ("to" = String, Query, description = "Window end, exclusive", example = json!("2024-01-15T10:45:00Z")),
+        ("tx" = Option<u64>, Query, description = "Transaction-time belief: versions, intervals, endpoint lifetimes and props as believed at commit N (default: latest)"),
         ("kind" = Option<String>, Query, description = "Comma-separated entity kinds"),
         ("rel" = Option<String>, Query, description = "Comma-separated relation types"),
         ("limit" = Option<usize>, Query, description = "Maximum result count")
@@ -155,14 +157,19 @@ pub async fn get_during(
     let kinds = split_list(&p.kind);
     let rels = split_list(&p.rel);
     let limit = st.limit(p.limit);
+    let tx = p.tx;
 
     let db = st.db.clone();
-    let g = tokio::task::spawn_blocking(move || db.query().during(from, to, &kinds, &rels, limit))
-        .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    let g = tokio::task::spawn_blocking(move || {
+        db.query()
+            .during_with_tx(from, to, tx, &kinds, &rels, limit)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(json!({
         "window": { "from": from, "to": to },
+        "tx": tx,
         "truncated": g.truncated,
         "node_count": g.nodes.len(),
         "edge_count": g.edges.len(),
@@ -180,6 +187,7 @@ pub async fn get_during(
     params(
         ("t1" = String, Query, description = "First valid-time instant", example = json!("2024-01-15T10:30:00Z")),
         ("t2" = String, Query, description = "Second valid-time instant", example = json!("2024-01-15T11:00:00Z")),
+        ("tx" = Option<u64>, Query, description = "Transaction-time belief applied to both snapshots and endpoint liveness (default: latest)"),
         ("kind" = Option<String>, Query, description = "Comma-separated entity kinds"),
         ("rel" = Option<String>, Query, description = "Comma-separated relation types")
     ),
@@ -197,15 +205,17 @@ pub async fn get_diff(
     let t2 = p.t2.resolve(now)?;
     let kinds = split_list(&p.kind);
     let rels = split_list(&p.rel);
+    let tx = p.tx;
 
     let db = st.db.clone();
-    let d = tokio::task::spawn_blocking(move || db.query().diff(t1, t2, &kinds, &rels))
+    let d = tokio::task::spawn_blocking(move || db.query().diff_with_tx(t1, t2, tx, &kinds, &rels))
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(json!({
         "t1": t1,
         "t2": t2,
+        "tx": tx,
         "summary": {
             "nodes_added": d.nodes_added,
             "nodes_removed": d.nodes_removed,
@@ -604,29 +614,36 @@ pub async fn get_relation_metrics(
     tag = "Graph",
     summary = "Read the incremental change feed",
     params(
-        ("since" = Option<u64>, Query, description = "Return changes with commit_seq greater than this value"),
-        ("limit" = Option<usize>, Query, description = "Maximum number of changes")
+        ("cursor" = Option<String>, Query, description = "Opaque feed cursor: '<commit_seq>' (after all events of that commit) or '<commit_seq>.<event_index>' (after one event); '0' starts at the oldest retained event"),
+        ("since" = Option<String>, Query, description = "Deprecated alias for cursor; a plain number means commit_seq > since"),
+        ("limit" = Option<usize>, Query, description = "Maximum number of changes in this page")
     ),
-    responses((status = 200, description = "Changes and next cursor", body = Value))
+    responses(
+        (status = 200, description = "Changes, next cursor, has_more/gap flags and oldest servable cursor", body = Value),
+        (status = 400, description = "Invalid cursor or conflicting cursor/since", body = Value)
+    )
 )]
 pub async fn get_changes(
     State(st): State<Arc<AppState>>,
     Query(p): Query<ChangeParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let since = p.since.unwrap_or(0);
+    let cursor = resolve_change_cursor(&p)?;
     let limit = st.limit(p.limit);
     let db = st.db.clone();
-    let changes = tokio::task::spawn_blocking(move || db.graph().changes_since(since, limit))
+    let page = tokio::task::spawn_blocking(move || db.graph().change_page(cursor, limit))
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))?;
 
-    let latest = changes.iter().map(|c| c.commit_seq).max().unwrap_or(since);
     Ok(Json(json!({
-        "since": since,
-        "next_since": latest,
-        "count": changes.len(),
-        "changes": changes.iter().map(|c| json!({
+        "cursor": page.cursor.token(),
+        "next_cursor": page.next_cursor.token(),
+        "count": page.changes.len(),
+        "has_more": page.has_more,
+        "gap": page.gap,
+        "oldest_cursor": page.oldest_cursor.map(|cursor| cursor.token()),
+        "changes": page.changes.iter().map(|c| json!({
             "commit_seq": c.commit_seq,
+            "event_index": c.event_index,
             "ingested_at": c.ingest_ts,
             "kind": match c.kind { nc_core::graph::ChangeKind::Entity => "entity", nc_core::graph::ChangeKind::Relation => "relation" },
             "id": c.id,
@@ -634,4 +651,25 @@ pub async fn get_changes(
             "absent": c.absent,
         })).collect::<Vec<_>>(),
     })))
+}
+
+/// Resolves the canonical cursor from `cursor` / legacy `since`.
+///
+/// A permissive legacy alias keeps old links working: `since=8` still means
+/// "after every event of commit 8". Supplying both with different positions is
+/// a client error rather than a silent precedence choice.
+fn resolve_change_cursor(p: &ChangeParams) -> Result<ChangeCursor, ApiError> {
+    let parse = |token: &str| {
+        ChangeCursor::parse(token).map_err(|err| ApiError::bad_request(err.to_string()))
+    };
+    let from_cursor = p.cursor.as_deref().map(parse).transpose()?;
+    let from_since = p.since.as_deref().map(parse).transpose()?;
+    match (from_cursor, from_since) {
+        (Some(cursor), Some(since)) if cursor != since => Err(ApiError::bad_request(
+            "cursor and since disagree; supply only cursor",
+        )),
+        (Some(cursor), _) => Ok(cursor),
+        (None, Some(since)) => Ok(since),
+        (None, None) => Ok(ChangeCursor::start()),
+    }
 }

@@ -16,9 +16,12 @@ TRAVERSE walk the graph *as it was*, optionally only across edges whose metrics 
 PATH     find a route between two containers under a time constraint
 ```
 
-Every answer is bitemporal: you can ask both *"what was true at time T"* (valid time) and
-*"what did we believe at commit N"* (transaction time), which is what makes late-arriving
-telemetry usable instead of merely tolerated.
+Topology is bitemporal: you can ask both *"what was true at time T"* (valid time) and *"what
+topology did we believe at commit N"* (transaction time) — AS OF, DURING, DIFF, history,
+TRAVERSE and PATH all accept `tx`, and DIFF applies one belief commit to both snapshots. Metric
+samples are **valid-time only**: they carry no commit sequence, ingestion is latest-wins, and
+`tx` filters topology only — metric overlays, predicates and weights always aggregate the
+samples currently stored in the requested valid-time window.
 
 ---
 
@@ -199,6 +202,12 @@ lifetimes, so late-written edges whose endpoints are dead throughout the window 
 Entity history lists positive-length resolved intervals and omits zero-length versions left by
 same-`valid_from` corrections; `AS OF`, `DURING` and history resolve to the corrected version.
 
+`GET /v1/changes` pages by an opaque cursor (`<commit_seq>` after a whole commit or
+`<commit_seq>.<event_index>` inside one) and reports `has_more`, `gap` and `oldest_cursor`. The
+feed is an in-memory ring of live commits that is not rebuilt from the WAL: if the ring overflowed
+or the process restarted, a cursor older than the retained events gets `gap: true` so clients know
+to resync from AS OF / history instead of treating the empty page as "no changes".
+
 ---
 
 ## Data model in one page
@@ -211,6 +220,8 @@ Series    (owner, metric name) ──► append-only points, sealed into immutab
 
 * **Valid time** = when the fact was true in the world.
 * **Transaction time** = the commit at which the engine recorded it.
+  It applies to entities and relations (topology). Metric samples carry valid time (`ts`) only;
+  they have no commit sequence and are latest-wins.
 * **Intervals are half-open** `[from, to)`; `null` means "still open".
 * **Deleting a vertex closes its edges in the same commit.** An edge is a channel between two
   live things; a dead container cannot keep receiving traffic. A restarted container under the

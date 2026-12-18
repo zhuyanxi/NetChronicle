@@ -1,7 +1,8 @@
 //! Query/API defect reproductions.
 //!
-//! The `#[ignore]` tests currently fail against v0.1.0 and track the remediation
-//! tasks named in their ignore reason. Run them with:
+//! Each test reproduces a defect tracked by a remediation task. NC-002–NC-011
+//! have all been fixed, so these tests are no longer `#[ignore]`d and run as
+//! part of the normal suite. To list any future ignored repros:
 //!
 //! ```text
 //! cargo test -p nc-server --test regressions -- --ignored
@@ -107,7 +108,6 @@ async fn path_metric_max_depth_returns_consistent_route() {
 }
 
 #[tokio::test]
-#[ignore = "blocked by NC-011: limit inside a commit drops sibling events from the change feed"]
 async fn changes_feed_pagination_does_not_drop_commit_siblings() {
     let harness = AppHarness::new();
     post_entities(
@@ -128,14 +128,25 @@ async fn changes_feed_pagination_does_not_drop_commit_siblings() {
         .iter()
         .map(|change| change["id"].as_u64().expect("change id"))
         .collect();
-    let mut cursor = first["next_since"].as_u64().expect("next_since");
+    assert_eq!(first["count"], 2, "{first}");
+    assert_eq!(first["has_more"], true, "one sibling remains: {first}");
+    assert_eq!(first["gap"], false, "{first}");
+    assert_eq!(first["oldest_cursor"], "0", "{first}");
+    assert_eq!(
+        first["next_cursor"], "1.1",
+        "cursor must point inside the cut commit: {first}"
+    );
+    let mut cursor = first["next_cursor"]
+        .as_str()
+        .expect("next_cursor")
+        .to_string();
 
     for _ in 0..4 {
         if ids.len() >= 3 {
             break;
         }
         let (status, page) = harness
-            .get(&format!("/v1/changes?since={cursor}&limit=2"))
+            .get(&format!("/v1/changes?cursor={cursor}&limit=2"))
             .await;
         assert_eq!(status, StatusCode::OK, "changes page failed: {page}");
         let changes = page["changes"].as_array().expect("changes array");
@@ -145,7 +156,11 @@ async fn changes_feed_pagination_does_not_drop_commit_siblings() {
         for change in changes {
             ids.push(change["id"].as_u64().expect("change id"));
         }
-        let next = page["next_since"].as_u64().expect("next_since");
+        assert_eq!(page["gap"], false, "no ring overflow in this test: {page}");
+        let next = page["next_cursor"]
+            .as_str()
+            .expect("next_cursor")
+            .to_string();
         if next == cursor {
             break;
         }
@@ -159,6 +174,18 @@ async fn changes_feed_pagination_does_not_drop_commit_siblings() {
         3,
         "pagination must return all three events from the same commit, got {ids:?}"
     );
+
+    // Following the cursor to the end yields the commit boundary and an empty
+    // final page whose next_cursor is stable (never another silently-dropped
+    // sibling).
+    let (status, tail) = harness
+        .get(&format!("/v1/changes?cursor={cursor}&limit=2"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{tail}");
+    assert_eq!(tail["count"], 0, "{tail}");
+    assert_eq!(tail["has_more"], false, "{tail}");
+    assert_eq!(tail["gap"], false, "{tail}");
+    assert_eq!(tail["next_cursor"], "1", "{tail}");
 }
 
 #[tokio::test]

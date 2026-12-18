@@ -218,6 +218,9 @@ pub struct AsOfResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DuringResponse {
     pub window: Window,
+    /// Transaction-time belief used for topology; null = latest belief.
+    #[serde(default)]
+    pub tx: Option<u64>,
     #[serde(default)]
     pub truncated: bool,
     #[serde(default)]
@@ -285,6 +288,9 @@ pub struct DiffEdge {
 pub struct DiffResponse {
     pub t1: i64,
     pub t2: i64,
+    /// Transaction-time belief applied to both snapshots; null = latest belief.
+    #[serde(default)]
+    pub tx: Option<u64>,
     pub summary: DiffSummary,
     #[serde(default)]
     pub nodes: Vec<DiffNode>,
@@ -556,6 +562,9 @@ pub struct ChartPoint {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Change {
     pub commit_seq: u64,
+    /// Zero-based position of this event inside its commit (apply order).
+    #[serde(default)]
+    pub event_index: u32,
     pub ingested_at: i64,
     pub kind: String,
     pub id: u64,
@@ -567,10 +576,23 @@ pub struct Change {
 /// `GET /v1/changes`
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChangesResponse {
-    pub since: u64,
-    pub next_since: u64,
+    /// Normalized cursor the page was requested from.
+    #[serde(default)]
+    pub cursor: String,
+    /// Cursor to pass to the next request; equals `cursor` for an empty page.
+    #[serde(default)]
+    pub next_cursor: String,
     #[serde(default)]
     pub count: usize,
+    /// True when more retained events follow this page.
+    #[serde(default)]
+    pub has_more: bool,
+    /// True when events after the requested cursor may have been dropped.
+    #[serde(default)]
+    pub gap: bool,
+    /// Earliest cursor that still returns a retained event; null when the ring is empty.
+    #[serde(default)]
+    pub oldest_cursor: Option<String>,
     #[serde(default)]
     pub changes: Vec<Change>,
 }

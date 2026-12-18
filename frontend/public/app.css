@@ -2857,6 +2857,17 @@
     stroke-linecap: round;
   }
 
+  /* Wide transparent hit target so clicking anywhere near the edge (or the
+     anchor's bounding-box centre) follows the link; the visible line stays
+     thin. The label itself is pointer-events: none. */
+  .graph-edge .edge-hit {
+    fill: none;
+    stroke: transparent;
+    stroke-width: 18;
+    stroke-linecap: round;
+    pointer-events: stroke;
+  }
+
   .graph-edge .edge-arrow {
     fill: var(--graph-edge);
   }

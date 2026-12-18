@@ -15,9 +15,9 @@ pub mod wal;
 pub use chain::{Version, VersionBody, VersionChain, VersionView, DEFAULT_ANCHOR_STRIDE};
 pub use snapshot::GraphSnapshot;
 pub use store::{
-    apply_op, ChangeEvent, ChangeKind, CommitLog, CommitResult, Direction, EntityEvent,
-    EntityRecord, EntitySnapshot, GraphInner, GraphOp, GraphStats, GraphStore, IdHighWater, IdKind,
-    NoHighWater, RelationEvent, RelationRecord, RelationSnapshot,
+    apply_op, ChangeCursor, ChangeEvent, ChangeKind, ChangePage, CommitLog, CommitResult,
+    Direction, EntityEvent, EntityRecord, EntitySnapshot, GraphInner, GraphOp, GraphStats,
+    GraphStore, IdHighWater, IdKind, NoHighWater, RelationEvent, RelationRecord, RelationSnapshot,
 };
 pub use wal::{WalRecord, WalWriter};
 

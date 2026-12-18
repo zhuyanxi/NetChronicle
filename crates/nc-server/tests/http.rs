@@ -505,6 +505,413 @@ async fn during_filters_edges_by_endpoint_liveness_and_window_boundaries() {
 }
 
 #[tokio::test]
+async fn during_and_diff_accept_tx_and_report_the_belief() {
+    let (_d, h) = harness();
+    // Commit 1: A/B live from 500, C appears at 1000 with phase=old.
+    let (s, entities) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "A", "valid_from": 500, "props": {} },
+            { "kind": "container", "key": "B", "valid_from": 500, "props": {} },
+            { "kind": "container", "key": "C", "valid_from": 1_000, "props": { "phase": "old" } }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{entities}");
+    let entity_ids: Vec<u64> = entities["entity_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_u64().unwrap())
+        .collect();
+    let c_id = entity_ids[2];
+    let b_id = entity_ids[1];
+    // Commit 2: A->B from 1000 with state=old.
+    let (s, relations) = post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"A"}, "dst": {"kind":"container","key":"B"},
+              "type": "calls", "valid_from": 1_000, "props": { "state": "old" } }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{relations}");
+    let rel_id = relations["relation_ids"][0].as_u64().unwrap();
+    // Commit 3: C changes at 2000.
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "C", "valid_from": 2_000, "props": { "phase": "new" } }
+        ])),
+    )
+    .await;
+    // Commit 4: A->B changes at 2000.
+    post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"A"}, "dst": {"kind":"container","key":"B"},
+              "type": "calls", "valid_from": 2_000, "props": { "state": "new" } }
+        ])),
+    )
+    .await;
+    // Commit 5: B disappears at 3000, closing A->B with it.
+    let (s, v) = post(
+        &h,
+        "/v1/entities",
+        entities_body(
+            json!([{ "kind": "container", "key": "B", "valid_from": 3_000, "op": "delete" }]),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(h.state.db.stats().commit_seq, 5);
+
+    let during = |tx: &str| format!("/v1/graph/during?from=2200&to=2600&tx={tx}");
+    // tx=1 (commit 1 only): nodes exist, the relation does not; tx is echoed.
+    let (s, v) = get(&h, &during("1")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tx"], 1, "{v}");
+    assert_eq!(v["node_count"], 3, "{v}");
+    assert_eq!(v["edge_count"], 0, "{v}");
+    let c = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == c_id)
+        .unwrap();
+    assert_eq!(c["props"]["phase"], "old", "{v}");
+    assert_eq!(c["valid_from"], 1_000);
+    assert!(c["valid_to"].is_null(), "{v}");
+
+    // tx=2 adds the relation, still with its pre-update props; C is old.
+    let (s, v) = get(&h, &during("2")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tx"], 2);
+    assert_eq!(v["node_count"], 3);
+    assert_eq!(v["edge_count"], 1, "{v}");
+    let edge = &v["edges"][0];
+    assert_eq!(edge["id"], rel_id);
+    assert_eq!(edge["props"]["state"], "old", "{v}");
+    assert_eq!(edge["valid_from"], 1_000);
+    assert!(edge["valid_to"].is_null(), "{v}");
+
+    // tx=3: C's 2000 update is visible, the relation update is not yet.
+    let (s, v) = get(&h, &during("3")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tx"], 3);
+    let c = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == c_id)
+        .unwrap();
+    assert_eq!(c["props"]["phase"], "new", "{v}");
+    assert_eq!(c["valid_from"], 2_000);
+    assert_eq!(v["edges"][0]["props"]["state"], "old", "{v}");
+
+    // tx=4: both 2000 updates are visible; the 3000 deletion is not.
+    let (s, v) = get(&h, &during("4")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tx"], 4);
+    assert_eq!(v["edge_count"], 1);
+    let edge = &v["edges"][0];
+    assert_eq!(edge["props"]["state"], "new", "{v}");
+    assert_eq!(edge["valid_from"], 2_000);
+    assert!(edge["valid_to"].is_null(), "{v}");
+    assert_eq!(v["node_count"], 3);
+
+    // tx=5 (latest): B's deletion bounds A->B's effective interval at 3000.
+    let (s, v) = get(&h, &during("5")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tx"], 5);
+    assert_eq!(v["node_count"], 3);
+    assert_eq!(v["edge_count"], 1);
+    assert_eq!(v["edges"][0]["valid_from"], 2_000);
+    assert_eq!(v["edges"][0]["valid_to"], 3_000, "{v}");
+    let b = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == b_id)
+        .unwrap();
+    assert_eq!(b["valid_from"], 500);
+    assert_eq!(b["valid_to"], 3_000, "{v}");
+
+    // tx=0 is before the first commit: nothing existed in that belief.
+    let (s, v) = get(&h, &during("0")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["node_count"], 0);
+    assert_eq!(v["edge_count"], 0);
+    // Latest (no tx) agrees with tx=5 and reports tx: null.
+    let (s, latest) = get(&h, "/v1/graph/during?from=2200&to=2600").await;
+    assert_eq!(s, StatusCode::OK, "{latest}");
+    assert!(latest["tx"].is_null());
+    assert_eq!(latest["edge_count"], 1);
+    assert_eq!(latest["edges"][0]["valid_to"], 3_000);
+
+    let diff = |tx: &str| format!("/v1/graph/diff?t1=1500&t2=3500&tx={tx}");
+    // tx=1 / tx=2 hide the 2000 updates and the 3000 deletion: no changes.
+    for tx in ["1", "2"] {
+        let (s, v) = get(&h, &diff(tx)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["tx"], tx.parse::<u64>().unwrap(), "{v}");
+        let summary = &v["summary"];
+        assert_eq!(summary["nodes_added"], 0, "tx {tx}: {v}");
+        assert_eq!(summary["nodes_removed"], 0, "tx {tx}: {v}");
+        assert_eq!(summary["nodes_changed"], 0, "tx {tx}: {v}");
+        assert_eq!(summary["edges_added"], 0, "tx {tx}: {v}");
+        assert_eq!(summary["edges_removed"], 0, "tx {tx}: {v}");
+        assert_eq!(summary["edges_changed"], 0, "tx {tx}: {v}");
+    }
+    // tx=3 sees C's update only (the relation update is commit 4).
+    let (s, v) = get(&h, &diff("3")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tx"], 3);
+    assert_eq!(v["summary"]["nodes_changed"], 1, "{v}");
+    assert_eq!(v["summary"]["edges_changed"], 0, "{v}");
+    assert_eq!(v["summary"]["nodes_removed"], 0, "{v}");
+    // tx=4 sees both 2000 updates, still not the deletion.
+    let (s, v) = get(&h, &diff("4")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tx"], 4);
+    assert_eq!(v["summary"]["nodes_changed"], 1, "{v}");
+    assert_eq!(v["summary"]["edges_changed"], 1, "{v}");
+    assert_eq!(v["summary"]["nodes_removed"], 0, "{v}");
+    assert_eq!(v["summary"]["edges_removed"], 0, "{v}");
+    // tx=5: B removed and A->B removed at t2; C still changed.
+    let (s, v) = get(&h, &diff("5")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tx"], 5);
+    assert_eq!(v["summary"]["nodes_removed"], 1, "{v}");
+    assert_eq!(v["summary"]["nodes_changed"], 1, "{v}");
+    assert_eq!(v["summary"]["edges_removed"], 1, "{v}");
+    assert_eq!(v["summary"]["edges_changed"], 0, "{v}");
+    let removed_node = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == b_id)
+        .expect("B reported removed");
+    assert_eq!(removed_node["present_before"], true);
+    assert_eq!(removed_node["present_after"], false);
+    let removed_edge = v["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == rel_id)
+        .expect("A->B reported removed");
+    assert_eq!(removed_edge["present_before"], true);
+    assert_eq!(removed_edge["present_after"], false);
+
+    // Latest (no tx) agrees with tx=5 and reports tx: null.
+    let (s, latest) = get(&h, "/v1/graph/diff?t1=1500&t2=3500").await;
+    assert_eq!(s, StatusCode::OK, "{latest}");
+    assert!(latest["tx"].is_null());
+    assert_eq!(latest["summary"]["nodes_removed"], 1);
+    assert_eq!(latest["summary"]["edges_removed"], 1);
+}
+
+#[tokio::test]
+async fn tx_filters_topology_but_metric_values_stay_latest_wins() {
+    let (_d, h) = harness();
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "A", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "B", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    let (s, relations) = post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"A"}, "dst": {"kind":"container","key":"B"},
+              "type": "calls", "valid_from": 1_000, "props": { "state": "old" } }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{relations}");
+    let rel_id = relations["relation_ids"][0].as_u64().unwrap();
+
+    // Sample 1 is ingested while commit 2 is the latest belief.
+    let (s, v) = post(
+        &h,
+        "/v1/metrics",
+        json!({ "samples": [
+            { "src": {"kind":"container","key":"A"}, "dst": {"kind":"container","key":"B"},
+              "type": "calls", "ts": 1_000, "metrics": { "rps": 10.0 } }
+        ]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        h.state.db.stats().commit_seq,
+        2,
+        "metrics do not create a commit"
+    );
+
+    // Commit 3 updates the relation props at valid time 2000. Metrics still do
+    // not advance commit_seq.
+    post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"A"}, "dst": {"kind":"container","key":"B"},
+              "type": "calls", "valid_from": 2_000, "props": { "state": "new" } }
+        ])),
+    )
+    .await;
+    let (s, v) = post(
+        &h,
+        "/v1/metrics",
+        json!({ "samples": [
+            { "src": {"kind":"container","key":"A"}, "dst": {"kind":"container","key":"B"},
+              "type": "calls", "ts": 1_500, "metrics": { "rps": 100.0 } }
+        ]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        h.state.db.stats().commit_seq,
+        3,
+        "post-commit-3 sample must not advance topology to commit 4"
+    );
+
+    // AS OF at 2500 under the old belief (tx=2): topology and props are the
+    // old version, but the metric overlay aggregates ALL currently stored
+    // samples in [1000, 3000), including the one ingested after commit 3.
+    let (s, tx2) = get(
+        &h,
+        "/v1/graph/as-of?t=2500&tx=2&metrics=true&from=1000&to=3000",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{tx2}");
+    assert_eq!(tx2["tx"], 2);
+    assert_eq!(tx2["edge_count"], 1, "{tx2}");
+    let edge = &tx2["edges"][0];
+    assert_eq!(edge["id"], rel_id);
+    assert_eq!(edge["props"]["state"], "old", "{tx2}");
+    assert_eq!(edge["valid_from"], 1_000);
+    assert!(edge["valid_to"].is_null(), "{tx2}");
+    assert_eq!(
+        edge["metrics"]["rps.avg"].as_f64(),
+        Some(55.0),
+        "tx=2 overlay must still include sample 100.0@1500 ingested after commit 3: {tx2}"
+    );
+    assert_eq!(edge["metrics"]["rps.max"].as_f64(), Some(100.0));
+
+    // The same instant under tx=3 resolves the new relation version; the
+    // metric overlay is identical because metrics have no transaction time.
+    let (s, tx3) = get(
+        &h,
+        "/v1/graph/as-of?t=2500&tx=3&metrics=true&from=1000&to=3000",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{tx3}");
+    assert_eq!(tx3["tx"], 3);
+    let edge3 = &tx3["edges"][0];
+    assert_eq!(edge3["props"]["state"], "new", "{tx3}");
+    assert_eq!(edge3["valid_from"], 2_000);
+    assert_eq!(edge3["metrics"]["rps.avg"].as_f64(), Some(55.0), "{tx3}");
+    assert_eq!(
+        tx2["edges"][0]["metrics"], tx3["edges"][0]["metrics"],
+        "tx changes topology but never the metric aggregate"
+    );
+
+    // tx=1 predates the relation commit: topology has no edge to overlay.
+    let (s, tx1) = get(
+        &h,
+        "/v1/graph/as-of?t=2500&tx=1&metrics=true&from=1000&to=3000",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{tx1}");
+    assert_eq!(tx1["node_count"], 2, "{tx1}");
+    assert_eq!(tx1["edge_count"], 0, "{tx1}");
+
+    // The metrics endpoint has no transaction-time parameter and always
+    // returns the latest-wins series/summary for the requested valid window.
+    let (s, raw) = get(
+        &h,
+        &format!("/v1/relations/{rel_id}/metrics?name=rps&from=1000&to=3000"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{raw}");
+    assert_eq!(raw["summary"]["count"], 2);
+    assert_eq!(raw["summary"]["avg"].as_f64(), Some(55.0));
+    assert!(raw.get("tx").is_none(), "metrics response has no tx field");
+
+    // TRAVERSE with tx=2 uses the old topology (edge exists) and the latest
+    // metric samples (avg 55 >= 50 passes). tx=1 cannot cross the edge; tx=3
+    // sees the new relation version and the same metric samples.
+    let walk_body = |tx: u64| {
+        json!({
+            "start": [{ "kind": "container", "key": "A" }],
+            "at": 2_500,
+            "window": { "from": 1_000, "to": 3_000 },
+            "tx": tx,
+            "max_depth": 2,
+            "metric": { "name": "rps", "agg": "avg", "op": ">=", "value": 50.0 }
+        })
+    };
+    let (s, walk2) = post(&h, "/v1/query/traverse", walk_body(2)).await;
+    assert_eq!(s, StatusCode::OK, "{walk2}");
+    assert_eq!(walk2["tx"], 2);
+    assert_eq!(walk2["nodes"].as_array().unwrap().len(), 2, "{walk2}");
+    assert_eq!(walk2["edges"], json!([rel_id]), "{walk2}");
+    let (s, walk1) = post(&h, "/v1/query/traverse", walk_body(1)).await;
+    assert_eq!(s, StatusCode::OK, "{walk1}");
+    assert_eq!(walk1["tx"], 1);
+    assert_eq!(
+        walk1["nodes"].as_array().unwrap().len(),
+        1,
+        "tx=1 cannot see the commit-2 relation: {walk1}"
+    );
+    assert!(walk1["edges"].as_array().unwrap().is_empty(), "{walk1}");
+    let (s, walk3) = post(&h, "/v1/query/traverse", walk_body(3)).await;
+    assert_eq!(s, StatusCode::OK, "{walk3}");
+    assert_eq!(walk3["tx"], 3);
+    assert_eq!(walk3["nodes"].as_array().unwrap().len(), 2, "{walk3}");
+    assert_eq!(walk3["edges"], json!([rel_id]), "{walk3}");
+
+    // PATH with metric weighting and tx=2: old topology, latest-wins metric
+    // cost (55.0, not the pre-commit-3 average of 10.0). tx=1 has no route.
+    let path_body = |tx: u64| {
+        json!({
+            "src": { "kind": "container", "key": "A" },
+            "dst": { "kind": "container", "key": "B" },
+            "at": 2_500,
+            "window": { "from": 1_000, "to": 3_000 },
+            "tx": tx,
+            "max_depth": 2,
+            "weight": "metric",
+            "metric": "rps",
+            "agg": "avg"
+        })
+    };
+    let (s, path2) = post(&h, "/v1/query/path", path_body(2)).await;
+    assert_eq!(s, StatusCode::OK, "{path2}");
+    assert_eq!(path2["tx"], 2);
+    assert_eq!(path2["found"], true, "{path2}");
+    assert_eq!(path2["hops"], 1);
+    assert_eq!(path2["cost"].as_f64(), Some(55.0), "{path2}");
+    assert_eq!(path2["edges"], json!([rel_id]));
+    let (s, path1) = post(&h, "/v1/query/path", path_body(1)).await;
+    assert_eq!(s, StatusCode::OK, "{path1}");
+    assert_eq!(path1["tx"], 1);
+    assert_eq!(path1["found"], false, "{path1}");
+    let (s, path3) = post(&h, "/v1/query/path", path_body(3)).await;
+    assert_eq!(s, StatusCode::OK, "{path3}");
+    assert_eq!(path3["found"], true);
+    assert_eq!(path3["cost"].as_f64(), Some(55.0), "{path3}");
+}
+
+#[tokio::test]
 async fn metrics_point_and_columnar_forms() {
     let (_d, h) = harness();
     post(
@@ -949,10 +1356,186 @@ async fn history_and_change_feed() {
     let (s, v) = get(&h, "/v1/changes?since=0").await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["count"], 2);
-    assert_eq!(v["next_since"], 2);
+    assert_eq!(v["cursor"], "0");
+    assert_eq!(v["next_cursor"], "2");
+    assert_eq!(v["has_more"], false);
+    assert_eq!(v["gap"], false);
+    assert_eq!(v["oldest_cursor"], "0");
+    assert_eq!(v["changes"][0]["event_index"], 0);
+    assert_eq!(v["changes"][1]["event_index"], 0);
 
     let (_, v) = get(&h, "/v1/changes?since=1").await;
     assert_eq!(v["count"], 1);
+    assert_eq!(v["cursor"], "1");
+    assert_eq!(v["next_cursor"], "2");
+    assert_eq!(v["gap"], false);
+    assert_eq!(v["changes"][0]["commit_seq"], 2);
+}
+
+#[tokio::test]
+async fn change_feed_paginates_within_commit_and_reports_ring_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().join("data"),
+        workers: false,
+        change_ring: 2,
+        ..ServerConfig::default()
+    };
+    let state = AppState::open(cfg).unwrap();
+    let h = Harness {
+        app: router(state.clone()),
+        state,
+    };
+    // Commit 1 has two entity events; commit 2 has one. Ring capacity 2 drops
+    // commit 1's first event, leaving (1,1) and (2,0) retained.
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "c", "key": "a", "valid_from": 1_000, "props": {} },
+            { "kind": "c", "key": "b", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "c", "key": "d", "valid_from": 2_000, "props": {} }
+        ])),
+    )
+    .await;
+
+    let (s, v) = get(&h, "/v1/changes").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["cursor"], "0");
+    assert_eq!(v["next_cursor"], "2");
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["has_more"], false, "{v}");
+    assert_eq!(v["gap"], true, "starting at 0 lost (1,0): {v}");
+    assert_eq!(v["oldest_cursor"], "1.0", "{v}");
+    assert_eq!(
+        v["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| (
+                change["commit_seq"].as_u64().unwrap(),
+                change["event_index"].as_u64().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(1, 1), (2, 0)]
+    );
+
+    // Restarting at the oldest servable cursor is gap-free.
+    let (s, v) = get(&h, "/v1/changes?cursor=1.0").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["cursor"], "1.0");
+    assert_eq!(v["next_cursor"], "2");
+    assert_eq!(v["gap"], false, "{v}");
+    assert_eq!(v["oldest_cursor"], "1.0");
+    assert_eq!(v["count"], 2);
+
+    // A page cut inside commit 1 keeps the intra-commit position until the
+    // final event of that commit is consumed, then normalizes to "1".
+    let (s, v) = get(&h, "/v1/changes?cursor=0&limit=1").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["changes"][0]["commit_seq"], 1);
+    assert_eq!(v["changes"][0]["event_index"], 1);
+    assert_eq!(v["has_more"], true, "{v}");
+    assert_eq!(v["gap"], true, "{v}");
+    assert_eq!(v["oldest_cursor"], "1.0");
+    assert_eq!(
+        v["next_cursor"], "1",
+        "retained event (1,1) ends its commit"
+    );
+    let (s, v) = get(&h, "/v1/changes?cursor=1&limit=1").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["gap"], false);
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["changes"][0]["commit_seq"], 2);
+    assert_eq!(v["next_cursor"], "2");
+    assert_eq!(v["has_more"], false);
+
+    // Legacy `since=<commit>` means "after every event of that commit".
+    let (s, v) = get(&h, "/v1/changes?since=1").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["cursor"], "1");
+    assert_eq!(v["gap"], false);
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["changes"][0]["commit_seq"], 2);
+
+    // Malformed or conflicting cursors are explicit 400s.
+    let (s, v) = get(&h, "/v1/changes?cursor=bogus").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["code"], "invalid_argument");
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("invalid cursor"));
+    let (s, v) = get(&h, "/v1/changes?cursor=").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("must not be empty"));
+    let (s, v) = get(&h, "/v1/changes?cursor=1&since=2").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("disagree"));
+}
+
+#[tokio::test]
+async fn change_feed_reports_gap_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cfg = ServerConfig {
+        data_dir: data_dir.clone(),
+        workers: false,
+        ..ServerConfig::default()
+    };
+    let state = AppState::open(cfg.clone()).unwrap();
+    let h = Harness {
+        app: router(state.clone()),
+        state,
+    };
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "c", "key": "a", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    let (s, before) = get(&h, "/v1/changes?cursor=0").await;
+    assert_eq!(s, StatusCode::OK, "{before}");
+    assert_eq!(before["count"], 1);
+    assert_eq!(before["gap"], false);
+    assert_eq!(before["next_cursor"], "1");
+    drop(h);
+
+    // Reopening replays durable state (commit_seq persists) while the change
+    // ring restarts empty.
+    let state = AppState::open(cfg).unwrap();
+    let h = Harness {
+        app: router(state.clone()),
+        state,
+    };
+    let (s, after) = get(&h, "/v1/changes?cursor=0").await;
+    assert_eq!(s, StatusCode::OK, "{after}");
+    assert_eq!(after["count"], 0);
+    assert_eq!(after["gap"], true, "events from commit 1 are gone: {after}");
+    assert!(after["oldest_cursor"].is_null());
+    assert_eq!(after["next_cursor"], "0");
+
+    let (s, at_latest) = get(&h, "/v1/changes?cursor=1").await;
+    assert_eq!(s, StatusCode::OK, "{at_latest}");
+    assert_eq!(at_latest["count"], 0);
+    assert_eq!(
+        at_latest["gap"], false,
+        "latest boundary lost nothing: {at_latest}"
+    );
+    assert_eq!(at_latest["next_cursor"], "1");
 }
 
 #[tokio::test]

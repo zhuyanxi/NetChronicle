@@ -332,6 +332,8 @@ test.describe("relation metrics", () => {
     await expect(page.locator("main")).toContainText("215");
     await expect(page.locator("main")).toContainText("p99");
     await expect(page.locator("main")).toContainText("310");
+    await expect(page.locator("main")).toContainText("Time boundary");
+    await expect(page.locator("main")).toContainText("no tx parameter");
 
     // Server-rendered SVG chart with accessible name/description.
     const svg = page.locator("svg.chart-svg");

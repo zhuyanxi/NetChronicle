@@ -300,7 +300,11 @@ impl Database {
                 crate::graph::store::apply_op(
                     &mut inner,
                     op,
-                    config.change_ring,
+                    // The change feed is an in-memory ring for live commits;
+                    // WAL replay restores graph state, not the feed. A client
+                    // reconnecting after a restart gets `gap: true` for any
+                    // cursor before the latest commit boundary.
+                    0,
                     config.anchor_stride,
                 )?;
             }
@@ -784,16 +788,12 @@ impl Database {
         Ok(())
     }
 
-    /// Replays ops directly (used by tests and by the change-feed replay tool).
+    /// Replays ops directly without publishing change-feed events, matching
+    /// startup WAL replay (used by tests and recovery tooling).
     pub fn apply_ops(&self, ops: &[GraphOp]) -> NcResult<()> {
         self.graph.write(|g| {
             for op in ops {
-                crate::graph::store::apply_op(
-                    g,
-                    op,
-                    self.config.change_ring,
-                    self.config.anchor_stride,
-                )?;
+                crate::graph::store::apply_op(g, op, 0, self.config.anchor_stride)?;
             }
             Ok::<(), NcError>(())
         })?;

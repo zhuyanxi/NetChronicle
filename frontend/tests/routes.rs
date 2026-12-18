@@ -75,6 +75,8 @@ async fn home_renders_shell_stats_and_demo_shortcuts() {
             // Jobs + changes preview.
             "metrics.flush",
             "Recent changes",
+            "next_cursor: 2.0",
+            "more available",
             // Theme + assets.
             "data-theme-menu=\"true\"",
             "/_topcoat/assets/",
@@ -391,6 +393,34 @@ async fn graph_during_and_diff_views_render_scenario_results() {
         .expect("during request");
     assert_eq!(during_request.query("from"), Some("2024-01-15T10:30:00Z"));
     assert_eq!(during_request.query("to"), Some("2024-01-15T10:40:00Z"));
+    assert_eq!(
+        during_request.query("tx"),
+        None,
+        "no tx means latest belief"
+    );
+
+    // DURING carries an optional belief tx through the request and echoes it.
+    let during_tx = app
+        .get("/graph?mode=during&from=2024-01-15T10%3A30%3A00Z&to=2024-01-15T10%3A40%3A00Z&tx=1")
+        .await;
+    assert_eq!(during_tx.status, StatusCode::OK);
+    body_needles(
+        &during_tx.body,
+        &[
+            "tx 1",
+            "resolved at belief tx 1",
+            "&amp;tx=1",
+            "name=\"tx\"",
+        ],
+    );
+    let during_tx_request = app
+        .backend
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|request| request.path == "/v1/graph/during")
+        .expect("during tx request");
+    assert_eq!(during_tx_request.query("tx"), Some("1"));
 
     let diff = app
         .get("/graph?mode=diff&t1=2024-01-15T10%3A32%3A30Z&t2=2024-01-15T10%3A38%3A30Z")
@@ -424,6 +454,58 @@ async fn graph_during_and_diff_views_render_scenario_results() {
         .filter(|request| request.path == "/v1/graph/as-of")
         .collect();
     assert_eq!(as_of_requests.len(), 2, "diff fetches t1 and t2 snapshots");
+    for request in &as_of_requests {
+        assert_eq!(request.query("tx"), None, "no tx means latest belief");
+    }
+
+    // DIFF with tx sends it to /v1/graph/diff and both AS OF snapshots, and
+    // shows the belief commit in the summary.
+    let diff_tx = app
+        .get("/graph?mode=diff&t1=2024-01-15T10%3A32%3A30Z&t2=2024-01-15T10%3A38%3A30Z&tx=1")
+        .await;
+    assert_eq!(diff_tx.status, StatusCode::OK);
+    body_needles(&diff_tx.body, &["tx 1", "&amp;tx=1", "name=\"tx\""]);
+    let tx_diff_request = app
+        .backend
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|request| request.path == "/v1/graph/diff")
+        .expect("diff tx request");
+    assert_eq!(tx_diff_request.query("tx"), Some("1"));
+    let tx_snapshots: Vec<_> = app
+        .backend
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/graph/as-of" && request.query("tx") == Some("1"))
+        .collect();
+    assert_eq!(
+        tx_snapshots.len(),
+        2,
+        "DIFF must pass the same tx to its before and after AS OF snapshots"
+    );
+
+    // AS OF continues to show its belief commit and the metric overlay copy
+    // explains that tx filters topology only.
+    let as_of_tx = app
+        .get("/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&tx=1")
+        .await;
+    assert_eq!(as_of_tx.status, StatusCode::OK);
+    body_needles(
+        &as_of_tx.body,
+        &[
+            "tx 1",
+            "metric overlay still uses latest stored samples (valid time only), not tx",
+        ],
+    );
+    let as_of_tx_request = app
+        .backend
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|request| request.path == "/v1/graph/as-of")
+        .expect("as-of tx request");
+    assert_eq!(as_of_tx_request.query("tx"), Some("1"));
 }
 
 #[tokio::test]
@@ -444,6 +526,18 @@ async fn graph_validation_errors_return_400_without_calling_the_backend() {
     let bad_tx = app.get("/graph?mode=as-of&tx=abc").await;
     assert_eq!(bad_tx.status, StatusCode::BAD_REQUEST);
     assert!(bad_tx.contains("tx must be a non-negative whole number"));
+
+    let bad_tx_during = app
+        .get("/graph?mode=during&from=2024-01-15T10%3A30%3A00Z&to=2024-01-15T10%3A40%3A00Z&tx=abc")
+        .await;
+    assert_eq!(bad_tx_during.status, StatusCode::BAD_REQUEST);
+    assert!(bad_tx_during.contains("tx must be a non-negative whole number"));
+
+    let bad_tx_diff = app
+        .get("/graph?mode=diff&t1=2024-01-15T10%3A32%3A30Z&t2=2024-01-15T10%3A38%3A30Z&tx=abc")
+        .await;
+    assert_eq!(bad_tx_diff.status, StatusCode::BAD_REQUEST);
+    assert!(bad_tx_diff.contains("tx must be a non-negative whole number"));
 
     assert!(
         app.backend
@@ -533,6 +627,7 @@ async fn fixture_sanity_check_matches_the_canonical_scenario() {
     assert_eq!(stats["metrics"]["series"], 21);
     assert_eq!(stats["metrics"]["points_ingested_since_start"], 372);
     let diff: serde_json::Value = serde_json::from_str(fixture("diff-k5-k17")).unwrap();
+    assert!(diff["tx"].is_null());
     assert_eq!(diff["summary"]["nodes_changed"], 2);
     assert_eq!(diff["summary"]["edges_added"], 1);
     assert_eq!(diff["summary"]["edges_removed"], 2);
@@ -554,6 +649,7 @@ async fn fixture_sanity_check_matches_the_canonical_scenario() {
     // DURING and history fixtures only contain positive-length resolved
     // intervals; zero-length same-vt_from predecessors are omitted.
     let during: serde_json::Value = serde_json::from_str(fixture("during-k0-k20")).unwrap();
+    assert!(during["tx"].is_null());
     assert_eq!(during["node_count"], 5);
     assert_eq!(during["edge_count"], 7);
     for row in during["nodes"]

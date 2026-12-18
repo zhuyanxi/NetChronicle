@@ -88,13 +88,13 @@ const ENDPOINTS: [Endpoint; 17] = [
     Endpoint {
         method: "GET",
         path: "/v1/graph/during",
-        purpose: "Elements present at any point in a window",
+        purpose: "Elements present at any point in a window, optional belief tx",
         shortcut: Some(("/graph?mode=during", "Graph DURING")),
     },
     Endpoint {
         method: "GET",
         path: "/v1/graph/diff",
-        purpose: "Structural and property diff between two instants",
+        purpose: "Structural and property diff between two instants at one belief tx",
         shortcut: Some(("/graph?mode=diff", "Graph DIFF")),
     },
     Endpoint {
@@ -288,6 +288,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                         } else {
                                             <span class="badge badge-neutral">"false"</span>
                                         }
+                                        <span class="subtle xsmall">" topology: valid + transaction time; metrics: valid-time only"</span>
                                     </dd>
                                     <dt>"Interval semantics"</dt>
                                     <dd class="mono">(capabilities.interval_semantics.as_str())</dd>
@@ -403,9 +404,9 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         <div class="card-head">
                             <div class="card-head-text">
                                 <h2 class="card-title" id="api-design-notes-title">"Design notes and known caveats"</h2>
-                                <p class="card-desc">"Operational semantics and known caveats, including the NC-011 mitigation."</p>
+                                <p class="card-desc">"Operational semantics and contract notes for the console's backend calls."</p>
                             </div>
-                            <span class="badge badge-warn">"NC-011"</span>
+                            <span class="badge badge-neutral">"Contract notes"</span>
                         </div>
                         <div class="card-body">
                             <dl class="kv">
@@ -417,16 +418,16 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 <dd>"Only one netchronicle serve process may own a data directory; a second instance fails on data.lock with the owner PID. With workers enabled, manual runs are queued and polled; with --no-workers, POST /v1/jobs/{name}/run executes synchronously and returns the terminal status, while periodic jobs do not fire. Graceful shutdown stops claiming new runs and drains in-flight jobs before the final flush/checkpoint."</dd>
                                 <dt>"Metrics overlay"</dt>
                                 <dd>"metrics=true on GET /v1/graph/as-of is silently ignored unless both from and to are supplied; overlay keys are limited to .avg, .max and .p99. Use GET /v1/relations/{id}/metrics for raw or stepped series and the full summary."</dd>
-                                <dt>"Change feed"</dt>
-                                <dd>"GET /v1/changes reads an in-memory ring that resets on backend restart and excludes metric ingestion. Reconcile next_since with health.commit_seq; an empty ring while commit_seq > 0 means resync from AS OF and entity history."</dd>
+                                <dt>"Change feed cursor and gaps"</dt>
+                                <dd>"GET /v1/changes walks an in-memory ring of live commits (metrics ingestion is not included). Pass the opaque cursor from next_cursor — commit_seq after a whole commit, or commit_seq.event_index inside one — with limit; has_more marks another page. gap=true plus oldest_cursor means events after your cursor may have been dropped by ring overflow or a backend restart (the ring is not rebuilt from WAL): resume from oldest_cursor when present, or resync via AS OF/history and continue from health.commit_seq."</dd>
                                 <dt>"Writes and metrics"</dt>
                                 <dd>"Entity and relation writes are not idempotent (retries append versions) and upserts replace the whole props map; props must be flat scalars. Metric ACK means buffered, not durable until metrics.flush or graceful shutdown; unknown relation identities are skipped and counted in skipped_unknown_relations."</dd>
                                 <dt>"Metric windows"</dt>
                                 <dd>"POST /v1/query/path with weight=metric and POST /v1/query/traverse with a metric predicate require a non-empty window (from < to); missing windows are rejected with 400 rather than falling back to hop weighting. Metric PATH treats missing samples or an absent series as cost 1.0 and clamps negative aggregates to 0.0, and always reports hops == edges.length with nodes.length == hops + 1. In TRAVERSE, edges without samples never pass the predicate."</dd>
+                                <dt>"Topology tx and metric time"</dt>
+                                <dd>"AS OF, DURING, DIFF, history, TRAVERSE and PATH accept tx to select the topology belief commit; DIFF applies the same tx to both t1 and t2 snapshots and endpoint-liveness checks. Metric samples carry valid time (ts) only and are latest-wins — they have no commit_seq or transaction time. tx filters which nodes and edges exist, but metric overlays (as_of?metrics=true), TRAVERSE predicates and PATH weights always aggregate every sample currently stored in the requested window, regardless of tx; /v1/relations/{id}/metrics has no tx parameter."</dd>
                                 <dt>"DURING and history"</dt>
-                                <dd>"DURING returns each element's earliest positive-length interval overlapping [from, to), not clipped to the window. For relations the reported interval is the effective existence interval: the relation version intersected with both endpoint lifetimes, so edges whose endpoints are dead throughout the window are omitted. History lists positive-length resolved intervals with explicit absence markers; zero-length versions from same-valid_from corrections are omitted, so AS OF, DURING and history agree on the latest committed correction. Use AS OF at the window end for end-state queries."</dd>
-                                <dt>"NC-011"</dt>
-                                <dd>"When limit cuts inside a commit, changes pagination can drop commit siblings at page boundaries. Use a large limit (up to 100000) and/or resync from AS OF and history; the changes page warns when count == limit and offers a 100000-limit retry."</dd>
+                                <dd>"DURING returns each element's earliest positive-length interval overlapping [from, to), not clipped to the window, resolved at the chosen tx (versions, effective intervals, endpoint lifetimes and props). For relations the reported interval is the effective existence interval: the relation version intersected with both endpoint lifetimes, so edges whose endpoints are dead throughout the window are omitted. DIFF applies one tx to both snapshots. History lists positive-length resolved intervals with explicit absence markers; zero-length versions from same-valid_from corrections are omitted, so AS OF, DURING and history agree on the latest committed correction at the same tx. Use AS OF at the window end for end-state queries."</dd>
                                 <dt>"Retention (retention.gc)"</dt>
                                 <dd>"With the default 7-day retention, retention.gc deletes old metric segments; fixed-date 2024 demo fixtures lose their series. Run the backend with NC_RETENTION_DAYS=0 for demo or fixture data, and avoid manually running retention.gc against it."</dd>
                             </dl>
