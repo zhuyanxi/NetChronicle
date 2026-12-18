@@ -53,7 +53,7 @@ async fn home_renders_shell_stats_and_demo_shortcuts() {
             "<span class=\"stat-label\">Entities</span>",
             "<span class=\"stat-label\">Relations</span>",
             "<span class=\"stat-label\">Metric series</span>",
-            "18 anchors · 90.0% full snapshots",
+            "14 anchors · 70.0% full snapshots · 4 absent markers",
             "1 segments · 0 buffered points",
             "372",
             // Health.

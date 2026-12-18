@@ -256,10 +256,12 @@ pub fn run(cfg: ServerConfig, windows: usize) -> anyhow::Result<()> {
 
     let stats = db.stats();
     println!(
-        "storage: {} versions ({} anchors = {:.0}% full snapshots), {} series, {} segments, {} points ingested",
+        "storage: {} versions ({} anchors = {:.0}% full snapshots, {} delta versions, {} absent markers), {} series, {} segments, {} points ingested",
         stats.versions,
         stats.anchors,
         100.0 * stats.anchors as f64 / stats.versions.max(1) as f64,
+        stats.delta_versions,
+        stats.absent_markers,
         stats.series,
         stats.segments,
         stats.total_points

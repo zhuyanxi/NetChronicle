@@ -134,6 +134,7 @@ def main():
         "Operations overview", "Demo timeline shortcuts", "Before the failure",
         "While api-7d9 is gone", "After restart and failover", "Metric series",
         "Engine ok", "metrics.flush",
+        "14 anchors · 70.0% full snapshots · 4 absent markers",
     ])
     page_check(base, "/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&metrics=1&mfrom=2024-01-15T10%3A30%3A00Z&mto=2024-01-15T10%3A40%3A00Z", [
         "Graph explorer", "AS OF 2024-01-15 10:32:30 UTC", "5 nodes · 6 edges",
@@ -231,6 +232,7 @@ def main():
         "Endpoint reference", "17 endpoints", "Single writer", "Metric windows",
         "DURING and history", "Change feed cursor and gaps", "Topology tx and metric time",
         "no tx parameter", "Query pagination and ordering", "Errors and validation",
+        "Job endpoints", "Docs endpoints", "typed component schemas", "ErrorEnvelope",
     ], name="GET /api")
 
     # Unified JSON error envelopes across extractor rejections and validation.

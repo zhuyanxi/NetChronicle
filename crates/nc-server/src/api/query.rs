@@ -17,6 +17,10 @@ use crate::api::dto::{
 };
 use crate::api::error::ApiError;
 use crate::api::extract::{ApiJson, ApiPath, ApiQuery};
+use crate::api::schema::{
+    AsOfResponse, ChangesResponse, DiffResponse, DuringResponse, ErrorEnvelope, HistoryResponse,
+    PathResponse, RelationMetricsResponse, TraverseResponse,
+};
 use crate::state::AppState;
 
 fn direction(name: &Option<String>) -> Result<Direction, ApiError> {
@@ -164,7 +168,13 @@ fn render_edge(e: &nc_core::query::EdgeRow) -> Value {
         ("from" = Option<String>, Query, description = "Metric window start (required when metrics=true)"),
         ("to" = Option<String>, Query, description = "Metric window end (required when metrics=true; from < to)")
     ),
-    responses((status = 200, description = "Graph snapshot", body = Value))
+    responses(
+        (status = 200, description = "Graph snapshot with deterministic pagination metadata", body = AsOfResponse),
+        (status = 400, description = "Invalid timestamp, window, cursor or limit", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (corrupt segment, snapshot or IO failure)", body = ErrorEnvelope)
+    )
 )]
 pub async fn get_as_of(
     State(st): State<Arc<AppState>>,
@@ -255,8 +265,11 @@ pub async fn get_as_of(
         ("offset" = Option<usize>, Query, description = "Numeric alias for cursor")
     ),
     responses(
-        (status = 200, description = "Graph elements that overlap the window", body = Value),
-        (status = 400, description = "Invalid time window", body = Value)
+        (status = 200, description = "Graph elements that overlap the window, with pagination metadata", body = DuringResponse),
+        (status = 400, description = "Invalid time window, cursor or limit", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (corrupt segment, snapshot or IO failure)", body = ErrorEnvelope)
     )
 )]
 pub async fn get_during(
@@ -316,8 +329,11 @@ pub async fn get_during(
         ("offset" = Option<usize>, Query, description = "Numeric alias for cursor")
     ),
     responses(
-        (status = 200, description = "Structural and property differences", body = Value),
-        (status = 400, description = "Invalid or identical instants", body = Value)
+        (status = 200, description = "Structural and property differences with summary and pagination metadata", body = DiffResponse),
+        (status = 400, description = "Invalid or identical instants, cursor or limit", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (corrupt segment, snapshot or IO failure)", body = ErrorEnvelope)
     )
 )]
 pub async fn get_diff(
@@ -462,15 +478,21 @@ fn resolve_one(
     summary = "Traverse the graph as it existed at a given time",
     description = "Breadth-first traversal supports direction, hop limits, relation filters and optional metric predicates. A metric predicate requires a non-empty window.",
     request_body(
-        content = Value,
+        content = TraverseRequest,
         content_type = "application/json",
         description = "Traversal start points and temporal/query options",
         example = json!({"start":[{"kind":"container","key":"docker://api-7d9"}],"at":"2024-01-15T10:35:00Z","window":{"from":"2024-01-15T10:30:00Z","to":"2024-01-15T10:40:00Z"},"max_depth":3,"direction":"out","rel_types":["calls"],"metric":{"name":"rps","agg":"avg","op":">=","value":100},"limit":1000})
     ),
     responses(
-        (status = 200, description = "Traversal result with paths and examined edges", body = Value),
-        (status = 400, description = "Invalid traversal options", body = Value),
-        (status = 404, description = "Start entity not found", body = Value)
+        (status = 200, description = "Traversal result with visited nodes, via edges, start_count and pagination metadata", body = TraverseResponse),
+        (status = 400, description = "Invalid traversal options, cursor, window or enum value", body = ErrorEnvelope),
+        (status = 404, description = "Start entity not found or not present at the requested at/tx", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 413, description = "Request body exceeds max_body_bytes", body = ErrorEnvelope),
+        (status = 415, description = "Content-Type is not application/json", body = ErrorEnvelope),
+        (status = 422, description = "Syntactically valid JSON body with a wrong shape, wrong field types or a missing required field", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (corrupt segment, snapshot or IO failure)", body = ErrorEnvelope)
     )
 )]
 pub async fn post_traverse(
@@ -592,15 +614,21 @@ pub async fn post_traverse(
     summary = "Find a least-cost path between two entities",
     description = "Path weight can be hop count or an aggregate of a relation metric over a non-empty window; max_depth bounds the number of hops. Metric weight treats missing telemetry as cost 1.0 and clamps negative aggregates to 0.0.",
     request_body(
-        content = Value,
+        content = PathRequest,
         content_type = "application/json",
         description = "Source, destination and path options",
         example = json!({"src":{"kind":"container","key":"docker://api-7d9"},"dst":{"kind":"container","key":"docker://db-1"},"at":"2024-01-15T10:35:00Z","window":{"from":"2024-01-15T10:30:00Z","to":"2024-01-15T10:40:00Z"},"max_depth":8,"direction":"out","rel_types":["calls"],"weight":"metric","metric":"latency_p99","agg":"avg"})
     ),
     responses(
-        (status = 200, description = "Cheapest path or found=false", body = Value),
-        (status = 400, description = "Invalid path options", body = Value),
-        (status = 404, description = "Source or destination entity not found", body = Value)
+        (status = 200, description = "Cheapest path or found=false", body = PathResponse),
+        (status = 400, description = "Invalid path options, cursor, window or enum value", body = ErrorEnvelope),
+        (status = 404, description = "Source or destination entity not found or not present at the requested at/tx", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 413, description = "Request body exceeds max_body_bytes", body = ErrorEnvelope),
+        (status = 415, description = "Content-Type is not application/json", body = ErrorEnvelope),
+        (status = 422, description = "Syntactically valid JSON body with a wrong shape, wrong field types or a missing required field", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (corrupt segment, snapshot or IO failure)", body = ErrorEnvelope)
     )
 )]
 pub async fn post_path(
@@ -696,16 +724,19 @@ pub async fn post_path(
         ("kind" = String, Path, description = "Entity kind"),
         ("key" = String, Path, description = "Entity business key"),
         ("from" = Option<String>, Query, description = "History window start"),
-        ("to" = Option<String>, Query, description = "History window end"),
+        ("to" = Option<String>, Query, description = "History window end (default: now)"),
         ("tx" = Option<u64>, Query, description = "Transaction-time belief"),
         ("limit" = Option<usize>, Query, description = "Page size over resolved versions (clamped to 1..=100000)"),
         ("cursor" = Option<String>, Query, description = "Opaque page cursor (non-negative integer offset; default 0)"),
         ("offset" = Option<usize>, Query, description = "Numeric alias for cursor")
     ),
     responses(
-        (status = 200, description = "Resolved entity versions", body = Value),
-        (status = 400, description = "Invalid window or cursor", body = Value),
-        (status = 404, description = "Entity not found", body = Value)
+        (status = 200, description = "Resolved entity versions and the effective window", body = HistoryResponse),
+        (status = 400, description = "Invalid window, cursor or limit", body = ErrorEnvelope),
+        (status = 404, description = "Entity not found", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (corrupt segment, snapshot or IO failure)", body = ErrorEnvelope)
     )
 )]
 pub async fn get_entity_history(
@@ -715,7 +746,10 @@ pub async fn get_entity_history(
 ) -> Result<Json<Value>, ApiError> {
     let now = st.now_micros();
     let from = crate::api::dto::resolve_opt(&p.from, now - 3_600_000_000)?;
-    let to = crate::api::dto::resolve_opt(&p.to, now + 1)?;
+    // The default window is exactly [now - 1h, now]. `now + 1` used to make a
+    // version starting at `now` visible, but it echoed a future timestamp and
+    // contradicted the documented default.
+    let to = crate::api::dto::resolve_opt(&p.to, now)?;
     if from >= to {
         return Err(ApiError::bad_request("window must be non-empty: from < to"));
     }
@@ -776,20 +810,23 @@ pub async fn get_entity_history(
 /// GET /v1/relations/{id}/metrics
 #[utoipa::path(
     get,
-    path = "/v1/relations/{rel_id}/metrics",
+    path = "/v1/relations/{id}/metrics",
     tag = "Graph",
     summary = "Read and aggregate a relation metric series",
     params(
-        ("rel_id" = u64, Path, description = "Dense relation id"),
+        ("id" = u64, Path, description = "Dense relation id"),
         ("name" = String, Query, description = "Metric name", example = json!("rps")),
         ("from" = String, Query, description = "Window start", example = json!("2024-01-15T10:30:00Z")),
         ("to" = String, Query, description = "Window end", example = json!("2024-01-15T11:00:00Z")),
         ("step" = Option<i64>, Query, description = "Bucket width in microseconds; omit for raw points")
     ),
     responses(
-        (status = 200, description = "Metric summary and points or downsampled buckets", body = Value),
-        (status = 400, description = "Invalid metric window", body = Value),
-        (status = 404, description = "Metric series not found", body = Value)
+        (status = 200, description = "Metric summary and points or downsampled buckets", body = RelationMetricsResponse),
+        (status = 400, description = "Invalid metric window, step or name", body = ErrorEnvelope),
+        (status = 404, description = "Relation or metric series not found", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (corrupt segment, snapshot or IO failure)", body = ErrorEnvelope)
     )
 )]
 pub async fn get_relation_metrics(
@@ -866,8 +903,11 @@ pub async fn get_relation_metrics(
         ("limit" = Option<usize>, Query, description = "Maximum number of changes in this page")
     ),
     responses(
-        (status = 200, description = "Changes, next cursor, has_more/gap flags and oldest servable cursor", body = Value),
-        (status = 400, description = "Invalid cursor or conflicting cursor/since", body = Value)
+        (status = 200, description = "Changes, next cursor, has_more/gap flags and oldest servable cursor", body = ChangesResponse),
+        (status = 400, description = "Invalid cursor or conflicting cursor/since", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (corrupt segment, snapshot or IO failure)", body = ErrorEnvelope)
     )
 )]
 pub async fn get_changes(

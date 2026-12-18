@@ -4,7 +4,9 @@ Base URL: `http://127.0.0.1:8080`. All bodies are JSON, all responses are JSON.
 
 Interactive API documentation is available at `http://127.0.0.1:8080/swagger` after the server
 starts. Swagger UI's **Try it out** actions call this same server; the OpenAPI document is served
-at `/api-doc/openapi.json`.
+at `/api-doc/openapi.json`. It is an OpenAPI 3.1.0 document describing all 17 JSON operations
+reported by `GET /v1/capabilities`, with typed component schemas for the core requests, responses
+and the shared `ErrorEnvelope` (required fields, enums, pagination metadata and error statuses).
 
 ## Conventions
 
@@ -94,6 +96,37 @@ is more dangerous than an error.
   types are 400 `invalid_argument`. Invalid enum/parameter values are 400.
 * `limit` is clamped to `1..=100000` (0 becomes 1; larger becomes 100000). Clients should send
   a value in range; the UI validates before calling.
+
+### OpenAPI document
+
+`GET /api-doc/openapi.json` returns an OpenAPI 3.1.0 document for all 17 JSON operations
+(`GET /v1/capabilities` is the machine-readable inventory of the same set). Request bodies are
+`$ref`s to typed schemas — `EntitiesRequest`, `RelationsRequest`, `MetricsRequest`,
+`TraverseRequest` and `PathRequest` — and every `200` response references a concrete response
+schema such as `AsOfResponse`, `DuringResponse`, `DiffResponse`, `TraverseResponse`,
+`PathResponse`, `HistoryResponse`, `RelationMetricsResponse`, `ChangesResponse`, `StatsResponse`,
+`CapabilitiesResponse`, `HealthResponse`, `JobsResponse`, `JobDetailResponse`, `JobRunResponse`,
+`EntitiesResponse`, `RelationsResponse` or `MetricsResponse`.
+
+The schemas carry real field names, required arrays (for example
+`EntitiesRequest.required == ["entities"]`, `PathRequest.required == ["src", "dst"]` and
+`MetricFilterDto.required == ["name", "value"]`), nullable markers and descriptions. Wire enums
+are named components:
+`Direction` (`out`/`in`/`both`), `Aggregation` (`avg`/`sum`/`max`/`min`/`count`/`p99`),
+`CompareOp` (`>`/`>=`/`<`/`<=`), `PathWeight` (`hops`/`metric`), `EntityOp`
+(`upsert`/`delete`), `Resolution` (`raw`/`step`) and `ChangeKind` (`entity`/`relation`). The
+documented long spellings (`outgoing`, `incoming`, `either`, `mean`, `gt`/`gte`/`lt`/`lte`,
+`hop`, `put`/`create`) remain accepted aliases in the request parsers. Request timestamps use
+`TimeSpec`, a `oneOf` of integer microseconds and string (numeric text, RFC 3339, date only or
+`"now"`).
+
+Every non-2xx response on every operation references the single `ErrorEnvelope` schema —
+`{"error": {"code": "...", "message": "..."}}` with `error`, `code` and `message` required — and
+documents the statuses it can return: 400 invalid input, 404 where a resource can be missing, 405
+method not allowed, 413/415/422 on JSON write bodies, 500 internal and 503 storage unavailable.
+`/v1/relations/{id}/metrics` uses the same `{id}` path parameter name as this reference; `id` is
+the dense relation id. Swagger UI at `/swagger/` is served from this same document with **Try it
+out** enabled.
 
 ---
 
@@ -579,6 +612,10 @@ Positive-length resolved version intervals for one vertex.
 | `cursor` | opaque list cursor (non-negative version offset; default `"0"`) |
 | `offset` | numeric alias for `cursor`; both together must agree |
 
+Omitting both bounds uses exactly `[now - 1h, now)` (server clock): `window.to` is the request's
+`now`, never `now + 1`, so a version that starts exactly at `to` is not in the default page.
+Explicit `from`/`to` values are echoed unchanged.
+
 ```json
 {
   "kind": "pod", "key": "p",
@@ -613,6 +650,8 @@ Semantics:
   history at latest belief agree on the corrected version for a same-`valid_from` correction.
 
 ### `GET /v1/relations/{id}/metrics`
+
+`id` is the dense relation id shown in edge rows and `relation_id` responses.
 
 | query param | meaning |
 |-------------|---------|
@@ -764,25 +803,88 @@ later file damage requires a restart to be detected and reconciled.
 
 ### `GET /v1/stats`
 
+The graph block below is the measured result of the canonical seed
+(`frontend/scripts/seed-canonical.py --verify`) against a fresh data directory with
+`NC_RETENTION_DAYS=0`: 20 versions are stored as 14 full snapshots, 2 patches and 4 disappearance
+markers. Metric buffering and the WAL byte count depend on when workers flush/checkpoint, so
+`buffered_points`, `segments`, `segment_bytes` and `wal_bytes` are runtime values rather than
+canonical constants; this snapshot was taken before the first metrics flush.
+
 ```json
 {
-  "graph": { "entities": 5, "relations": 5, "versions": 40, "anchors": 7,
-             "anchor_ratio": 0.175, "commit_seq": 26, "interned_symbols": 3,
-             "wal_bytes": 8192 },
-  "metrics": { "series": 15, "segments": 1, "buffered_points": 0,
-               "points_ingested_since_start": 300, "segment_bytes": 4210 },
-  "watermarks": { "entities": 4097, "relations": 4097 },
+  "graph": { "entities": 5, "relations": 7, "versions": 20, "anchors": 14,
+             "full_snapshots": 14, "delta_versions": 2, "absent_markers": 4,
+             "anchor_ratio": 0.7, "commit_seq": 8, "interned_symbols": 5,
+             "wal_bytes": 1890 },
+  "metrics": { "series": 21, "segments": 0, "buffered_points": 372,
+               "points_ingested_since_start": 372, "segment_bytes": 0 },
+  "watermarks": { "entities": 6, "relations": 8 },
   "config": { "anchor_stride": 8, "compress_metrics": true, "change_ring": 65536 }
 }
 ```
 
-`anchor_ratio` is the fraction of versions stored as full snapshots; lower is better for long
-chains and irrelevant for short ones.
+`anchors` counts **only** `VersionBody::Anchor` versions (true full property snapshots).
+Disappearance markers (`VersionBody::Absent`) are anchor boundaries for reconstruction but are
+**not** full snapshots, so they are counted separately in `absent_markers` and are excluded from
+both `anchors` and `anchor_ratio`. `full_snapshots` is an explicit alias of `anchors` (the two
+are always equal); `delta_versions` is the `VersionBody::Patch` count. The three body kinds
+partition the version total:
+
+* `anchors == full_snapshots`
+* `anchors + delta_versions + absent_markers == versions`
+* `anchor_ratio = round(anchors / versions, 3)` (0 when `versions == 0`).
+
+For the canonical seed above: 14 full snapshots out of 20 versions gives
+`anchor_ratio: 0.7`, with 2 delta versions and 4 absence markers. A lower `anchor_ratio` is
+better for long chains and irrelevant for short ones. Snapshot/reopen preserves the counts
+because they are derived from the persisted version bodies.
 
 ### `GET /v1/capabilities`
 
-Machine readable description of the surface: supported queries, endpoints, time unit and
-interval semantics. Also the socket smoke test (`curl .../v1/capabilities`).
+Machine readable description of the surface: supported queries, endpoint groups, documentation
+resources, time unit and interval semantics. Also the socket smoke test
+(`curl .../v1/capabilities`).
+
+```json
+{
+  "engine": "netchronicle",
+  "version": "0.1.0",
+  "time_unit": "microseconds_since_epoch",
+  "bitemporal": true,
+  "interval_semantics": "half_open",
+  "queries": ["as_of", "during", "diff", "traverse", "path"],
+  "write_endpoints": [
+    "POST /v1/entities", "POST /v1/relations", "POST /v1/metrics"
+  ],
+  "read_endpoints": [
+    "GET /v1/graph/as-of", "GET /v1/graph/during", "GET /v1/graph/diff",
+    "POST /v1/query/traverse", "POST /v1/query/path",
+    "GET /v1/entities/{kind}/{key}/history",
+    "GET /v1/relations/{id}/metrics", "GET /v1/changes",
+    "GET /v1/stats", "GET /v1/health",
+    "GET /v1/jobs", "GET /v1/jobs/{name}"
+  ],
+  "job_endpoints": [
+    "GET /v1/jobs", "GET /v1/jobs/{name}", "POST /v1/jobs/{name}/run"
+  ],
+  "docs_endpoints": [
+    "GET /v1/capabilities", "GET /api-doc/openapi.json", "GET /swagger/"
+  ],
+  "notes": [
+    "edges are addressed by (src, dst, type) and never by a client id",
+    "deleting a vertex closes its incident edges in the same commit",
+    "metric samples for unknown relations are counted, not silently dropped",
+    "write_endpoints, read_endpoints and job_endpoints enumerate all JSON API operations; docs_endpoints lists the OpenAPI and Swagger resources"
+  ]
+}
+```
+
+`write_endpoints`, `read_endpoints` and `job_endpoints` enumerate every JSON API operation except
+`GET /v1/capabilities` itself, which is the 17th JSON operation and is listed in
+`docs_endpoints` alongside the OpenAPI document and Swagger UI. Together the four lists cover all
+17 operations. `GET /v1/jobs` and `GET /v1/jobs/{name}` appear in both `read_endpoints` and
+`job_endpoints`; `POST /v1/jobs/{name}/run` is only in `job_endpoints`. Old fields and their
+values are unchanged: the job and docs lists are additive.
 
 ### `GET /v1/jobs` · `GET /v1/jobs/{name}` · `POST /v1/jobs/{name}/run`
 

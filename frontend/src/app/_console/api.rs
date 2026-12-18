@@ -203,6 +203,16 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         .iter()
                         .map(|raw| split_endpoint(raw))
                         .collect();
+                    let job_endpoints: Vec<(String, String)> = capabilities
+                        .job_endpoints
+                        .iter()
+                        .map(|raw| split_endpoint(raw))
+                        .collect();
+                    let docs_endpoints: Vec<(String, String)> = capabilities
+                        .docs_endpoints
+                        .iter()
+                        .map(|raw| split_endpoint(raw))
+                        .collect();
 
                     <div class="split-even">
                         <section class="card" aria-labelledby="api-connection-title">
@@ -269,7 +279,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <div class="card-head">
                                 <div class="card-head-text">
                                     <h2 class="card-title" id="api-capabilities-title">"Capabilities"</h2>
-                                    <p class="card-desc">"Static description from GET /v1/capabilities. Its read list omits jobs and docs endpoints that still exist."</p>
+                                    <p class="card-desc">"Static description from GET /v1/capabilities: write, read, job and docs endpoint groups around the 17 JSON operations."</p>
                                 </div>
                                 <span class="badge badge-info">"GET /v1/capabilities"</span>
                             </div>
@@ -338,6 +348,40 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                             </ul>
                                         }
                                     </dd>
+                                    <dt>"Job endpoints"</dt>
+                                    <dd>
+                                        if job_endpoints.is_empty() {
+                                            <span class="subtle xsmall">"none reported"</span>
+                                        } else {
+                                            <ul class="endpoint-list">
+                                                for (method, path) in &job_endpoints {
+                                                    <li class="endpoint">
+                                                        if !method.is_empty() {
+                                                            <span class=(method_badge_class(method.as_str()))>(method.as_str())</span>
+                                                        }
+                                                        <span class="endpoint-path">(path.as_str())</span>
+                                                    </li>
+                                                }
+                                            </ul>
+                                        }
+                                    </dd>
+                                    <dt>"Docs endpoints"</dt>
+                                    <dd>
+                                        if docs_endpoints.is_empty() {
+                                            <span class="subtle xsmall">"none reported"</span>
+                                        } else {
+                                            <ul class="endpoint-list">
+                                                for (method, path) in &docs_endpoints {
+                                                    <li class="endpoint">
+                                                        if !method.is_empty() {
+                                                            <span class=(method_badge_class(method.as_str()))>(method.as_str())</span>
+                                                        }
+                                                        <span class="endpoint-path">(path.as_str())</span>
+                                                    </li>
+                                                }
+                                            </ul>
+                                        }
+                                    </dd>
                                     <dt>"Notes"</dt>
                                     <dd>
                                         if capabilities.notes.is_empty() {
@@ -395,7 +439,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 </table>
                             </div>
                             <p class="form-note">
-                                "All 17 JSON endpoints are unauthenticated and send no CORS headers; the browser calls only this console, which proxies each request server-side. OpenAPI 3.1 lacks component schemas, so Swagger's Try it out is the fastest request/response reference."
+                                "All 17 JSON endpoints are unauthenticated and send no CORS headers; the browser calls only this console, which proxies each request server-side. The OpenAPI 3.1 document now carries typed component schemas for the core requests, responses and the shared ErrorEnvelope (required fields, enums, pagination and error statuses), so Swagger Try it out and /api-doc/openapi.json are usable as the request/response reference."
                             </p>
                         </div>
                     </section>

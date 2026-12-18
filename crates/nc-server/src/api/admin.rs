@@ -8,6 +8,10 @@ use serde_json::{json, Value};
 
 use crate::api::error::ApiError;
 use crate::api::extract::ApiPath;
+use crate::api::schema::{
+    CapabilitiesResponse, ErrorEnvelope, HealthResponse, JobDetailResponse, JobRunResponse,
+    JobsResponse, StatsResponse,
+};
 use crate::state::AppState;
 
 /// GET /v1/health
@@ -16,7 +20,12 @@ use crate::state::AppState;
     path = "/v1/health",
     tag = "Operations",
     summary = "Health check",
-    responses((status = 200, description = "Service, metadata and metric reconciliation health", body = Value))
+    responses(
+        (status = 200, description = "Service, metadata and metric reconciliation health", body = HealthResponse),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (metadata or metric store failure)", body = ErrorEnvelope)
+    )
 )]
 pub async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
     let integrity = st.meta.integrity_ok();
@@ -62,7 +71,12 @@ pub async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
     path = "/v1/stats",
     tag = "Operations",
     summary = "Engine statistics",
-    responses((status = 200, description = "Graph, metric and storage counters", body = Value))
+    responses(
+        (status = 200, description = "Graph, metric and storage counters; anchors counts only true full snapshots", body = StatsResponse),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (metadata or metric store failure)", body = ErrorEnvelope)
+    )
 )]
 pub async fn stats(State(st): State<Arc<AppState>>) -> Json<Value> {
     let s = st.db.stats();
@@ -77,6 +91,9 @@ pub async fn stats(State(st): State<Arc<AppState>>) -> Json<Value> {
             "relations": s.relations,
             "versions": s.versions,
             "anchors": s.anchors,
+            "full_snapshots": s.full_snapshots,
+            "delta_versions": s.delta_versions,
+            "absent_markers": s.absent_markers,
             "anchor_ratio": (anchor_ratio * 1000.0).round() / 1000.0,
             "commit_seq": s.commit_seq,
             "interned_symbols": s.graph_symbols,
@@ -104,7 +121,10 @@ pub async fn stats(State(st): State<Arc<AppState>>) -> Json<Value> {
     path = "/v1/capabilities",
     tag = "Operations",
     summary = "Supported API capabilities",
-    responses((status = 200, description = "Supported queries, endpoints and time semantics", body = Value))
+    responses(
+        (status = 200, description = "Supported queries, endpoint groups, documentation resources and time semantics", body = CapabilitiesResponse),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope)
+    )
 )]
 pub async fn capabilities() -> Json<Value> {
     Json(json!({
@@ -129,12 +149,25 @@ pub async fn capabilities() -> Json<Value> {
             "GET /v1/relations/{id}/metrics",
             "GET /v1/changes",
             "GET /v1/stats",
-            "GET /v1/health"
+            "GET /v1/health",
+            "GET /v1/jobs",
+            "GET /v1/jobs/{name}"
+        ],
+        "job_endpoints": [
+            "GET /v1/jobs",
+            "GET /v1/jobs/{name}",
+            "POST /v1/jobs/{name}/run"
+        ],
+        "docs_endpoints": [
+            "GET /v1/capabilities",
+            "GET /api-doc/openapi.json",
+            "GET /swagger/"
         ],
         "notes": [
             "edges are addressed by (src, dst, type) and never by a client id",
             "deleting a vertex closes its incident edges in the same commit",
-            "metric samples for unknown relations are counted, not silently dropped"
+            "metric samples for unknown relations are counted, not silently dropped",
+            "write_endpoints, read_endpoints and job_endpoints enumerate all JSON API operations; docs_endpoints lists the OpenAPI and Swagger resources"
         ]
     }))
 }
@@ -146,8 +179,10 @@ pub async fn capabilities() -> Json<Value> {
     tag = "Operations",
     summary = "List background jobs",
     responses(
-        (status = 200, description = "Registered jobs and recent runs", body = Value),
-        (status = 500, description = "Metadata store error", body = Value)
+        (status = 200, description = "Registered jobs and recent runs", body = JobsResponse),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Metadata store unavailable", body = ErrorEnvelope)
     )
 )]
 pub async fn list_jobs(State(st): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
@@ -188,9 +223,12 @@ pub async fn list_jobs(State(st): State<Arc<AppState>>) -> Result<Json<Value>, A
     summary = "Run a job manually",
     params(("name" = String, Path, description = "Registered job name")),
     responses(
-        (status = 200, description = "Job queued (workers enabled) or completed synchronously (workers disabled)", body = Value),
-        (status = 404, description = "Job is not registered", body = Value),
-        (status = 503, description = "Manual run could not be claimed or its lease was lost", body = Value)
+        (status = 200, description = "Job queued (workers enabled) or completed synchronously (workers disabled)", body = JobRunResponse),
+        (status = 400, description = "Invalid path parameter", body = ErrorEnvelope),
+        (status = 404, description = "Job is not registered", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Manual run could not be claimed, its lease was lost, or metadata is unavailable", body = ErrorEnvelope)
     )
 )]
 pub async fn run_job(
@@ -280,8 +318,12 @@ async fn run_manual_sync(
     summary = "Get job details and run history",
     params(("name" = String, Path, description = "Registered job name")),
     responses(
-        (status = 200, description = "Job definition and recent runs", body = Value),
-        (status = 404, description = "Job is not registered", body = Value)
+        (status = 200, description = "Job definition and recent runs", body = JobDetailResponse),
+        (status = 400, description = "Invalid path parameter", body = ErrorEnvelope),
+        (status = 404, description = "Job is not registered", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Metadata store unavailable", body = ErrorEnvelope)
     )
 )]
 pub async fn get_job(

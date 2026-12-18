@@ -27,6 +27,7 @@ use crate::api::dto::{
 };
 use crate::api::error::ApiError;
 use crate::api::extract::ApiJson;
+use crate::api::schema::{EntitiesResponse, ErrorEnvelope, MetricsResponse, RelationsResponse};
 use crate::state::AppState;
 
 fn props_of(props: &Option<BTreeMap<String, nc_core::PropValue>>) -> Option<Props> {
@@ -112,14 +113,20 @@ fn to_relation_event(dto: &RelationEventDto, now: i64) -> Result<RelationEvent, 
     summary = "Write entity versions",
     description = "Batch entity mutations under one commit sequence. Entity identity is (kind, key).",
     request_body(
-        content = Value,
+        content = EntitiesRequest,
         content_type = "application/json",
         description = "Entity events to upsert or delete",
         example = json!({"entities":[{"kind":"container","key":"docker://api-7d9","valid_from":"2024-01-15T10:30:00Z","props":{"namespace":"prod","image":"registry/api:1.4.2"},"op":"upsert"}]})
     ),
     responses(
-        (status = 200, description = "Batch committed", body = Value),
-        (status = 400, description = "Invalid entity event", body = Value)
+        (status = 200, description = "Batch committed; entities, versions and commit sequence", body = EntitiesResponse),
+        (status = 400, description = "Invalid entity event, timestamp or enum value", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 413, description = "Request body exceeds max_body_bytes", body = ErrorEnvelope),
+        (status = 415, description = "Content-Type is not application/json", body = ErrorEnvelope),
+        (status = 422, description = "Syntactically valid JSON body with a wrong shape, wrong field types or a missing required field", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (WAL append or snapshot failure)", body = ErrorEnvelope)
     )
 )]
 pub async fn post_entities(
@@ -156,15 +163,21 @@ pub async fn post_entities(
     summary = "Write relation versions",
     description = "Batch relation mutations. Each relation is identified by (src, dst, type).",
     request_body(
-        content = Value,
+        content = RelationsRequest,
         content_type = "application/json",
         description = "Relation events to upsert or delete",
         example = json!({"relations":[{"src":{"kind":"container","key":"docker://api-7d9"},"dst":{"kind":"container","key":"docker://db-1"},"type":"calls","valid_from":"2024-01-15T10:30:00Z","props":{"protocol":"TCP"},"auto_create_entities":true}]})
     ),
     responses(
-        (status = 200, description = "Batch committed", body = Value),
-        (status = 400, description = "Invalid relation event", body = Value),
-        (status = 404, description = "Endpoint entity not found", body = Value)
+        (status = 200, description = "Batch committed; relations, versions and commit sequence", body = RelationsResponse),
+        (status = 400, description = "Invalid relation event, timestamp or enum value", body = ErrorEnvelope),
+        (status = 404, description = "Endpoint entity not found and auto_create_entities=false", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 413, description = "Request body exceeds max_body_bytes", body = ErrorEnvelope),
+        (status = 415, description = "Content-Type is not application/json", body = ErrorEnvelope),
+        (status = 422, description = "Syntactically valid JSON body with a wrong shape, wrong field types or a missing required field", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (WAL append or snapshot failure)", body = ErrorEnvelope)
     )
 )]
 pub async fn post_relations(
@@ -205,14 +218,20 @@ pub async fn post_relations(
     summary = "Append relation metric samples",
     description = "Accepts point samples and columnar series. Values are numeric; unknown relations are reported in the response.",
     request_body(
-        content = Value,
+        content = MetricsRequest,
         content_type = "application/json",
         description = "Point-form samples and/or columnar series",
         example = json!({"series":[{"src":{"kind":"container","key":"docker://api-7d9"},"dst":{"kind":"container","key":"docker://db-1"},"type":"calls","start":"2024-01-15T10:30:00Z","step_us":30000000,"metrics":{"rps":[120.5,118.2,131.0],"latency_p99":[8.2,7.9,9.4],"error_count":[0,0,1]}}]})
     ),
     responses(
-        (status = 200, description = "Samples accepted; unknown relations are counted", body = Value),
-        (status = 400, description = "Invalid metric request", body = Value)
+        (status = 200, description = "Samples accepted; unknown relations are counted", body = MetricsResponse),
+        (status = 400, description = "Invalid metric request, timestamp or empty samples/series", body = ErrorEnvelope),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 413, description = "Request body exceeds max_body_bytes", body = ErrorEnvelope),
+        (status = 415, description = "Content-Type is not application/json", body = ErrorEnvelope),
+        (status = 422, description = "Syntactically valid JSON body with a wrong shape, wrong field types or a missing required field", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope),
+        (status = 503, description = "Storage unavailable (metric segment or catalog failure)", body = ErrorEnvelope)
     )
 )]
 pub async fn post_metrics(

@@ -23,7 +23,7 @@ testable with HTTP.
 | **Change feed** | `/changes` | Cursor pagination (`commit_seq[.event_index]`, `next_cursor`, `has_more`), `gap`/`oldest_cursor` resync state, follow-mode URL state, snapshot/metrics links | `GET /v1/changes`, `GET /v1/health` |
 | **Write studio** | `/write` | JSON batch editors for entities, relations and metrics; error-preserving drafts; seed the canonical demo scenario | `POST /v1/entities`, `/v1/relations`, `/v1/metrics`, plus the seed batches |
 | **Jobs & workers** | `/jobs` | Four scheduled jobs; manual **Run now** queues + polls with workers, or executes synchronously with `--no-workers`; run history | `GET /v1/jobs`, `GET /v1/jobs/{name}`, `POST /v1/jobs/{name}/run`, `GET /v1/health` |
-| **API reference** | `/api` | Capabilities, all 17 JSON endpoints with console shortcuts, Swagger/OpenAPI links, design notes and known caveats | `GET /v1/capabilities`, `GET /v1/health` |
+| **API reference** | `/api` | Complete capabilities groups (write/read/job/docs), all 17 JSON endpoints with console shortcuts, typed OpenAPI/ErrorEnvelope schema description, Swagger links, design notes and known caveats | `GET /v1/capabilities`, `GET /v1/health` |
 
 A branded 404 renders inside the shell for unknown routes, and every page degrades to a designed
 error panel (with `Retry`) when the backend is unreachable or returns an error — the HTTP status is
@@ -234,6 +234,19 @@ The audit found live defects and traps; the console handles them explicitly inst
   present) is the earliest servable resume point. `/changes` shows the gap alert with
   resume/resync links; legacy `since=<commit_seq>` request links remain accepted. Entity links open
   AS OF at `valid_from` because the feed has no key lookup.
+* **Anchor accounting** — `/v1/stats` reports true Anchor versions in `anchors` /
+  `full_snapshots`; incremental `delta_versions` and explicit disappearance `absent_markers` are
+  separate counters, so `anchors + delta_versions + absent_markers == versions`. The overview
+  renders `N anchors · X% full snapshots · N absent markers` from those counters instead of
+  calling absence markers full snapshots. The canonical 20-version fixture has 14 anchors
+  (70.0%), 2 delta versions and 4 absent markers.
+* **OpenAPI schemas and capabilities** — `/api` shows the full capabilities surface: write,
+  read, job and docs endpoint groups. The job endpoints also appear in `job_endpoints`, and
+  `docs_endpoints` lists the OpenAPI/Swagger/self resources; together the groups cover all 17
+  JSON operations. The `/api-doc/openapi.json` document carries typed component schemas for the
+  core requests/responses and the shared `ErrorEnvelope`, including required fields and enums
+  (`Direction`, `Aggregation`, `CompareOp`, `PathWeight`, `EntityOp`, …); the old
+  “OpenAPI lacks component schemas” caveat is gone.
 * **Retention trap** — with workers + default `NC_RETENTION_DAYS=7`, `retention.gc` deletes the fixed
   2024 metric segments. Stack scripts run the backend with `NC_RETENTION_DAYS=0`; `/api`, `/jobs` and
   the write notes say so.
@@ -250,13 +263,17 @@ The audit found live defects and traps; the console handles them explicitly inst
   timestamps are milliseconds while everything else is microseconds; graph writes are not idempotent
   and upserts replace props; metrics ACK is buffered until flush; the change ring is in-memory.
   These are called out next to the relevant form or table.
+* **CLI side effects** — `netchronicle info` is read-only (no directory/SQLite/job writes);
+  `info --create` opts into opening the data directory. `netchronicle demo` seeds only a fresh or
+  empty directory and refuses a non-empty one unless `--force` (append, non-idempotent); it is not
+  used by the console scripts, which seed through the HTTP API (`seed-canonical.py`).
 
 ## Testing
 
 ```bash
 cd frontend
 ./scripts/test.sh     # Rust unit + in-process integration tests (mock backend, fixtures)
-./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (209 checks)
+./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (214 checks)
 ./scripts/e2e.sh      # Playwright browser suite against a fresh real stack
 ```
 
@@ -283,18 +300,18 @@ Rust total: **80 tests** (29 unit + 17 route + 34 page).
   write studio (all three batch types, invalid JSON, backend error preserving draft, seed action
   batch order, PRG flashes), jobs (list, async run-now wait + PRG, synchronous `--no-workers`
   success/failure without polling, workers-disabled warning, missing
-  selection), API reference and its error state.
+  selection), API reference (capability groups, typed-schema caveat removal) and its error state.
 * Test harness: `tests/support/mod.rs` starts an ephemeral mock HTTP server from captured fixtures
   and synthesizes the Topcoat asset bundle (`AssetId::new(...)` + manifest), so tests need neither the
   real backend nor the Topcoat CLI/asset bundle. Fixtures live in `tests/fixtures/`.
 
 ### Smoke test (`scripts/smoke.sh`)
 
-Starts a fresh real backend + console via `scripts/stack.sh`, runs `scripts/smoke_check.py` (209
+Starts a fresh real backend + console via `scripts/stack.sh`, runs `scripts/smoke_check.py` (214
 assertions: every page, query pagination/exact-fit/URL preservation, validation errors, unified JSON
 error envelopes for extractor/method/window failures, hashed assets, theme POST, write → backend
 persistence, invalid JSON draft preservation, job run → flash, health/stats), then tears the stack
-down. Latest run: **209/209 passed**.
+down. Latest run: **214/214 passed**.
 
 ### Browser E2E (`scripts/e2e.sh`)
 
@@ -305,7 +322,8 @@ real stack. Specs:
   fails on any console error or ≥400 response.
 * `01-shell.spec.mjs` — overview, all destinations with a single `<h1>`, theme System/Light/Dark
   cookie persistence, mobile modal navigation + Escape/return focus + no overflow, skip link,
-  labelled controls, table roles/captions, 404, invalid-query 400 with preserved form, backend 400.
+  labelled controls, table roles/captions, 404, invalid-query 400 with preserved form, backend 400;
+  anchor accounting hint (`14 anchors · 70.0% full snapshots · 4 absent markers`).
 * `02-graph.spec.mjs` — AS OF + metric overlay, DURING (positive-length/effective interval
   semantics and belief `tx`), DIFF states/counts and `tx` applied to both snapshots (reverse diff
   keeps `tx`), node/edge click navigation, zoom/pan/reset, DURING validation, ARIA validation bridge,
@@ -317,12 +335,13 @@ real stack. Specs:
   valid-time-only boundary copy.
 * `04-ops.spec.mjs` — change feed commit-internal cursor paging/has_more/follow/links, write studio
   samples + invalid JSON + entity/relation/metrics writes verified through the real backend + seed;
-  jobs run-now PRG for two jobs; API reference endpoint table, Swagger/OpenAPI links, single-writer,
+  jobs run-now PRG for two jobs; API reference capability groups (job/docs endpoints), endpoint table,
+  Swagger/OpenAPI links and typed-schema wording, single-writer,
   metric-window, DURING/history, topology-tx/metric-time and change-feed cursor caveats and
   clipboard copy; direct backend assertions that malformed JSON / wrong shape / missing content type
   / missing query / bad path / wrong method / window validation all share one JSON error envelope.
 
-Latest run: **47/47 tests passed** (31.6 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
+Latest run: **47/47 tests passed** (31.3 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
 
 ### Screenshots
 

@@ -91,6 +91,16 @@ pub struct GraphStats {
     pub versions: u64,
     #[serde(default)]
     pub anchors: u64,
+    /// True Anchor versions only (same value as `anchors`; absent markers are
+    /// reported separately in `absent_markers`).
+    #[serde(default)]
+    pub full_snapshots: u64,
+    /// Incremental Patch versions.
+    #[serde(default)]
+    pub delta_versions: u64,
+    /// Explicit disappearance markers (not full snapshots).
+    #[serde(default)]
+    pub absent_markers: u64,
     #[serde(default)]
     pub anchor_ratio: f64,
     #[serde(default)]
@@ -152,6 +162,10 @@ pub struct Capabilities {
     pub write_endpoints: Vec<String>,
     #[serde(default)]
     pub read_endpoints: Vec<String>,
+    #[serde(default)]
+    pub job_endpoints: Vec<String>,
+    #[serde(default)]
+    pub docs_endpoints: Vec<String>,
     #[serde(default)]
     pub notes: Vec<String>,
 }

@@ -20,6 +20,7 @@ pub mod extract;
 pub mod ingest;
 mod openapi;
 pub mod query;
+pub mod schema;
 
 use std::sync::Arc;
 

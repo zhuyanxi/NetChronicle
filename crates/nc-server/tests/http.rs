@@ -1,5 +1,6 @@
 //! HTTP level tests driven through tower's oneshot adapter: no socket, no port.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -159,6 +160,284 @@ async fn health_and_capabilities() {
 }
 
 #[tokio::test]
+async fn capabilities_list_jobs_and_docs_and_cover_every_operation() {
+    let (_d, h) = harness();
+    let (s, v) = get(&h, "/v1/capabilities").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let strings = |value: &Value| -> Vec<String> {
+        value
+            .as_array()
+            .unwrap_or_else(|| panic!("expected array, got {value}"))
+            .iter()
+            .map(|item| item.as_str().unwrap().to_string())
+            .collect()
+    };
+    let read = strings(&v["read_endpoints"]);
+    assert_eq!(
+        read,
+        [
+            "GET /v1/graph/as-of",
+            "GET /v1/graph/during",
+            "GET /v1/graph/diff",
+            "POST /v1/query/traverse",
+            "POST /v1/query/path",
+            "GET /v1/entities/{kind}/{key}/history",
+            "GET /v1/relations/{id}/metrics",
+            "GET /v1/changes",
+            "GET /v1/stats",
+            "GET /v1/health",
+            "GET /v1/jobs",
+            "GET /v1/jobs/{name}",
+        ]
+    );
+    assert_eq!(
+        strings(&v["job_endpoints"]),
+        [
+            "GET /v1/jobs",
+            "GET /v1/jobs/{name}",
+            "POST /v1/jobs/{name}/run",
+        ]
+    );
+    assert_eq!(
+        strings(&v["docs_endpoints"]),
+        [
+            "GET /v1/capabilities",
+            "GET /api-doc/openapi.json",
+            "GET /swagger/",
+        ]
+    );
+    assert_eq!(
+        strings(&v["write_endpoints"]),
+        [
+            "POST /v1/entities",
+            "POST /v1/relations",
+            "POST /v1/metrics",
+        ]
+    );
+
+    // read + write + job cover 16 JSON operations; capabilities itself is the
+    // 17th and lives in docs_endpoints. The union of all four lists covers
+    // every JSON operation in the OpenAPI document plus the documentation
+    // resource paths.
+    let mut union = BTreeSet::new();
+    for key in [
+        "write_endpoints",
+        "read_endpoints",
+        "job_endpoints",
+        "docs_endpoints",
+    ] {
+        for item in strings(&v[key]) {
+            if item.contains("/v1/") {
+                union.insert(item);
+            }
+        }
+    }
+    let expected: BTreeSet<String> = [
+        "GET /v1/health",
+        "GET /v1/stats",
+        "GET /v1/capabilities",
+        "GET /v1/jobs",
+        "GET /v1/jobs/{name}",
+        "POST /v1/jobs/{name}/run",
+        "POST /v1/entities",
+        "POST /v1/relations",
+        "POST /v1/metrics",
+        "GET /v1/graph/as-of",
+        "GET /v1/graph/during",
+        "GET /v1/graph/diff",
+        "POST /v1/query/traverse",
+        "POST /v1/query/path",
+        "GET /v1/entities/{kind}/{key}/history",
+        "GET /v1/relations/{id}/metrics",
+        "GET /v1/changes",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(
+        union, expected,
+        "capabilities lists must cover all 17 JSON ops"
+    );
+
+    let mut non_docs = BTreeSet::new();
+    for key in ["write_endpoints", "read_endpoints", "job_endpoints"] {
+        non_docs.extend(strings(&v[key]));
+    }
+    let mut without_capabilities = expected.clone();
+    without_capabilities.remove("GET /v1/capabilities");
+    assert_eq!(
+        non_docs, without_capabilities,
+        "write/read/job lists cover every JSON operation except GET /v1/capabilities"
+    );
+
+    assert!(strings(&v["notes"])
+        .iter()
+        .any(|note| note.contains("docs_endpoints")));
+}
+
+#[tokio::test]
+async fn stats_anchors_exclude_absent_markers_and_survive_reopen() {
+    let (_d, h) = harness();
+    let props = |v: &str| json!({ "v": v });
+    let entity = |vt: u64, p: Value| json!({ "kind": "container", "key": "A", "valid_from": vt, "props": p });
+
+    // A: anchor @100, patch @200, absent marker @300, anchor @400.
+    // B: anchor @100. Relation A->B: anchor @100, absent marker @200.
+    let (s, _) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            entity(100, props("1")),
+            { "kind": "container", "key": "B", "valid_from": 100, "props": { "v": "1" } }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    for (vt, op, p) in [
+        (200u64, "upsert", Some(props("2"))),
+        (300, "delete", None),
+        (400, "upsert", Some(props("3"))),
+    ] {
+        let mut body = json!({ "kind": "container", "key": "A", "valid_from": vt, "op": op });
+        if let Some(p) = p {
+            body["props"] = p;
+        }
+        let (s, v) = post(&h, "/v1/entities", entities_body(json!([body]))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let (s, _) = post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([{
+            "src": {"kind": "container", "key": "A"},
+            "dst": {"kind": "container", "key": "B"},
+            "type": "calls",
+            "valid_from": 100,
+            "props": {"protocol": "TCP"}
+        }])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([{
+            "src": {"kind": "container", "key": "A"},
+            "dst": {"kind": "container", "key": "B"},
+            "type": "calls",
+            "valid_from": 200,
+            "op": "delete"
+        }])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, stats) = get(&h, "/v1/stats").await;
+    assert_eq!(s, StatusCode::OK, "{stats}");
+    let graph = &stats["graph"];
+    assert_eq!(graph["entities"], 2, "{graph}");
+    assert_eq!(graph["relations"], 1, "{graph}");
+    assert_eq!(graph["versions"], 7, "{graph}");
+    assert_eq!(
+        graph["anchors"], 4,
+        "A:2 + B:1 + relation:1, not absent markers: {graph}"
+    );
+    assert_eq!(graph["full_snapshots"], 4, "{graph}");
+    assert_eq!(graph["delta_versions"], 1, "{graph}");
+    assert_eq!(graph["absent_markers"], 2, "{graph}");
+    assert_eq!(
+        graph["anchor_ratio"], 0.571,
+        "4/7 rounded to 3 decimals: {graph}"
+    );
+    assert_eq!(
+        graph["anchors"].as_u64().unwrap()
+            + graph["delta_versions"].as_u64().unwrap()
+            + graph["absent_markers"].as_u64().unwrap(),
+        graph["versions"].as_u64().unwrap()
+    );
+    assert_eq!(graph["anchors"], graph["full_snapshots"]);
+
+    // A snapshot/reopen round-trip must keep every body-kind counter.
+    h.state.db.checkpoint_graph().unwrap();
+    let cfg = (*h.state.config).clone();
+    drop(h);
+    let state = AppState::open(cfg).unwrap();
+    let app = router(state.clone());
+    let reopened = Harness { app, state };
+    let (s, after) = get(&reopened, "/v1/stats").await;
+    assert_eq!(s, StatusCode::OK, "{after}");
+    for field in [
+        "entities",
+        "relations",
+        "versions",
+        "anchors",
+        "full_snapshots",
+        "delta_versions",
+        "absent_markers",
+        "anchor_ratio",
+        "commit_seq",
+        "interned_symbols",
+    ] {
+        assert_eq!(
+            after["graph"][field], graph[field],
+            "reopen changed {field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn history_default_window_ends_at_now() {
+    let (_d, h) = harness();
+    let now = h.state.now_micros();
+    let visible_from = now - 60_000_000;
+    let (s, v) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([{
+            "kind": "container", "key": "H", "valid_from": visible_from,
+            "props": {"phase": "Running"}
+        }])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let before = h.state.now_micros();
+    let (s, v) = get(&h, "/v1/entities/container/H/history").await;
+    let after = h.state.now_micros();
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let from = v["window"]["from"].as_i64().unwrap();
+    let to = v["window"]["to"].as_i64().unwrap();
+    assert_eq!(
+        to - from,
+        3_600_000_000,
+        "default window must be exactly one hour wide: {v}"
+    );
+    assert!(
+        to >= before && to <= after,
+        "default `to` must be the server clock at request time, not now + 1: to={to} before={before} after={after}"
+    );
+    assert_eq!(from, to - 3_600_000_000);
+    assert_eq!(v["version_count"], 1, "{v}");
+    assert_eq!(v["versions"][0]["valid_from"], visible_from, "{v}");
+
+    // Explicit windows are still echoed verbatim.
+    let explicit_from = visible_from;
+    let explicit_to = now + 5_000;
+    let (s, v) = get(
+        &h,
+        &format!("/v1/entities/container/H/history?from={explicit_from}&to={explicit_to}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["window"],
+        json!({"from": explicit_from, "to": explicit_to})
+    );
+    assert_eq!(v["version_count"], 1, "{v}");
+}
+
+#[tokio::test]
 async fn corrupt_metric_segment_degrades_health_but_keeps_queries_healthy() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
@@ -301,9 +580,32 @@ async fn swagger_ui_and_openapi_are_served() {
     let html = page.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&html).contains("Swagger UI"));
 
+    // The generated initializer keeps Try it out enabled and points it at the
+    // same OpenAPI document served below.
+    let init = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/swagger/swagger-initializer.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init.status(), StatusCode::OK);
+    let init = init.into_body().collect().await.unwrap().to_bytes();
+    let init = String::from_utf8_lossy(&init);
+    assert!(
+        init.contains("\"tryItOutEnabled\": true"),
+        "Swagger Try it out must stay enabled: {init}"
+    );
+    assert!(init.contains("/api-doc/openapi.json"));
+
     let (status, spec) = get(&h, "/api-doc/openapi.json").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(spec["info"]["title"], "NetChronicle API");
+    assert_eq!(spec["openapi"], "3.1.0");
     assert!(spec["paths"]["/v1/health"]["get"].is_object());
     assert_eq!(spec["servers"][0]["url"], "/");
 
@@ -323,7 +625,7 @@ async fn swagger_ui_and_openapi_are_served() {
         ("/v1/query/traverse", "post"),
         ("/v1/query/path", "post"),
         ("/v1/entities/{kind}/{key}/history", "get"),
-        ("/v1/relations/{rel_id}/metrics", "get"),
+        ("/v1/relations/{id}/metrics", "get"),
         ("/v1/changes", "get"),
     ];
     for (path, method) in operations {
@@ -332,6 +634,280 @@ async fn swagger_ui_and_openapi_are_served() {
             "missing OpenAPI operation: {method} {path}"
         );
     }
+    let mut documented_operations = 0;
+    for item in spec["paths"].as_object().unwrap().values() {
+        documented_operations += item.as_object().unwrap().len();
+    }
+    assert_eq!(
+        documented_operations, 17,
+        "the document must describe exactly the 17 JSON operations"
+    );
+    assert!(
+        spec["paths"]["/v1/relations/{id}/metrics"]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "id" && p["in"] == "path")
+    );
+    assert!(
+        spec["paths"]
+            .get("/v1/relations/{rel_id}/metrics")
+            .is_none(),
+        "the path parameter name must be unified as {{id}}"
+    );
+
+    // Every operation has a typed 200 response and errors use the one shared
+    // ErrorEnvelope from every non-2xx status it declares.
+    for (path, method) in operations {
+        let responses = spec["paths"][path][method]["responses"]
+            .as_object()
+            .unwrap_or_else(|| panic!("no responses for {method} {path}"));
+        assert!(
+            responses
+                .get("200")
+                .is_some_and(|ok| ok["content"]["application/json"]["schema"]["$ref"]
+                    .as_str()
+                    .is_some()),
+            "200 response for {method} {path} must reference a component schema"
+        );
+        assert!(
+            responses.len() > 1,
+            "{method} {path} must document error responses"
+        );
+        for (code, response) in responses {
+            if code == "200" {
+                continue;
+            }
+            assert_eq!(
+                response["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/ErrorEnvelope",
+                "{method} {path} status {code} must use ErrorEnvelope"
+            );
+        }
+    }
+
+    // ErrorEnvelope: required error, required code/message.
+    let schemas = spec["components"]["schemas"]
+        .as_object()
+        .expect("components.schemas must exist");
+    let error_envelope = &schemas["ErrorEnvelope"];
+    assert_eq!(error_envelope["required"], json!(["error"]));
+    assert_eq!(
+        error_envelope["properties"]["error"]["required"],
+        json!(["code", "message"])
+    );
+    assert_eq!(
+        error_envelope["properties"]["error"]["properties"]["code"]["type"],
+        "string"
+    );
+    assert_eq!(
+        error_envelope["properties"]["error"]["properties"]["message"]["type"],
+        "string"
+    );
+
+    let required = |name: &str| -> Vec<String> {
+        schemas[name]["required"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} must have a required array"))
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    let has_required = |name: &str, fields: &[&str]| {
+        let got = required(name);
+        for field in fields {
+            assert!(
+                got.iter().any(|f| f == field),
+                "{name}.required must contain {field}, got {got:?}"
+            );
+        }
+    };
+    let enum_values = |name: &str| -> Vec<String> {
+        schemas[name]["enum"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} must be an enum schema"))
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Request bodies are $refs to typed request schemas, not free-form Value.
+    for (path, method, schema_name) in [
+        ("/v1/entities", "post", "EntitiesRequest"),
+        ("/v1/relations", "post", "RelationsRequest"),
+        ("/v1/metrics", "post", "MetricsRequest"),
+        ("/v1/query/traverse", "post", "TraverseRequest"),
+        ("/v1/query/path", "post", "PathRequest"),
+    ] {
+        assert_eq!(
+            spec["paths"][path][method]["requestBody"]["content"]["application/json"]["schema"]
+                ["$ref"],
+            format!("#/components/schemas/{schema_name}"),
+            "{method} {path} request body must be a $ref to {schema_name}"
+        );
+        assert!(schemas.contains_key(schema_name));
+    }
+    assert_eq!(required("EntitiesRequest"), ["entities"]);
+    assert_eq!(required("RelationsRequest"), ["relations"]);
+    has_required("TraverseRequest", &["start"]);
+    has_required("PathRequest", &["src", "dst"]);
+    has_required("EntityEventDto", &["kind", "key"]);
+    has_required("RelationEventDto", &["src", "dst", "type"]);
+    has_required("MetricFilterDto", &["name", "value"]);
+    has_required("SampleDto", &["src", "dst", "type", "ts", "metrics"]);
+    has_required(
+        "SeriesBatchDto",
+        &["src", "dst", "type", "start", "metrics"],
+    );
+    assert!(required("WindowDto").contains(&"from".to_string()));
+    assert!(required("WindowDto").contains(&"to".to_string()));
+    assert!(
+        !required("TraverseRequest").contains(&"limit".to_string()),
+        "optional traversal knobs must stay optional"
+    );
+    assert!(
+        schemas["TraverseRequest"]["properties"]["direction"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|branch| branch["$ref"] == "#/components/schemas/Direction")
+    );
+    assert!(schemas["PathRequest"]["properties"]["weight"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|branch| branch["$ref"] == "#/components/schemas/PathWeight"));
+
+    // Wire enums.
+    assert_eq!(enum_values("Direction"), ["out", "in", "both"]);
+    let aggs = enum_values("Aggregation");
+    for value in ["avg", "sum", "max", "min", "count", "p99"] {
+        assert!(aggs.contains(&value.to_string()), "agg enum lacks {value}");
+    }
+    let ops = enum_values("CompareOp");
+    for value in [">", ">=", "<", "<="] {
+        assert!(ops.contains(&value.to_string()), "op enum lacks {value}");
+    }
+    assert_eq!(enum_values("PathWeight"), ["hops", "metric"]);
+    assert_eq!(enum_values("EntityOp"), ["upsert", "delete"]);
+    assert_eq!(enum_values("Resolution"), ["raw", "step"]);
+    assert_eq!(enum_values("ChangeKind"), ["entity", "relation"]);
+
+    // TimeSpec clearly documents the integer-or-string union.
+    let time_spec = &schemas["TimeSpec"];
+    let variants = time_spec["oneOf"].as_array().unwrap();
+    assert_eq!(variants.len(), 2, "{time_spec}");
+    assert_eq!(variants[0]["type"], "integer");
+    assert_eq!(variants[1]["type"], "string");
+
+    // Response schemas carry the real fields and page metadata.
+    let fields = |name: &str| -> Vec<String> {
+        schemas[name]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name} must have properties"))
+            .keys()
+            .cloned()
+            .collect()
+    };
+    for field in ["nodes", "edges"] {
+        assert!(fields("AsOfResponse").contains(&field.to_string()));
+    }
+    has_required(
+        "AsOfResponse",
+        &[
+            "as_of",
+            "tx",
+            "nodes",
+            "edges",
+            "cursor",
+            "next_cursor",
+            "has_more",
+            "total_nodes",
+            "total_edges",
+            "node_count",
+            "edge_count",
+        ],
+    );
+    assert_eq!(
+        schemas["AsOfResponse"]["properties"]["nodes"]["items"]["$ref"],
+        "#/components/schemas/NodeRow"
+    );
+    assert_eq!(
+        schemas["AsOfResponse"]["properties"]["edges"]["items"]["$ref"],
+        "#/components/schemas/EdgeRow"
+    );
+    for field in ["window", "nodes", "edges", "total_nodes", "total_edges"] {
+        assert!(fields("DuringResponse").contains(&field.to_string()));
+    }
+    for field in ["summary", "nodes", "edges", "total_nodes", "total_edges"] {
+        assert!(fields("DiffResponse").contains(&field.to_string()));
+    }
+    assert!(fields("DiffSummary").contains(&"nodes_changed".to_string()));
+    assert!(fields("NodeDelta").contains(&"changes".to_string()));
+    assert!(fields("PropChange").contains(&"before".to_string()));
+    assert!(fields("PropChange").contains(&"after".to_string()));
+    has_required("TraverseResponse", &["start_count", "cursor", "examined"]);
+    has_required("HistoryResponse", &["versions", "version_count", "window"]);
+    assert!(fields("HistoryVersion").contains(&"present".to_string()));
+    has_required("PathResponse", &["found", "hops", "cost", "nodes", "edges"]);
+    let stats_fields = fields("StatsGraph");
+    for field in [
+        "anchors",
+        "full_snapshots",
+        "delta_versions",
+        "absent_markers",
+        "anchor_ratio",
+    ] {
+        assert!(
+            stats_fields.contains(&field.to_string()),
+            "StatsGraph lacks {field}"
+        );
+    }
+    has_required(
+        "StatsGraph",
+        &[
+            "full_snapshots",
+            "delta_versions",
+            "absent_markers",
+            "anchor_ratio",
+        ],
+    );
+    assert_eq!(
+        schemas["StatsResponse"]["properties"]["graph"]["$ref"],
+        "#/components/schemas/StatsGraph"
+    );
+    for field in ["job_endpoints", "docs_endpoints", "read_endpoints"] {
+        assert!(fields("CapabilitiesResponse").contains(&field.to_string()));
+    }
+    has_required("HealthResponse", &["metrics_reconciliation", "warnings"]);
+    for field in ["jobs", "recent_runs"] {
+        assert!(fields("JobsResponse").contains(&field.to_string()));
+    }
+    has_required("JobRunResponse", &["queued", "run_id", "job"]);
+    assert!(fields("RelationMetricsResponse").contains(&"series".to_string()));
+    assert!(fields("MetricSeries").contains(&"resolution".to_string()));
+    assert!(fields("MetricSummary").contains(&"p99".to_string()));
+    assert_eq!(
+        schemas["MetricSeries"]["properties"]["resolution"]["$ref"],
+        "#/components/schemas/Resolution"
+    );
+    assert!(fields("ChangesResponse").contains(&"oldest_cursor".to_string()));
+    assert!(fields("ChangeEvent").contains(&"event_index".to_string()));
+
+    // The entity relation metric path no longer uses a different parameter
+    // name in the document than the router.
+    assert!(
+        spec["paths"]["/v1/entities/{kind}/{key}/history"]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "to"
+                && p["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("default: now"))
+    );
+
     assert_eq!(
         spec["paths"]["/v1/entities"]["post"]["requestBody"]["content"]["application/json"]
             ["example"]["entities"][0]["kind"],

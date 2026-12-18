@@ -592,6 +592,21 @@ terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding 
 16. **All API failures share one JSON envelope.** Extractor rejections (query/path/JSON/body
     limit), wrong methods and handler errors use `{error:{code,message}}` with an explicit
     status/code; the server never falls back to plain-text or empty error bodies.
+17. **Anchor statistics separate full snapshots from absence markers.** A `VersionBody::Absent`
+    marker is an anchor boundary for reconstruction but not a property snapshot: `anchors` /
+    `full_snapshots` count only `Anchor` bodies, `delta_versions` counts `Patch`, and
+    `absent_markers` counts disappearance rows, so `anchors + delta_versions + absent_markers ==
+    versions`. All counters survive snapshot/reopen.
+18. **CLI configuration is validated and precedence-ordered.** Every flag (`--data-dir`,
+    `--bind`, `--anchor-stride`, `--sync-wal`, `--no-workers`) is global and beats its `NC_*`
+    environment variable, which beats the default. Invalid or out-of-range `NC_*` values exit
+    non-zero naming the variable and are never clamped or silently read as `false`; `info` is
+    read-only unless `--create`, and `demo` accepts only missing/empty directories unless
+    `--force`.
+19. **The OpenAPI document describes the real wire contract.** Core request/response DTOs are
+    `ToSchema` components (required fields, enums, pagination and diff/history shapes), all
+    non-2xx responses reference the shared `ErrorEnvelope`, and `GET /v1/capabilities` lists
+    the complete write/read/job/docs endpoint groups covering all 17 JSON operations.
 
 ## 8. File formats at a glance
 

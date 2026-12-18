@@ -6,7 +6,7 @@ Chrome. Commands are reproducible from a clean checkout.
 
 ```bash
 ./scripts/test.sh     # cargo test: 29 unit + 51 integration tests
-./scripts/smoke.sh    # real stack, HTTP smoke: 209/209 checks
+./scripts/smoke.sh    # real stack, HTTP smoke: 214/214 checks
 ./scripts/e2e.sh      # real stack, Playwright: 47/47 tests (00-screenshots … 04-ops)
 ```
 
@@ -16,8 +16,8 @@ Chrome. Commands are reproducible from a clean checkout.
 |---|---|---|---|
 | Rust unit | `cargo test --lib` | **29 passed** | Time/prop/parse helpers, theme redirect safety, graph layout determinism/bounds, chart geometry, canonical seed payloads/timeline/shortcut links |
 | Rust in-process routes | `cargo test --test routes` | **17 passed** | Shell + overview, hashed assets & immutable cache headers, security headers, 404 inside shell, backend-unreachable 502, degraded health, theme cookie lifecycle, AS OF/DURING/DIFF (including belief `tx` propagation to DIFF's two snapshots and table links), combined-row pagination (cursor/next, exact fit, dangling-edge rule, URL filters), unified 405/413/415/422 error panels, validation + backend errors |
-| Rust in-process pages | `cargo test --test pages` | **34 passed** | Traverse (incl. metric-window validation and node pagination / no false-positive caveat), path (metric/hop routes, local window validation, backend window-error mirroring, no stale NC-009 warning), history (positive-length timeline, no zero-length warning, version pagination), metrics (raw/step/404/picker + valid-time-only boundary copy), changes (cursor paging inside a commit, `has_more`, `gap`/`oldest_cursor`, invalid cursor, caught-up empty state), write (all batches, invalid JSON, backend error, seed order, PRG), jobs (async run-now/PRG, sync `--no-workers` success/failure without polling, workers-disabled warning, missing selection), API reference |
-| HTTP smoke | `./scripts/smoke.sh` | **209/209 checks** | Fresh real stack: every page, query pagination/exact-fit/URL filters, 400/405/413/415/422 JSON error envelopes, validation (incl. overlay/history windows), DURING/history semantics and `tx=1`, change-feed pagination, topology-tx/metric-time and pagination/error boundary copy, assets, theme POST, real write persistence, draft preservation, job run flash, backend state |
+| Rust in-process pages | `cargo test --test pages` | **34 passed** | Traverse (incl. metric-window validation and node pagination / no false-positive caveat), path (metric/hop routes, local window validation, backend window-error mirroring, no stale NC-009 warning), history (positive-length timeline, no zero-length warning, version pagination), metrics (raw/step/404/picker + valid-time-only boundary copy), changes (cursor paging inside a commit, `has_more`, `gap`/`oldest_cursor`, invalid cursor, caught-up empty state), write (all batches, invalid JSON, backend error, seed order, PRG), jobs (async run-now/PRG, sync `--no-workers` success/failure without polling, workers-disabled warning, missing selection), API reference (capability groups, typed-schema wording, removal of old OpenAPI/capabilities caveats) |
+| HTTP smoke | `./scripts/smoke.sh` | **214/214 checks** | Fresh real stack: every page, query pagination/exact-fit/URL filters, 400/405/413/415/422 JSON error envelopes, validation (incl. overlay/history windows), DURING/history semantics and `tx=1`, anchor accounting, capability groups/OpenAPI schema copy, change-feed pagination, topology-tx/metric-time and pagination/error boundary copy, assets, theme POST, real write persistence, draft preservation, job run flash, backend state |
 | Browser E2E | `./scripts/e2e.sh` | **47/47 tests** | Real browser flows across every page, real writes verified through the backend, mobile modal nav, keyboard/labels/tables, graph pan/zoom and pagination, chart hover, clipboard copy, screenshots + zero console errors |
 | Formatting | `cargo fmt --check` | **clean** | Standard rustfmt; Topcoat `view!` bodies are preserved as tokens |
 | Compiler | `cargo check --message-format=short` | **0 errors, 0 warnings** | Clean build of lib, binary and tests |
@@ -44,6 +44,9 @@ Fixtures were captured from the seeded engine, not hand-written: `health`, `stat
 `jobs`, `job-metrics-flush`, `changes`, `as-of-k5` (with and without metrics), `as-of-k12`,
 `during-k0-k20`, `diff-k5-k17`, `traverse-t1`, `traverse-t2`, `path-p1`, `path-p2`, `path-p4`,
 `history-api7d9`, `metrics-rps-raw`, `metrics-rps-step`, `metrics-latency-raw`.
+The `stats` fixture carries the NC-018 anchor counters (`anchors`/`full_snapshots` 14,
+`delta_versions` 2, `absent_markers` 4, `anchor_ratio` 0.7 on the canonical 20-version state), and
+the `capabilities` fixture includes the complete write/read/job/docs endpoint groups.
 
 Notable coverage details:
 
@@ -74,6 +77,13 @@ Notable coverage details:
   through the shared error panel (status + code + Retry). Smoke/e2e hit the real backend for
   malformed JSON, wrong shape, missing content type, missing query, invalid path, wrong method,
   overlay-without-window and inverted history window.
+* **Anchor accounting, capabilities and schemas** — the overview renders
+  `14 anchors · 70.0% full snapshots · 4 absent markers` from the separated counters (Absent
+  markers are not called full snapshots); `/api` shows job/docs endpoint groups and the
+  “typed component schemas / ErrorEnvelope” wording, and tests assert the old “lacks component
+  schemas” / “omits jobs” caveats are gone. The real OpenAPI schema/required/enum/$ref tests live
+  in `crates/nc-server/tests/http.rs` / `api/openapi.rs`; the console fixture follows the same
+  capabilities shape as the measured backend response.
 * **Topology tx vs metric time** — `/graph` sends `tx` for AS OF, DURING and DIFF; DIFF passes
   the same `tx` to both `/v1/graph/as-of` snapshots, shows `tx N` (or `latest belief`), keeps it
   in tabs/reverse-diff/window-end/action links, and rejects a malformed `tx` locally. `/metrics`
@@ -118,7 +128,7 @@ fresh data dir, seed, random free ports), sources the generated `env.sh`, runs
   `GET /v1/entities/container/e2e-smoke/history`, invalid JSON draft preservation, job run →
   303 → flash; final health/stats/topology/metrics assertions.
 
-Result of the last run: **209/209 smoke checks passed — SMOKE OK**.
+Result of the last run: **214/214 smoke checks passed — SMOKE OK**.
 
 ## Browser E2E
 
@@ -128,12 +138,12 @@ baseURL from `E2E_BASE_URL`, backend URL from `E2E_BACKEND_URL`). Specs:
 | Spec | Tests | Highlights |
 |---|---|---|
 | `00-screenshots.spec.mjs` | 2 | Captures `docs/screenshots/*.png`; fails on any console error, page error or ≥400 response |
-| `01-shell.spec.mjs` | 8 | Overview + seeded stats; every sidebar destination renders one `<h1>`; theme System/Light/Dark + cookie; mobile modal nav (Escape, link navigation, return focus, no horizontal overflow); skip link, labelled controls, table regions/captions/scopes; 404; invalid `limit=0` → 400 + preserved form; backend timestamp 400 |
+| `01-shell.spec.mjs` | 8 | Overview + seeded stats incl. `14 anchors · 70.0% full snapshots · 4 absent markers`; every sidebar destination renders one `<h1>`; theme System/Light/Dark + cookie; mobile modal nav (Escape, link navigation, return focus, no horizontal overflow); skip link, labelled controls, table regions/captions/scopes; 404; invalid `limit=0` → 400 + preserved form; backend timestamp 400 |
 | `02-graph.spec.mjs` | 8 | AS OF + metric overlay; DURING positive-length/effective-interval semantics and belief `tx=1` (5 nodes, 0 edges; links keep tx); DIFF stats/tone counts and `tx=1` empty diff with reverse-diff keeping tx; node/edge clicks; zoom/pan/reset; empty result; DURING required-field validation + `aria-invalid` bridge; combined-row pagination (limit=3 inside nodes → node+edge page → edges-only → last, exact-fit limit=11 no Next, DIFF limit=2 with unchanged summary) |
 | `03-query.spec.mjs` | 15 | Traverse T2/T1/empty/validation/404 and node pagination; Path P2/P1/P4/failover/metric-window validation/no stale inconsistency warning, live disconnected pair (no route) vs absent endpoint (404); history positive-length timeline/picker/404 + version pagination; metrics raw chart + hover readout + chips, step buckets, 404 + picker, valid-time-only boundary copy |
-| `04-ops.spec.mjs` | 14 | Change feed cursor paging across commit boundaries (`next_cursor 1.1 → 1.3 → 2.0`), boundary normalization, `has_more`, links, follow state; write studio samples/invalid JSON/entity/relation/metrics writes verified through the backend/seed; jobs Run now for metrics.flush + catalog.persist via PRG; API reference 17 endpoints, single-writer/metric-window/DURING-history/topology-tx-and-metric-time/query-pagination/errors/change-feed caveats, Swagger/OpenAPI links, clipboard copy; direct-backend unified JSON error-envelope checks |
+| `04-ops.spec.mjs` | 14 | Change feed cursor paging across commit boundaries (`next_cursor 1.1 → 1.3 → 2.0`), boundary normalization, `has_more`, links, follow state; write studio samples/invalid JSON/entity/relation/metrics writes verified through the backend/seed; jobs Run now for metrics.flush + catalog.persist via PRG; API reference capability groups (job/docs endpoints), typed-schema wording, 17 endpoints, single-writer/metric-window/DURING-history/topology-tx-and-metric-time/query-pagination/errors/change-feed caveats, Swagger/OpenAPI links, clipboard copy; direct-backend unified JSON error-envelope checks |
 
-Result of the last run: **47 passed (31.6 s)**.
+Result of the last run: **47 passed (31.3 s)**.
 
 Notes:
 
@@ -170,8 +180,11 @@ Generated by `00-screenshots.spec.mjs` into `docs/screenshots/`:
   Safari 17.5+.
 * No automated pixel-diff/visual-regression baseline; screenshots are for documentation and are
   eyeballed.
-* No load/performance benchmark; pages are server-rendered with 17 small API calls at most and
-  hashed immutable assets.
+* No automated page-load performance gate in the frontend workspace. The NC-015 scale check in
+  [docs/performance.md](../../docs/performance.md) exercised the key console pages against a
+  10,050-entity/100,000-relation fixture (all HTTP 200, no timeout). The slowest page was the
+  full-page metric overlay at 9.3 s because the HTTP handler materialises the whole result before
+  slicing a 10k-row page; that is a recorded NC-016/NC-021 target, not a frontend contract change.
 * Clipboard copy is tested with Playwright clipboard permissions; without permission the JS falls
   back to selecting the text and says "Clipboard unavailable", which is covered by the E2E
   announcement regex but not by a separate no-permission test.

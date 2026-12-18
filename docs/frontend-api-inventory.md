@@ -41,6 +41,14 @@ Sources read: [README.md](../README.md), [docs/api.md](api.md), [docs/architectu
 > describe plain-text extractor failures, unstable ordering, missing pagination or the old
 > "DURING/DIFF have no tx" state are **historical audit evidence only**. Treat `docs/api.md` as the
 > current contract and this inventory as the historical audit behind the console.
+> NC-015 (2026-12-18) added the reproducible benchmark harness and `docs/performance.md`. NC-017
+> fixed CLI/env precedence and strict validation, made `info` read-only by default
+> (`info --create` opts in), and made `demo` reject non-empty directories unless `--force`
+> (with `--windows` bounded to 1..=1000). NC-018 fixed anchor accounting (Absent markers are no
+> longer counted as full snapshots; `full_snapshots`/`delta_versions`/`absent_markers` added),
+> history's default `to` is now the server clock, capabilities lists all 17 JSON operations in
+> write/read/job groups plus docs, and OpenAPI now carries typed request/response schemas and a
+> shared `ErrorEnvelope`. Numbers and caveats below that predate those changes are historical.
 
 ---
 
@@ -276,7 +284,7 @@ request `limit=100000` or filter by `kind`/`rel` (but see filter leak in §4.1).
 | 16 | GET | `/v1/relations/{id}/metrics` | Raw/stepped metric series + summary | path `id`; `name,from,to,step` | — | none / no CORS |
 | 17 | GET | `/v1/changes` | Incremental graph change feed | `since,limit` | `limit` | none / no CORS |
 | — | GET | `/swagger` → `303 /swagger/` | Swagger UI (Try it out enabled) | — | — | none |
-| — | GET | `/api-doc/openapi.json` | OpenAPI 3.1 JSON (17 paths, no component schemas) | — | — | none |
+| — | GET | `/api-doc/openapi.json` | OpenAPI 3.1 JSON (17 paths; NC-018 added typed component schemas and `ErrorEnvelope`; the audit snapshot had none) | — | — | none |
 
 JSON object example keys below are shown alphabetically as the server emits them (except where an input
 example is shown). All examples are actual captured responses; large arrays are sometimes trimmed and marked
@@ -340,7 +348,8 @@ status pill and for live-view restart detection (`commit_seq`).
 {
   "config": { "anchor_stride": 8, "change_ring": 65536, "compress_metrics": true },
   "graph": {
-    "anchor_ratio": 0.9, "anchors": 18, "commit_seq": 8, "entities": 5,
+    "anchor_ratio": 0.7, "anchors": 14, "full_snapshots": 14, "delta_versions": 2,
+    "absent_markers": 4, "commit_seq": 8, "entities": 5,
     "interned_symbols": 5, "relations": 7, "versions": 20, "wal_bytes": 8
   },
   "metrics": {
@@ -355,7 +364,10 @@ status pill and for live-view restart detection (`commit_seq`).
   `segments: 0`, `segment_bytes: 0`, `wal_bytes: 1890`; after `metrics.flush`/checkpoint:
   `buffered_points: 0`, `segments: 1`, `segment_bytes: 577`, `wal_bytes: 8`.
 - `entities`/`relations` count every identity ever created (not just live ones); `versions` counts all chain
-  versions; `anchors` full snapshots; `anchor_ratio = round(anchors/versions, 3)`.
+  versions; `anchors` / `full_snapshots` count only true Anchor versions (the audit snapshot above
+  originally showed 18/0.9 because Absent markers were counted as anchors); `delta_versions` and
+  `absent_markers` separate the other two bodies, so `anchors + delta_versions + absent_markers ==
+  versions`; `anchor_ratio = round(anchors/versions, 3)`.
 - `interned_symbols` counts distinct entity kinds + relation types (5 in the canonical seed: `container`,
   `service`, `calls`, `routes_to`, `queries`); metric names are not included.
 - `points_ingested_since_start` resets to 0 on restart (in-memory counter).
@@ -391,8 +403,10 @@ Static JSON (verbatim):
 }
 ```
 
-Note its `read_endpoints` list omits `/v1/jobs*`, `/swagger`, `/api-doc/openapi.json` and `/v1/capabilities`
-itself even though they exist. Use it as a lightweight feature/version probe.
+The audit snapshot's `read_endpoints` omitted `/v1/jobs*`, `/swagger`, `/api-doc/openapi.json` and
+`/v1/capabilities` itself. NC-018 now adds jobs to `read_endpoints`, adds `job_endpoints` and
+`docs_endpoints`, and notes that write/read/job groups enumerate all 17 JSON operations while
+`docs_endpoints` lists the documentation resources.
 
 #### `GET /v1/jobs`
 
@@ -1554,7 +1568,7 @@ the audit probes under `phase-b/`. They are the recommended frontend integration
 | path P4 (`at=K(12)`) | `found:false, hops:0, cost:0.0, nodes:[], edges:[]` |
 | path P7/P7b (checkout→db-1) | `[5,1,3]`/`[5,1]` at `K(5)`; `[5,2,3]`/`[7,3]` at `K(17)` |
 | `changes?since=0` | `count:20, next_since:8`; commit 5 events = entity 1 absent, relation 1 absent, relation 2 absent, relation 5 absent |
-| `stats` (after seed) | graph `{entities:5, relations:7, versions:20, commit_seq:8, anchors:18, anchor_ratio:0.9, interned_symbols:5}`; metrics `{series:21, points_ingested_since_start:372}` |
+| `stats` (after seed) | graph `{entities:5, relations:7, versions:20, commit_seq:8, anchors:14, full_snapshots:14, delta_versions:2, absent_markers:4, anchor_ratio:0.7, interned_symbols:5}` (NC-018-corrected; audit snapshot reported `anchors:18, anchor_ratio:0.9`); metrics `{series:21, points_ingested_since_start:372}` |
 | `health` | `status:"ok", commit_seq:8, metadata_ok:true, metrics_ok:true` |
 
 ### 5.4 Determinism notes for automated tests

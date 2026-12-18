@@ -130,8 +130,14 @@ pub struct DbStats {
     pub relations: usize,
     /// Versions across all chains.
     pub versions: u64,
-    /// Anchor versions.
+    /// True Anchor versions (full snapshots); absence markers are excluded.
     pub anchors: u64,
+    /// Explicit alias of `anchors`: true full-snapshot versions only.
+    pub full_snapshots: u64,
+    /// Incremental patch versions.
+    pub delta_versions: u64,
+    /// Explicit disappearance markers (not full snapshots).
+    pub absent_markers: u64,
     /// Current commit sequence.
     pub commit_seq: u64,
     /// Interned graph symbols.
@@ -769,6 +775,9 @@ impl Database {
             relations: g.relations,
             versions: g.versions,
             anchors: g.anchors,
+            full_snapshots: g.full_snapshots,
+            delta_versions: g.delta_versions,
+            absent_markers: g.absent_markers,
             commit_seq: g.commit_seq,
             graph_symbols: g.interned_symbols,
             series: self.metrics.series_count(),
@@ -813,5 +822,85 @@ impl Database {
             m.insert("relations", g.next_relation);
             m
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::store::EntityEvent;
+    use crate::model::{EntityRef, PropValue, Props};
+
+    fn props(pairs: &[(&str, &str)]) -> Props {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), PropValue::Str(v.to_string())))
+            .collect()
+    }
+
+    fn entity(key: &str, vt_from: Tick, props: Option<Props>) -> EntityEvent {
+        EntityEvent {
+            entity: EntityRef::new("pod", key),
+            vt_from,
+            vt_to: None,
+            props,
+            ingest_ts: vt_from,
+        }
+    }
+
+    fn counters(stats: &DbStats) -> (u64, u64, u64, u64, u64) {
+        (
+            stats.versions,
+            stats.anchors,
+            stats.full_snapshots,
+            stats.delta_versions,
+            stats.absent_markers,
+        )
+    }
+
+    #[test]
+    fn graph_stats_survive_snapshot_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("engine");
+        let config = DbConfig {
+            anchor_stride: 2,
+            ..DbConfig::default()
+        };
+
+        let expected = {
+            let db = Database::open(&db_dir, config.clone(), None).unwrap();
+            db.ingest_graph(
+                &[
+                    entity("A", 100, Some(props(&[("v", "1")]))),
+                    entity("A", 200, Some(props(&[("v", "2")]))),
+                    entity("A", 300, None),
+                    entity("A", 400, Some(props(&[("v", "3")]))),
+                    entity("A", 500, Some(props(&[("v", "4")]))),
+                ],
+                &[],
+            )
+            .unwrap();
+
+            let live = db.stats();
+            assert_eq!(
+                counters(&live),
+                (5, 2, 2, 2, 1),
+                "anchor=2, patch=2, absence marker=1"
+            );
+            assert_eq!(live.anchors, live.full_snapshots);
+            assert_eq!(
+                live.anchors + live.delta_versions + live.absent_markers,
+                live.versions
+            );
+
+            // Persist a snapshot covering every version, then drop the engine
+            // so reopening must read the counters back from the snapshot.
+            let report = db.checkpoint_graph_report().unwrap().expect("snapshot");
+            assert_eq!(report.commit_seq, live.commit_seq);
+            counters(&live)
+        };
+
+        let reopened = Database::open(&db_dir, config, None).unwrap();
+        assert_eq!(counters(&reopened.stats()), expected);
     }
 }

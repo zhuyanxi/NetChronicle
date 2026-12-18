@@ -1256,6 +1256,11 @@ async fn api_page_renders_capabilities_endpoints_and_caveats() {
             "OpenAPI",
             "/api-doc/openapi.json",
             "Capabilities",
+            "Job endpoints",
+            "Docs endpoints",
+            "/v1/jobs/{name}/run",
+            "/api-doc/openapi.json",
+            "/swagger/",
             "microseconds_since_epoch",
             "half_open",
             "Bitemporal",
@@ -1280,9 +1285,19 @@ async fn api_page_renders_capabilities_endpoints_and_caveats() {
             "retention.gc",
             "No CORS",
             "Single writer",
+            "typed component schemas",
+            "ErrorEnvelope",
         ],
     );
     assert!(response.contains("17 endpoints"), "expected endpoint count");
+    assert!(
+        !response.contains("lacks component schemas"),
+        "the stale no-schema OpenAPI caveat must be gone"
+    );
+    assert!(
+        !response.contains("omits jobs"),
+        "the stale capabilities-completeness caveat must be gone"
+    );
 }
 
 #[tokio::test]

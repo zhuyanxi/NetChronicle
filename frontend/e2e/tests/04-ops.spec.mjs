@@ -302,6 +302,13 @@ test.describe("API reference", () => {
     await expect(page.locator("h1")).toHaveText("API reference");
     await expect(page.locator("main")).toContainText("Backend connection");
     await expect(page.locator("main")).toContainText("Capabilities");
+    await expect(page.locator("main")).toContainText("Job endpoints");
+    await expect(page.locator("main")).toContainText("Docs endpoints");
+    await expect(page.locator("main")).toContainText("/v1/jobs/{name}/run");
+    await expect(page.locator("main")).toContainText("typed component schemas");
+    await expect(page.locator("main")).toContainText("ErrorEnvelope");
+    await expect(page.locator("main")).not.toContainText("lacks component schemas");
+    await expect(page.locator("main")).not.toContainText("omits jobs");
     await expect(page.locator("main")).toContainText("microseconds_since_epoch");
     await expect(page.locator("main")).toContainText("Bitemporal");
     await expect(page.locator("main")).toContainText("half_open");

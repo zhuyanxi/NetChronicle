@@ -31,6 +31,9 @@ test.describe("console shell and overview", () => {
     expect(stats["Versions"]).toContain("20");
     expect(stats["Metric series"]).toContain("21");
     expect(stats["Points ingested"]).toContain("372");
+    await expect(page.locator(".stat-card").filter({ hasText: "Versions" })).toContainText(
+      "14 anchors · 70.0% full snapshots · 4 absent markers",
+    );
 
     await expect(page.getByRole("heading", { name: "Demo timeline shortcuts" })).toBeVisible();
     await expect(page.locator(".scenario-grid .scenario-link").first()).toBeVisible();

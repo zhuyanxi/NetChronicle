@@ -50,6 +50,10 @@ cargo build --release
 ```
 
 Open `http://127.0.0.1:8080/swagger` for the interactive API reference and **Try it out**.
+The OpenAPI 3.1 document (`/api-doc/openapi.json`) carries typed component schemas for the core
+requests, responses and the shared `ErrorEnvelope`; `GET /v1/capabilities` lists all 17 JSON
+operations in write/read/job groups plus docs, and `GET /v1/stats` separates true
+anchors/full_snapshots from delta versions and absence markers.
 
 Or see the whole engine work in one command (no server, no client):
 
@@ -65,8 +69,12 @@ DIFF +5 -> +16min: nodes +0/-0/~2  edges +0/-2/~0
 PATH api-1 -> db-1 at +5min: found=true hops=1 nodes=[1, 3]
 TRAVERSE api-1 at +8min where avg(rps) >= 180: 2 nodes
 TRAVERSE api-1 at +8min without a metric filter: 3 nodes
-storage: 33 versions (16 anchors = 48% full snapshots), 15 series, 1 segments, 300 points ingested
+storage: 33 versions (13 anchors = 39% full snapshots, 17 delta versions, 3 absent markers), 15 series, 1 segments, 300 points ingested
 ```
+
+`demo` seeds a missing or empty data directory only; reusing a non-empty directory is rejected because the
+seed is not idempotent. Use a fresh `--data-dir`, or pass `--force` to explicitly append (duplicating
+data). `--windows` is limited to `1..=1000`.
 
 ---
 
@@ -299,19 +307,41 @@ runtime, which reports the result in the job history.
 
 ## Configuration
 
-Flags take precedence over environment variables, which take precedence over defaults.
+Flags (all global: accepted before or after the subcommand) take precedence over environment
+variables, which take precedence over defaults. Invalid values abort with exit code 2 and a message
+naming the offending variable; unset or whitespace-only variables count as unset; numbers are
+rejected rather than silently clamped. Boolean values accept `true/false`, `1/0`, `yes/no`,
+`on/off` (case-insensitive).
 
-| flag | env | default | meaning |
-|------|-----|---------|---------|
-| `--data-dir` | `NC_DATA_DIR` | `./netchronicle-data` | data directory |
-| `--bind` | `NC_BIND` | `127.0.0.1:8080` | listen address |
-| `--anchor-stride` | `NC_ANCHOR_STRIDE` | `8` | versions between two full snapshots in a chain |
-| `--sync-wal` | `NC_WAL_SYNC=always` | `deferred` | fsync every commit |
-| `--no-workers` | `NC_WORKERS=false` | enabled | run without periodic workers; manual runs execute synchronously |
-| | `NC_RETENTION_DAYS` | `7` | metric retention horizon |
-| | `NC_METRICS_FLUSH_SECS` | `10` | flush period |
-| | `NC_CHECKPOINT_SECS` | `60` | checkpoint period |
-| | `NC_LOG` | `info` | tracing filter |
+| flag | env | default | accepted values / meaning |
+|------|-----|---------|---------------------------|
+| `--data-dir PATH` | `NC_DATA_DIR` | `./netchronicle-data` | non-empty path |
+| `--bind ADDR` | `NC_BIND` | `127.0.0.1:8080` | socket address (`IP:port`, `[::1]:8080` for IPv6) |
+| `--anchor-stride N` | `NC_ANCHOR_STRIDE` | `8` | integer `1..=1024`; versions between full snapshots |
+| `--sync-wal` | `NC_WAL_SYNC` | `deferred` | `always` or `deferred`; the flag forces `always` |
+| `--no-workers` | `NC_WORKERS` | `true` | boolean; the flag forces `false` and makes manual runs synchronous |
+| | `NC_COMPRESS_METRICS` | `true` | boolean; zstd-compress metric segments |
+| | `NC_CHANGE_RING` | `65536` | integer `1..=1048576`; change-feed entries kept in memory |
+| | `NC_WORKER_CONCURRENCY` | `2` | integer `1..=1024`; max concurrent job runs |
+| | `NC_MAX_BODY_BYTES` | `33554432` | integer `1..=1073741824` (1 B–1 GiB); request body ceiling |
+| | `NC_DEFAULT_LIMIT` | `1000` | integer `1..=100000`; default list page size (same cap as the API) |
+| | `NC_METRICS_FLUSH_SECS` | `10` | integer `1..=86400`; metric flush period |
+| | `NC_CHECKPOINT_SECS` | `60` | integer `1..=86400`; graph checkpoint period |
+| | `NC_CATALOG_PERSIST_SECS` | `30` | integer `1..=86400`; catalog persist period |
+| | `NC_RETENTION_SECS` | `300` | integer `1..=86400`; retention sweep period |
+| | `NC_RETENTION_DAYS` | `7` | integer `0..=3650`; metric retention horizon (`0` disables the sweep) |
+| | `NC_LEASE_MS` | `15000` | integer `50..=3600000`; worker lease duration (min matches the runtime) |
+| | `NC_LOG` | `info` | tracing filter; an invalid value warns on stderr and falls back to `info` (not fatal) |
+
+`netchronicle info` is **read-only by default**: it prints the resolved configuration plus
+`data_dir: {path, exists, initialized}`, `read_only: true`, `stats: null` and a note, without
+creating the directory, opening SQLite, taking the lock or writing job rows. Pass
+`netchronicle info --create` to explicitly open/create the data directory (writes `meta.db`/`engine/`
+and job rows) and print database stats.
+
+`netchronicle demo` seeds only a missing or empty data directory; it refuses a non-empty directory
+because the demo seed is not idempotent. `--force` explicitly appends (duplicating demo data), and
+`--windows N` is bounded to `1..=1000` (default `20`).
 
 ---
 
@@ -329,8 +359,10 @@ frontend/      NetChronicle Console: Topcoat v0.12.1 SSR frontend (see frontend/
 ```
 
 ```bash
-cargo test          # 84 tests: unit, engine integration, scheduler, HTTP
+cargo test          # 187 tests: unit, engine integration, scheduler, HTTP, CLI
+cargo test --workspace --all-features   # 260 tests incl. durability/crash recovery/concurrency
 cargo clippy --all-targets -- -D warnings
+./scripts/bench.sh --profile smoke     # short NC-015 performance gate (full: --profile full)
 ```
 
 ---
@@ -365,8 +397,14 @@ Research behind the console: [docs/research/topcoat-core.md](docs/research/topco
 
 This is an MVP that is honest about its edges:
 
-* `AS OF`/`DURING` scan every version chain — fine for tens of thousands of entities,
-  needs a per-entity interval index beyond that.
+* The measured baseline in [docs/performance.md](docs/performance.md) (release, Apple M4, 10,050
+  entities / 100,000 relations / 218,050 versions) puts AS OF at ~106–134 ms, DURING ~104 ms,
+  DIFF ~205 ms, TRAVERSE at 3.4 ms plain / 12.4 ms with a metric predicate, and PATH at 18.5 ms
+  hops / 23.4 ms metric. The known hotspot is the metric overlay (O(edges × series × windows)):
+  a 200-edge engine overlay took ~0.6 s, and the HTTP handler's need to materialise the whole
+  result before slicing a 10k-row page pushed a console overlay page to ~9.3 s. This is the
+  quantified target for NC-016 indexing/batch aggregation (and an API-level overlay budget);
+  see docs/performance.md for worst paths and thresholds.
 * No compaction yet; retention operates at segment granularity.
 * p99 is exact and therefore decoded from raw points; no sketches.
 * No authentication. Bind to loopback or put it behind a gateway.

@@ -31,7 +31,55 @@ use utoipa::OpenApi;
     info(
         title = "NetChronicle API",
         version = env!("CARGO_PKG_VERSION"),
-        description = "Temporal property graph API for infrastructure observability."
+        description = "Temporal property graph API for infrastructure observability. Request and response bodies are typed component schemas (with required fields, enums and pagination metadata); every non-2xx response uses the shared ErrorEnvelope. The OpenAPI document describes the same 17 JSON operations reported by GET /v1/capabilities."
     )
 )]
 pub(super) struct ApiDoc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openapi_document_builds_with_typed_components() {
+        let doc = ApiDoc::openapi();
+        let spec = serde_json::to_value(doc).unwrap();
+        let paths = spec["paths"].as_object().unwrap();
+        let operations: usize = paths
+            .values()
+            .map(|item| item.as_object().unwrap().len())
+            .sum();
+        assert_eq!(operations, 17, "17 JSON operations must be documented");
+
+        let schemas = spec["components"]["schemas"].as_object().unwrap();
+        assert!(schemas.contains_key("ErrorEnvelope"));
+        assert!(schemas.contains_key("AsOfResponse"));
+        assert!(schemas.contains_key("StatsResponse"));
+        assert!(schemas.contains_key("TraverseRequest"));
+        assert!(schemas.contains_key("PathRequest"));
+        assert_eq!(
+            schemas["ErrorEnvelope"]["required"],
+            serde_json::json!(["error"])
+        );
+        assert_eq!(
+            schemas["ErrorEnvelope"]["properties"]["error"]["required"],
+            serde_json::json!(["code", "message"])
+        );
+        assert_eq!(
+            schemas["ErrorEnvelope"]["properties"]["error"]["properties"]["code"]["type"],
+            "string"
+        );
+        assert_eq!(
+            schemas["EntitiesRequest"]["required"],
+            serde_json::json!(["entities"])
+        );
+        assert_eq!(
+            schemas["Direction"]["enum"],
+            serde_json::json!(["out", "in", "both"])
+        );
+        assert_eq!(
+            spec["paths"]["/v1/relations/{id}/metrics"]["get"]["parameters"][0]["name"],
+            "id"
+        );
+    }
+}

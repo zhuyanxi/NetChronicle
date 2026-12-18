@@ -43,6 +43,9 @@ cargo build --release
 ```
 
 服务启动后可访问 `http://127.0.0.1:8080/swagger` 打开交互式 API 文档并使用 **Try it out**。
+OpenAPI 3.1 文档（`/api-doc/openapi.json`）包含核心请求/响应与共享 `ErrorEnvelope` 的 typed component schema；
+`GET /v1/capabilities` 在 write/read/job 三组中列出全部 17 个 JSON 操作并另列 docs，`GET /v1/stats`
+把真正的 anchors/full_snapshots 与 delta versions、absence markers 分开统计。
 
 也可以用一条命令查看整个引擎的运行效果（无需服务器或客户端）：
 
@@ -58,8 +61,11 @@ DIFF +5 -> +16min: nodes +0/-0/~2  edges +0/-2/~0
 PATH api-1 -> db-1 at +5min: found=true hops=1 nodes=[1, 3]
 TRAVERSE api-1 at +8min where avg(rps) >= 180: 2 nodes
 TRAVERSE api-1 at +8min without a metric filter: 3 nodes
-storage: 33 versions (16 anchors = 48% full snapshots), 15 series, 1 segments, 300 points ingested
+storage: 33 versions (13 anchors = 39% full snapshots, 17 delta versions, 3 absent markers), 15 series, 1 segments, 300 points ingested
 ```
+
+`demo` 只接受不存在或空的数据目录；由于 seed 非幂等，复用非空目录会被拒绝。请换用新的 `--data-dir`，
+或显式传 `--force` 追加（会重复数据）；`--windows` 限定为 `1..=1000`。
 
 ---
 
@@ -253,19 +259,36 @@ curl -X POST localhost:8080/v1/jobs/metrics.flush/run
 
 ## 配置
 
-命令行标志优先级高于环境变量，环境变量优先级高于默认值。
+命令行标志（全部为全局标志，可放在子命令前后）优先级高于环境变量，环境变量优先级高于默认值。
+非法值以退出码 2 中止并指出出错的变量；空/纯空白环境变量视为未设置；数值越界直接拒绝而不是静默 clamp。
+布尔值接受 `true/false`、`1/0`、`yes/no`、`on/off`（大小写不敏感）。
 
-| 标志 | 环境变量 | 默认值 | 含义 |
-|------|---------|--------|------|
-| `--data-dir` | `NC_DATA_DIR` | `./netchronicle-data` | 数据目录 |
-| `--bind` | `NC_BIND` | `127.0.0.1:8080` | 监听地址 |
-| `--anchor-stride` | `NC_ANCHOR_STRIDE` | `8` | 同一版本链中两个完整快照之间的版本数 |
-| `--sync-wal` | `NC_WAL_SYNC=always` | `deferred` | 每次提交都执行 fsync |
-| `--no-workers` | `NC_WORKERS=false` | 已启用 | 不运行周期任务；手动触发改为同步执行 |
-| | `NC_RETENTION_DAYS` | `7` | 指标保留期限（天） |
-| | `NC_METRICS_FLUSH_SECS` | `10` | 刷新周期（秒） |
-| | `NC_CHECKPOINT_SECS` | `60` | 检查点周期（秒） |
-| | `NC_LOG` | `info` | tracing 过滤器 |
+| 标志 | 环境变量 | 默认值 | 允许值 / 含义 |
+|------|---------|--------|--------------|
+| `--data-dir PATH` | `NC_DATA_DIR` | `./netchronicle-data` | 非空路径 |
+| `--bind ADDR` | `NC_BIND` | `127.0.0.1:8080` | socket 地址（`IP:port`，IPv6 如 `[::1]:8080`） |
+| `--anchor-stride N` | `NC_ANCHOR_STRIDE` | `8` | 整数 `1..=1024`；两个完整快照之间的版本数 |
+| `--sync-wal` | `NC_WAL_SYNC` | `deferred` | `always` 或 `deferred`；标志强制 `always` |
+| `--no-workers` | `NC_WORKERS` | `true` | 布尔；标志强制 `false`，手动任务同步执行 |
+| | `NC_COMPRESS_METRICS` | `true` | 布尔；zstd 压缩指标 segment |
+| | `NC_CHANGE_RING` | `65536` | 整数 `1..=1048576`；内存中的 change-feed 条目数 |
+| | `NC_WORKER_CONCURRENCY` | `2` | 整数 `1..=1024`；最大并发任务数 |
+| | `NC_MAX_BODY_BYTES` | `33554432` | 整数 `1..=1073741824`（1 B–1 GiB）；请求体上限 |
+| | `NC_DEFAULT_LIMIT` | `1000` | 整数 `1..=100000`；列表默认页大小（与 API 上限一致） |
+| | `NC_METRICS_FLUSH_SECS` | `10` | 整数 `1..=86400`；指标 flush 周期 |
+| | `NC_CHECKPOINT_SECS` | `60` | 整数 `1..=86400`；图 checkpoint 周期 |
+| | `NC_CATALOG_PERSIST_SECS` | `30` | 整数 `1..=86400`；catalog persist 周期 |
+| | `NC_RETENTION_SECS` | `300` | 整数 `1..=86400`；retention 清扫周期 |
+| | `NC_RETENTION_DAYS` | `7` | 整数 `0..=3650`；指标保留期限（`0` 关闭清扫） |
+| | `NC_LEASE_MS` | `15000` | 整数 `50..=3600000`；worker lease 时长（下限与运行时一致） |
+| | `NC_LOG` | `info` | tracing 过滤器；非法值向 stderr 警告并回退 `info`（不致命） |
+
+`netchronicle info` 默认**只读**：输出解析后的完整配置与 `data_dir: {path, exists, initialized}`、
+`read_only: true`、`stats: null` 及说明，不创建目录、不打开 SQLite、不取锁、不写 job 行。显式传入
+`netchronicle info --create` 才会打开/创建数据目录（写 `meta.db`/`engine/` 与 job 行）并输出数据库统计。
+
+`netchronicle demo` 只接受不存在或空的数据目录；由于 demo seed 非幂等，它默认拒绝非空目录。
+`--force` 显式追加（会重复 demo 数据），`--windows N` 限制为 `1..=1000`（默认 `20`）。
 
 ---
 
@@ -282,8 +305,10 @@ docs/
 ```
 
 ```bash
-cargo test          # 84 个测试：单元、引擎集成、调度器、HTTP
+cargo test          # 187 个测试：单元、引擎集成、调度器、HTTP、CLI
+cargo test --workspace --all-features   # 260 个测试，含 durability/crash recovery/concurrency
 cargo clippy --all-targets -- -D warnings
+./scripts/bench.sh --profile smoke     # NC-015 短时性能门禁（full 用 --profile full）
 ```
 
 ---
@@ -292,7 +317,7 @@ cargo clippy --all-targets -- -D warnings
 
 这是一个明确说明自身边界的 MVP：
 
-* `AS OF` / `DURING` 会扫描每条版本链；对于数万个实体尚可，规模更大时需要按实体建立区间索引。
+* [docs/performance.md](docs/performance.md) 的实测基线（release、Apple M4、10,050 实体 / 100,000 关系 / 218,050 版本）显示：AS OF ~106–134 ms、DURING ~104 ms、DIFF ~205 ms、TRAVERSE 3.4 ms（无 metric）/12.4 ms（metric predicate）、PATH 18.5 ms（hops）/23.4 ms（metric）。已知热点是 metric overlay（O(edges × series × windows)）：200 条边的引擎 overlay 约 0.6 s，而 API 在分 10k 行页面前先物化完整结果，使 console overlay 页面约 9.3 s；这是 NC-016 索引/批量聚合与 API overlay 预算的量化目标，最差路径与阈值见 docs/performance.md。
 * 尚无压缩整理（compaction）；数据保留以数据段为粒度执行。
 * p99 是精确计算的，因此需要从原始数据点解码；目前没有使用近似草图。
 * 没有身份验证。请绑定到回环地址，或将服务置于网关之后。

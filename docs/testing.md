@@ -6,8 +6,9 @@
 
 | 层 | 位置 | 运行方式 | 说明 |
 |---|---|---|---|
-| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs`、`regressions.rs` | `cargo test --workspace` | 当前默认 143 passed + 0 ignored；`--all-features` 216 passed + 0 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录/调度租约/PATH/DURING/tx/changes/分页/错误信封回归已计入） |
-| 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 80 Rust tests + 209 smoke checks + 47 Playwright tests；详见 `frontend/docs/testing.md`，CI 接入见 NC-019 |
+| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs`、`regressions.rs`、`cli.rs` | `cargo test --workspace` | 当前默认 187 passed + 0 ignored；`--all-features` 260 passed + 0 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录/调度租约/PATH/DURING/tx/changes/分页/错误信封/CLI 配置/统计/OpenAPI 回归已计入） |
+| 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 80 Rust tests + 214 smoke checks + 47 Playwright tests；详见 `frontend/docs/testing.md`，CI 接入见 NC-019 |
+| 性能基准 | `crates/nc-core/examples/bench.rs`、`scripts/bench.sh` | `./scripts/bench.sh --profile smoke`（短门禁）；`--profile full`（手动基线） | NC-015：35 项测量、116 条断言、15 个校验和；smoke 约 0.4 s，full 约 2.4 s（10,050 实体/100,000 关系/218,050 版本）；基线见 `docs/performance.md`、`docs/performance-baseline.json` |
 | 查询/API 缺陷复现 | `crates/nc-server/tests/regressions.rs` | `cargo test -p nc-server --test regressions` | 原 9 个 P1 复现已全部修复并取消 `#[ignore]`（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；随默认套件运行 |
 | 崩溃/恢复复现 | `crates/nc-core/tests/durability.rs`、`crates/nc-server/tests/crash_recovery.rs` | 需要 `test-failpoints` feature，见下 | 写 WAL、快照、提交、目录与子进程崩溃 |
 | 并发/可见性复现 | `crates/nc-core/tests/concurrency.rs` | 需要 `test-failpoints` feature | checkpoint/flush/GC 并发与失败注入 |
@@ -38,11 +39,11 @@ cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 
 ## 3. 已知缺陷复现矩阵
 
-截至 2026-12-18，NC-002–NC-014 已修复，原有 9 个 P1 复现全部取消 `#[ignore]` 并转为回归（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；NC-012 新增 DURING/DIFF `tx`、指标时间边界，NC-013/014 新增查询结果分页/确定性/存在性契约、统一 JSON 错误信封与校验。当前 **0 个** `#[ignore]` 复现。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **216 passed / 0 ignored / 0 failed**，默认套件为 **143 passed / 0 ignored / 0 failed**；前端见 `frontend/docs/testing.md`（80 Rust tests + 209 smoke checks + 47 e2e）。
+截至 2026-12-18，NC-002–NC-015 与 NC-017–NC-018 已修复（NC-016、NC-019–NC-022 仍待办），原有 9 个 P1 复现全部取消 `#[ignore]` 并转为回归（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；NC-012 新增 DURING/DIFF `tx`、指标时间边界，NC-013/014 新增查询结果分页/确定性/存在性契约、统一 JSON 错误信封与校验，NC-015 建立性能基准，NC-017 修正 CLI/配置一致性，NC-018 修正 anchors 统计、OpenAPI schema、history 默认窗口与 capabilities。当前 **0 个** `#[ignore]` 复现。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **260 passed / 0 ignored / 0 failed**，默认套件为 **187 passed / 0 ignored / 0 failed**；前端见 `frontend/docs/testing.md`（80 Rust tests + 214 smoke checks + 47 e2e）。
 
 当前已知缺陷复现矩阵为空；后续任务（NC-012–NC-022）新增复现时再按同样格式登记。
 
-### 3.1 已修复回归（NC-002–NC-014）
+### 3.1 已修复回归（NC-002–NC-015、NC-017–NC-018）
 
 以下用例已取消 `#[ignore]` 并进入常规 feature-gated 套件，验证 WAL 重开追加、torn-tail 截断与损坏策略：
 
@@ -191,6 +192,27 @@ NC-014 回归（HTTP 错误信封与请求校验统一）：
 - **测试**：`nc-server/tests/http.rs` 新增 `extractor_and_method_failures_use_json_envelopes`（malformed JSON 400、错类型/缺字段 422、缺/错 content-type 415、缺 query 400、非法 path 参数 400、POST/DELETE/OPTIONS 405 + Allow、未知路由 404、未知字段忽略、`application/json; charset=utf-8`、小 body cap 413）与 `request_validation_covers_windows_steps_and_enums`（as-of overlay 窗口、history 窗口、负 step、空 name、traverse/path 枚举/窗口/metric/limit/max_depth 类型与未知字段忽略）。
 - **前端**：统一错误面板为 405/413/415/422 增加明确标题（方法不允许/body 过大/内容类型不支持/请求体被拒）并镜像状态与 `code`；新增 routes 测试覆盖四类状态面板与 Retry；`/api` 新增 “Errors and validation” 设计说明、更新 No CORS/OPTIONS 与 Metric windows 说明，移除旧双格式 caveat 表述；smoke/e2e 直接对真实 backend 断言 malformed JSON、错形状、缺 content-type、缺 query、非法 path、405、overlay 缺窗口、倒置 history 窗口的 JSON 信封。
 - **文档**：`docs/api.md` Errors 节重写错误码表（400/404/405/413/415/422/500/503）、校验规则与未知字段策略；architecture 加 §4.1/不变式 16；README/zh、frontend README、frontend/docs/testing 与 `/api` 同步。
+
+NC-015 回归（性能基准与规模测试基座，新增文件不改变现有测试语义）：
+
+- **基准基座**：新增 `crates/nc-core/examples/bench.rs` 自定义 release benchmark（无新增依赖）：确定性夹具生成、35 项测量、116 条 sanity 断言、15 个 FNV-1a 校验和、RSS 采样与 JSON 报告；`scripts/bench.sh` 一键构建运行，`--profile smoke|full`、`--out`、`--keep-dir`（保留可供真实 server/console 打开的数据目录），自动记录 rustc/cargo/CPU/OS/git。覆盖图批量写入与版本 churn、WAL 回放（checkpoint 前 reopen）、snapshot capture/encode/decode/save/load、AS OF（普通/metrics overlay）、DURING、DIFF、TRAVERSE（普通/metric）、PATH（hops/metric）、metrics ingest/flush/range/aggregate/downsample、GC、checkpoint、identity/index 查找。
+- **规模与基线**：`docs/performance-baseline.json` 为真实 full 运行（2026-12-18T14:43:34Z，Apple M4 release）：10,050 实体 / 100,000 关系 / 218,050 版本 / 31 commits / 9,000 series / 90,000 points；AS OF 106–134 ms、DURING 104 ms、DIFF 205 ms、TRAVERSE 3.4/12.4 ms（普通/metric）、PATH 18.5/23.4 ms（hops/metric）、200 边 engine overlay 611.6 ms、WAL replay 112.4 ms、checkpoint+reopen 81.4/36.8 ms、RSS 采样峰值 579.8 MiB。`docs/performance.md` 记录环境、命令、profile、最差路径（adjacency 全 key 扫描、interner 线性扫描、per-edge `series_of`/aggregate）、NC-016 量化阈值和风险。
+- **console 规模验收**：用 `--keep-dir` 的 10k 实体数据目录 + release backend（`--no-workers`、`NC_RETENTION_DAYS=0`）+ debug console 实测 `/`、`/graph`、`/graph` overlay、diff、`/traverse`、`/path`、`/metrics` 均 HTTP 200 且无超时；最慢为全量 overlay 页面 9.3 s（HTTP handler 先以 `usize::MAX` 取完整结果再分页，导致对 100,000 边而非返回的 200 边做 overlay）——记录为 NC-016/NC-021 量化目标。`scripts/bench.sh --profile smoke` 通过 116/116（约 0.4 s），full 约 2.4 s；fmt/clippy 对 baseline 文件通过。
+
+NC-017 回归（CLI/配置一致性）：
+
+- **严格配置解析**：`ServerConfig::from_lookup` 纯函数解析、`from_env`/`try_from_env` 返回 `Result`；合法/越界/非数字/非布尔不再静默回落或 clamp，非法 `NC_*` 退出码 2 并指明变量与范围；`NC_WAL_SYNC` 仅 `always|deferred`；布尔统一 `true/false|1/0|yes/no|on/off`。补全所有 `ServerConfig` 字段 env（`NC_COMPRESS_METRICS`、`NC_CHANGE_RING`、`NC_WORKER_CONCURRENCY`、`NC_MAX_BODY_BYTES`、`NC_DEFAULT_LIMIT`、`NC_CATALOG_PERSIST_SECS`、`NC_RETENTION_SECS`、`NC_LEASE_MS` 等，范围见 README 表）；`NC_LOG` 非法时 stderr 警告并回退 `info`。
+- **CLI**：`--data-dir`/`--bind`/`--anchor-stride`/`--sync-wal`/`--no-workers` 改为全局 option；`resolve_config` 实现 flag > env > default 并单元测试（`NC_ANCHOR_STRIDE=16 serve` 实测 `/v1/stats.config.anchor_stride=16`，`--anchor-stride 32` 覆盖 env）；`info` 默认只读（不创建目录/SQLite/job、不取锁，输出 config + data_dir 状态 + read_only），`info --create` 显式打开并输出 stats；`demo` 默认拒绝非空目录、`--force` 显式追加（非幂等）、`--windows` 1..=1000（默认 20）；日志改 stderr 以保持 `info` JSON/demo transcript stdout 干净。
+- **测试**：config 12 个单测、main 13 个单测、`crates/nc-server/tests/cli.rs` 12 个二进制集成测试（info 无副作用/现有目录保持不变、env 生效/覆盖、非法 env、demo 非空拒绝与 --force、windows 0/1001 拒绝）；`cargo test -p nc-server` 78、workspace 默认 187、all-features 260。
+- **文档**：README/README.zh 配置表补全（含范围）、全局 flag、`info`/`info --create`、`demo` fresh/`--force`/`--windows`、demo transcript 新统计；`frontend/README.md` 加 CLI 副作用说明；被审计的 frontend 脚本无需改动（`NC_RETENTION_DAYS=0`/`--no-workers`/`--data-dir`/`--bind` 仍有效）。
+
+NC-018 回归（统计、OpenAPI schema 与 API 文档细节）：
+
+- **anchors 修正**：`VersionBody::is_full_snapshot()`/`is_patch()`，`VersionChain::anchor_count()` 只计 Anchor（Absent 仍是重建边界）、`delta_count()` 只计 Patch、新增 `absent_count()`；`/v1/stats.graph` 新增 `full_snapshots`（=anchors）、`delta_versions`、`absent_markers`，`anchor_ratio = anchors/versions`，三者与 versions 守恒并在 snapshot/reopen 后保持。canonical 20 版本实测 `{anchors:14, full_snapshots:14, delta_versions:2, absent_markers:4, anchor_ratio:0.7}`；demo transcript 同步 `33 versions (13 anchors = 39% full snapshots, 17 delta versions, 3 absent markers)`。
+- **OpenAPI**：新增 `crates/nc-server/src/api/schema.rs`，请求 DTO 在 `dto.rs` derive `ToSchema`/`Serialize`；17 个 operation 的 200 响应全部改为 typed `$ref`（AsOfResponse/DuringResponse/DiffResponse/TraverseResponse/PathResponse/HistoryResponse/RelationMetricsResponse/ChangesResponse/StatsResponse/CapabilitiesResponse/HealthResponse/JobsResponse/JobDetailResponse/JobRunResponse/EntitiesResponse/RelationsResponse/MetricsResponse 等），非 200 响应全部 `$ref` 共享 `ErrorEnvelope`（required/error.code/message）；补必填字段、分页字段、`TimeSpec` oneOf integer|string、枚举 Direction/Aggregation/CompareOp/PathWeight/EntityOp/Resolution/ChangeKind；请求体 `$ref` EntitiesRequest/RelationsRequest/MetricsRequest/TraverseRequest/PathRequest；`/v1/relations/{id}/metrics` 统一 `{id}`；Swagger Try it out 保留。测试断言 components/required/enum/$ref，而非仅 paths 存在。
+- **history/capabilities**：history 默认 `to` 从 `now+1` 改为 `now`，默认窗口 `[now-1h, now)`；capabilities 的 `read_endpoints` 追加 jobs（共 12），新增 `job_endpoints`(3) 与 `docs_endpoints`(3) 并加覆盖全部 17 JSON 操作的 note（write+read+job 覆盖 16，capabilities 自身在 docs list）；测试断言列表与并集。
+- **前端**：`GraphStats` 增加 full_snapshots/delta_versions/absent_markers，概览改为 `14 anchors · 70.0% full snapshots · 4 absent markers`；`Capabilities` 增加 job_endpoints/docs_endpoints，`/api` 渲染四组 endpoint 并删除 “read list omits jobs”“lacks component schemas” 旧 caveat，更新 OpenAPI/ErrorEnvelope 说明；fixtures（stats/capabilities）与 pages/routes 断言同步，smoke 214/214、e2e 47/47（31.3 s）；截图已重新生成并人工审阅（home、api 等）。
+- **文档**：`docs/api.md` 增加 OpenAPI 文档节、改正 anchors/stats 示例与守恒说明、capabilities 完整示例/覆盖关系、history 默认窗口、relation metrics `{id}`；architecture 不变式 17–19；inventory 顶部 post-audit 注记与旧数字标注；README/zh、frontend README/testing 同步。
 
 ### 3.2 通过的基线用例
 

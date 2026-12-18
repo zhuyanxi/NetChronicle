@@ -1310,19 +1310,29 @@ impl GraphStore {
     /// Current stats snapshot.
     pub fn stats(&self) -> GraphStats {
         let g = self.inner.read();
+        let mut anchors = 0u64;
+        let mut delta_versions = 0u64;
+        let mut absent_markers = 0u64;
+        // Absence markers are anchor boundaries for reconstruction but are not
+        // full snapshots, so count each body kind explicitly.
+        for chain in g
+            .entities
+            .values()
+            .map(|e| &e.chain)
+            .chain(g.relations.values().map(|r| &r.chain))
+        {
+            anchors += chain.anchor_count() as u64;
+            delta_versions += chain.delta_count() as u64;
+            absent_markers += chain.absent_count() as u64;
+        }
         GraphStats {
             entities: g.entities.len(),
             relations: g.relations.len(),
             versions: g.total_versions,
-            anchors: g
-                .entities
-                .values()
-                .map(|e| e.chain.anchor_count())
-                .sum::<usize>() as u64
-                + g.relations
-                    .values()
-                    .map(|r| r.chain.anchor_count())
-                    .sum::<usize>() as u64,
+            anchors,
+            full_snapshots: anchors,
+            delta_versions,
+            absent_markers,
             commit_seq: g.commit_seq,
             interned_symbols: g.interner.len(),
             adjacency_entries: g.out_adj.values().map(|v| v.len()).sum(),
@@ -1661,8 +1671,14 @@ pub struct GraphStats {
     pub relations: usize,
     /// Total versions across all chains.
     pub versions: u64,
-    /// Anchor versions (full snapshots).
+    /// True Anchor versions (full snapshots). Absence markers are excluded.
     pub anchors: u64,
+    /// Explicit alias of `anchors`: true full-snapshot versions only.
+    pub full_snapshots: u64,
+    /// Incremental [`crate::graph::chain::VersionBody::Patch`] versions.
+    pub delta_versions: u64,
+    /// Explicit disappearance markers (not full snapshots).
+    pub absent_markers: u64,
     /// Last commit sequence.
     pub commit_seq: u64,
     /// Interned symbol count.
@@ -2046,5 +2062,81 @@ mod tests {
         let page = empty.change_page(ChangeCursor::start(), 10);
         assert!(!page.gap);
         assert!(page.oldest_cursor.is_none());
+    }
+
+    #[test]
+    fn stats_separate_full_snapshots_patches_and_absent_markers() {
+        use crate::graph::snapshot::GraphSnapshot;
+
+        let store = GraphStore::new(2, 16);
+        let entity = |key: &str, vt_from: Tick, props: Option<Props>| EntityEvent {
+            entity: EntityRef::new("pod", key),
+            vt_from,
+            vt_to: None,
+            props,
+            ingest_ts: vt_from,
+        };
+        let props = |v: &str| {
+            let mut p = Props::new();
+            p.insert("v".into(), PropValue::Str(v.into()));
+            p
+        };
+        let relation = |vt_from: Tick, props: Option<Props>| RelationEvent {
+            src: EntityRef::new("pod", "A"),
+            dst: EntityRef::new("pod", "B"),
+            rel_type: "calls".into(),
+            vt_from,
+            vt_to: None,
+            props,
+            ingest_ts: vt_from,
+            auto_create_entities: true,
+        };
+
+        // A: anchor, patch, absent marker, anchor. B: one anchor.
+        store
+            .commit(
+                &[
+                    entity("A", 100, Some(props("1"))),
+                    entity("B", 100, Some(props("1"))),
+                ],
+                &[],
+            )
+            .unwrap();
+        store
+            .commit(&[entity("A", 200, Some(props("2")))], &[])
+            .unwrap();
+        store.commit(&[entity("A", 300, None)], &[]).unwrap();
+        store
+            .commit(&[entity("A", 400, Some(props("3")))], &[])
+            .unwrap();
+        // Relation: anchor then absent marker.
+        store
+            .commit(&[], &[relation(100, Some(props("r")))])
+            .unwrap();
+        store.commit(&[], &[relation(200, None)]).unwrap();
+
+        let stats = store.stats();
+        assert_eq!(stats.entities, 2);
+        assert_eq!(stats.relations, 1);
+        assert_eq!(stats.versions, 7);
+        assert_eq!(stats.anchors, 4, "A has 2, B has 1, relation has 1");
+        assert_eq!(stats.full_snapshots, stats.anchors);
+        assert_eq!(stats.delta_versions, 1);
+        assert_eq!(stats.absent_markers, 2);
+        assert_eq!(
+            stats.anchors + stats.delta_versions + stats.absent_markers,
+            stats.versions
+        );
+
+        // Snapshot round-trip must preserve the per-body counters.
+        let snapshot = store.read(GraphSnapshot::capture);
+        let restored = GraphStore::from_inner(snapshot.into_inner(2), 2, 16, None);
+        let restored_stats = restored.stats();
+        assert_eq!(restored_stats.versions, stats.versions);
+        assert_eq!(restored_stats.anchors, stats.anchors);
+        assert_eq!(restored_stats.full_snapshots, stats.full_snapshots);
+        assert_eq!(restored_stats.delta_versions, stats.delta_versions);
+        assert_eq!(restored_stats.absent_markers, stats.absent_markers);
+        assert_eq!(restored_stats.commit_seq, stats.commit_seq);
     }
 }

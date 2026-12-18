@@ -328,9 +328,10 @@ async fn overview(cx: &Cx) -> Result<impl View> {
                 let started_ago = format_relative(data.health.started_at, now);
                 let uptime = format_span_us(now.saturating_sub(data.health.started_at));
                 let versions_hint = format!(
-                    "{} anchors · {} full snapshots",
-                    graph.anchors,
-                    format_percent(graph.anchor_ratio)
+                    "{} anchors · {} full snapshots · {} absent markers",
+                    graph.full_snapshots,
+                    format_percent(graph.anchor_ratio),
+                    graph.absent_markers
                 );
                 let series_hint = format!(
                     "{} segments · {} buffered points",

@@ -58,9 +58,30 @@ impl VersionBody {
     }
 
     /// True when reconstructing this version requires no earlier version.
+    ///
+    /// An [`VersionBody::Absent`] marker is also an anchor boundary: it carries
+    /// the empty state and reconstruction stops there. Callers that count
+    /// *full snapshots* must use [`Self::is_full_snapshot`] instead, because an
+    /// absence marker is not a snapshot of any properties.
     #[inline]
     pub fn is_anchor(&self) -> bool {
         !matches!(self, VersionBody::Patch(_))
+    }
+
+    /// True only for a full property snapshot ([`VersionBody::Anchor`]).
+    ///
+    /// Disappearance markers (`Absent`) are anchor boundaries for
+    /// reconstruction but are **not** full snapshots and must not be counted
+    /// as such in statistics.
+    #[inline]
+    pub fn is_full_snapshot(&self) -> bool {
+        matches!(self, VersionBody::Anchor(_))
+    }
+
+    /// True for an incremental property patch ([`VersionBody::Patch`]).
+    #[inline]
+    pub fn is_patch(&self) -> bool {
+        matches!(self, VersionBody::Patch(_))
     }
 }
 
@@ -175,14 +196,26 @@ impl VersionChain {
         self.versions.last().map(|v| v.commit_seq).unwrap_or(0)
     }
 
-    /// Number of anchor versions (used by the compression report in /v1/stats).
+    /// Number of true full-snapshot versions (used by the compression report
+    /// in `/v1/stats`).
+    ///
+    /// Disappearance markers are anchor boundaries for reconstruction
+    /// ([`Self::is_anchor`]) but are not counted here; see [`Self::absent_count`].
     pub fn anchor_count(&self) -> usize {
-        self.versions.iter().filter(|v| v.body.is_anchor()).count()
+        self.versions
+            .iter()
+            .filter(|v| v.body.is_full_snapshot())
+            .count()
     }
 
-    /// Number of delta versions.
+    /// Number of incremental patch versions.
     pub fn delta_count(&self) -> usize {
-        self.versions.iter().filter(|v| !v.body.is_anchor()).count()
+        self.versions.iter().filter(|v| v.body.is_patch()).count()
+    }
+
+    /// Number of explicit disappearance markers.
+    pub fn absent_count(&self) -> usize {
+        self.versions.iter().filter(|v| v.body.is_absent()).count()
     }
 
     /// Reconstructs the materialised state of version `idx`.
@@ -633,6 +666,41 @@ mod tests {
         assert_eq!(c.anchor_count(), 4, "12 versions with stride 3");
         assert_eq!(c.delta_count(), 8);
         assert_eq!(c.as_of(1100, None).unwrap().props["n"], s("11"));
+    }
+
+    #[test]
+    fn anchors_exclude_absence_markers_and_reconstruction_still_works() {
+        let mut c = VersionChain::new(2);
+        // anchor, patch, absent marker, anchor, patch
+        c.insert(100, None, 1, 100, Some(p(&[("gen", "1")])))
+            .unwrap();
+        c.insert(200, None, 2, 200, Some(p(&[("gen", "1"), ("v", "2")])))
+            .unwrap();
+        c.insert(300, None, 3, 300, None).unwrap();
+        c.insert(400, None, 4, 400, Some(p(&[("gen", "2")])))
+            .unwrap();
+        c.insert(500, None, 5, 500, Some(p(&[("gen", "2"), ("v", "3")])))
+            .unwrap();
+
+        assert_eq!(c.len(), 5);
+        assert_eq!(c.anchor_count(), 2, "only Anchor bodies are full snapshots");
+        assert_eq!(c.delta_count(), 2, "only Patch bodies are deltas");
+        assert_eq!(c.absent_count(), 1);
+
+        // The absence marker still terminates reconstruction at an empty state.
+        assert!(c.versions()[2].body.is_absent());
+        assert!(c.versions()[2].body.is_anchor());
+        assert!(!c.versions()[2].body.is_full_snapshot());
+        assert_eq!(c.as_of(250, None).unwrap().props["gen"], s("1"));
+        assert!(c.as_of(350, None).is_none());
+        assert_eq!(c.as_of(450, None).unwrap().props["gen"], s("2"));
+        assert_eq!(c.as_of(550, None).unwrap().props["v"], s("3"));
+
+        let restored = VersionChain::restore(c.versions().to_vec(), 2);
+        assert_eq!(restored.anchor_count(), 2);
+        assert_eq!(restored.delta_count(), 2);
+        assert_eq!(restored.absent_count(), 1);
+        assert_eq!(restored.as_of(550, None).unwrap().props["v"], s("3"));
     }
 
     #[test]
