@@ -383,6 +383,8 @@ impl ApiClient {
         from: Option<&str>,
         to: Option<&str>,
         tx: Option<u64>,
+        cursor: Option<&str>,
+        limit: Option<usize>,
     ) -> Result<HistoryResponse, ApiError> {
         let path = format!(
             "/v1/entities/{}/{}/history",
@@ -398,6 +400,12 @@ impl ApiClient {
         }
         if let Some(tx) = tx {
             query.push(("tx", tx.to_string()));
+        }
+        if let Some(cursor) = cursor.filter(|value| !value.is_empty()) {
+            query.push(("cursor", cursor.to_string()));
+        }
+        if let Some(limit) = limit {
+            query.push(("limit", limit.to_string()));
         }
         let value = self.get(&path, &query).await?;
         self.decode(value, &path)
@@ -488,6 +496,8 @@ pub struct AsOfQuery {
     pub kind: Option<String>,
     pub rel: Option<String>,
     pub limit: Option<usize>,
+    /// Opaque offset cursor over the combined nodes-then-edges row stream.
+    pub cursor: Option<String>,
     pub metrics: bool,
     pub from: Option<String>,
     pub to: Option<String>,
@@ -511,6 +521,9 @@ impl AsOfQuery {
         if let Some(limit) = self.limit {
             pairs.push(("limit", limit.to_string()));
         }
+        if let Some(cursor) = &self.cursor {
+            pairs.push(("cursor", cursor.clone()));
+        }
         if self.metrics {
             if let (Some(from), Some(to)) = (&self.from, &self.to) {
                 pairs.push(("metrics", "true".to_string()));
@@ -530,6 +543,8 @@ pub struct DuringQuery {
     pub kind: Option<String>,
     pub rel: Option<String>,
     pub limit: Option<usize>,
+    /// Opaque offset cursor over the combined nodes-then-edges row stream.
+    pub cursor: Option<String>,
     /// Transaction-time belief; filters topology only (metrics have no tx).
     pub tx: Option<u64>,
 }
@@ -546,6 +561,9 @@ impl DuringQuery {
         if let Some(limit) = self.limit {
             pairs.push(("limit", limit.to_string()));
         }
+        if let Some(cursor) = &self.cursor {
+            pairs.push(("cursor", cursor.clone()));
+        }
         if let Some(tx) = self.tx {
             pairs.push(("tx", tx.to_string()));
         }
@@ -560,6 +578,9 @@ pub struct DiffQuery {
     pub t2: String,
     pub kind: Option<String>,
     pub rel: Option<String>,
+    pub limit: Option<usize>,
+    /// Opaque offset cursor over node deltas then edge deltas.
+    pub cursor: Option<String>,
     /// Transaction-time belief applied to both snapshots and endpoint liveness.
     pub tx: Option<u64>,
 }
@@ -572,6 +593,12 @@ impl DiffQuery {
         }
         if let Some(rel) = &self.rel {
             pairs.push(("rel", rel.clone()));
+        }
+        if let Some(limit) = self.limit {
+            pairs.push(("limit", limit.to_string()));
+        }
+        if let Some(cursor) = &self.cursor {
+            pairs.push(("cursor", cursor.clone()));
         }
         if let Some(tx) = self.tx {
             pairs.push(("tx", tx.to_string()));

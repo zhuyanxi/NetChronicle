@@ -439,6 +439,32 @@ open-ended edge cannot appear after an endpoint died, and endpoint gaps split or
 existence. History uses the same positive-length resolved intervals (including explicit absence
 markers), so AS OF, DURING and history at the same `tx` agree on same-`vt_from` corrections.
 
+### 4.1 Deterministic pages and the existence contract
+
+Query results are lists of rows, so they share one deterministic page contract. Graph-shaped
+results stream nodes (or node deltas) sorted by dense id and then edges (or edge deltas) sorted
+by id; BFS orders adjacent edges by relation id and seeds starts in request order; Dijkstra
+ties break on relation id. `limit` caps one page of that stream (combined nodes+edges for
+AS OF/DURING, deltas for DIFF, visited nodes for TRAVERSE, versions for history); an offset
+cursor (`cursor`/`next_cursor`, with numeric `offset` aliases) addresses the next page.
+`has_more` is exact — a lookahead row past the limit is discovered, so an exact-fit page is
+never marked `truncated`. Nodes precede edges, so a page cut inside the node section carries no
+edges (no dangling references); every row appears once when following `next_cursor`. PATH is a
+single deterministic route and is not paginated. The HTTP layer reads the complete ordered
+result once (or a bounded lookahead for TRAVERSE), slices the requested page and reports exact
+`total`/`count` metadata.
+
+TRAVERSE starts and PATH endpoints must exist at the requested `at`/`tx`; an unknown identity
+or one absent at that instant is `404 not_found`, checked before the engine runs. This closes
+the ghost-vertex/`found: true` cases (for example an absent `src == dst`). At the HTTP boundary
+every failure — including query/path/JSON extractor rejections, body limits, wrong content
+types and wrong methods — is rendered as the same `{error:{code,message}}` envelope with a
+JSON content type and a specific status/code (400 `invalid_argument`, 422 `invalid_body`,
+415 `unsupported_media_type`, 413 `payload_too_large`, 405 `method_not_allowed`, plus the
+handler-defined 404/500/503 codes). Unknown query parameters and unknown JSON fields are
+ignored for forward compatibility; known invalid values and inconsistent windows are explicit
+4xx errors. Validation details live in `docs/api.md`.
+
 ## 5. Concurrency
 
 * The graph is behind one `parking_lot::RwLock`. A commit holds the write lock for the whole
@@ -558,6 +584,14 @@ terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding 
     with one `tx` for both DIFF snapshots). Metric samples have no commit dimension and are
     latest-wins; metric overlays, predicates and weights always aggregate the samples currently
     stored in the requested window, and `/v1/relations/{id}/metrics` has no `tx` parameter.
+15. **Query pages are deterministic and exact.** Nodes/deltas are sorted by id before edges,
+    adjacency by relation id, and `limit` caps one combined/primary row stream. `has_more` (and
+    its legacy alias `truncated`) is true only when a real lookahead row exists; every page is
+    addressed by an offset cursor and the whole result can be walked once without duplicates or
+    dangling edges.
+16. **All API failures share one JSON envelope.** Extractor rejections (query/path/JSON/body
+    limit), wrong methods and handler errors use `{error:{code,message}}` with an explicit
+    status/code; the server never falls back to plain-text or empty error bodies.
 
 ## 8. File formats at a glance
 

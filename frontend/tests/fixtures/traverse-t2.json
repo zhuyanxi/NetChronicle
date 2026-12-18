@@ -1,1 +1,1 @@
-{"as_of":1705314840000000,"edges":[2],"examined":2,"nodes":[{"depth":0,"id":1,"path":[1],"via":null},{"depth":1,"id":4,"path":[1,4],"via":2}],"truncated":false,"tx":null}
+{"as_of":1705314840000000,"edges":[2],"examined":2,"nodes":[{"depth":0,"id":1,"path":[1],"via":null},{"depth":1,"id":4,"path":[1,4],"via":2}],"truncated":false,"tx":null,"start_count":1,"cursor":"0","next_cursor":null,"offset":0,"next_offset":null,"limit":1000,"total":2,"count":2,"has_more":false}

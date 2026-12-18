@@ -26,6 +26,7 @@ use crate::api::dto::{
     EntitiesRequest, EntityEventDto, MetricsRequest, RelationEventDto, RelationsRequest,
 };
 use crate::api::error::ApiError;
+use crate::api::extract::ApiJson;
 use crate::state::AppState;
 
 fn props_of(props: &Option<BTreeMap<String, nc_core::PropValue>>) -> Option<Props> {
@@ -123,7 +124,7 @@ fn to_relation_event(dto: &RelationEventDto, now: i64) -> Result<RelationEvent, 
 )]
 pub async fn post_entities(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<EntitiesRequest>,
+    ApiJson(req): ApiJson<EntitiesRequest>,
 ) -> Result<Json<Value>, ApiError> {
     if req.entities.is_empty() {
         return Err(ApiError::bad_request("entities must not be empty"));
@@ -168,7 +169,7 @@ pub async fn post_entities(
 )]
 pub async fn post_relations(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<RelationsRequest>,
+    ApiJson(req): ApiJson<RelationsRequest>,
 ) -> Result<Json<Value>, ApiError> {
     if req.relations.is_empty() {
         return Err(ApiError::bad_request("relations must not be empty"));
@@ -216,7 +217,7 @@ pub async fn post_relations(
 )]
 pub async fn post_metrics(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<MetricsRequest>,
+    ApiJson(req): ApiJson<MetricsRequest>,
 ) -> Result<Json<Value>, ApiError> {
     if req.samples.is_empty() && req.series.is_empty() {
         return Err(ApiError::bad_request(

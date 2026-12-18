@@ -1271,6 +1271,10 @@ async fn api_page_renders_capabilities_endpoints_and_caveats() {
             "Topology tx and metric time",
             "no tx parameter",
             "metrics: valid-time only",
+            "Query pagination and ordering",
+            "Errors and validation",
+            "method_not_allowed",
+            "payload_too_large",
             "Metric windows",
             "hops == edges.length",
             "retention.gc",
@@ -1299,4 +1303,190 @@ async fn api_page_backend_error_mirrors_status() {
             "Retry",
         ],
     );
+}
+
+#[tokio::test]
+async fn traverse_paginates_nodes_without_false_positive_truncation() {
+    let app = TestApp::new();
+    let base = format!(
+        "/traverse?start={}&at={}&max_depth=2&direction=out&limit=1",
+        enc("container:docker://api-7d9"),
+        enc(K8)
+    );
+    let page1 = app.get(&base).await;
+    assert_eq!(page1.status, StatusCode::OK);
+    assert_contains(
+        &page1.body,
+        &["nodes 1–1 of 3", "more pages", "Next page", "Visited nodes"],
+    );
+    for stale in [
+        "false positive",
+        "Traversal may be truncated",
+        "truncated · raise limit",
+    ] {
+        assert!(
+            !page1.body.contains(stale),
+            "stale truncation caveat {stale:?} must be gone"
+        );
+    }
+    assert!(!page1.body.contains("First page"));
+    let request = app
+        .backend
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|request| request.path == "/v1/query/traverse")
+        .expect("traverse request");
+    assert!(request.body.contains("\"limit\":1"), "{}", request.body);
+    assert!(
+        request.body.contains("\"cursor\":\"0\""),
+        "{}",
+        request.body
+    );
+
+    let page2 = app.get(&format!("{base}&cursor=1")).await;
+    assert_eq!(page2.status, StatusCode::OK);
+    assert_contains(
+        &page2.body,
+        &[
+            "nodes 2–2 of 3",
+            "First page",
+            "Previous page",
+            "Next page",
+            "docker://db-1",
+            "limit=1",
+            "cursor=2",
+        ],
+    );
+    let request = app
+        .backend
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|request| request.path == "/v1/query/traverse")
+        .expect("traverse page 2 request");
+    assert!(
+        request.body.contains("\"cursor\":\"1\""),
+        "{}",
+        request.body
+    );
+
+    let last = app.get(&format!("{base}&cursor=2")).await;
+    assert_eq!(last.status, StatusCode::OK);
+    assert_contains(&last.body, &["nodes 3–3 of 3", "Previous page"]);
+    assert!(!last.body.contains("Next page"));
+    assert!(!last.body.contains("more pages"));
+
+    let exact = app
+        .get(&format!(
+            "/traverse?start={}&at={}&max_depth=2&direction=out&limit=3",
+            enc("container:docker://api-7d9"),
+            enc(K8)
+        ))
+        .await;
+    assert_eq!(exact.status, StatusCode::OK);
+    assert_contains(&exact.body, &["nodes 1–3 of 3"]);
+    assert!(!exact.body.contains("Next page"));
+    assert!(!exact.body.contains("more pages"));
+
+    // A malformed cursor is rejected locally and never sent to the backend.
+    let before = app
+        .backend
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/v1/query/traverse")
+        .count();
+    let bad = app.get(&format!("{base}&cursor=oops")).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_contains(
+        &bad.body,
+        &[
+            "Check the query fields",
+            "cursor must be a non-negative whole number",
+        ],
+    );
+    let after = app
+        .backend
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/v1/query/traverse")
+        .count();
+    assert_eq!(after, before, "invalid cursor must not call the backend");
+}
+
+#[tokio::test]
+async fn history_paginates_versions_and_preserves_window_and_tx() {
+    let app = TestApp::new();
+    let base = format!(
+        "/history?kind=container&key={}&from=0&to=1705315200000000&limit=1",
+        enc("docker://api-7d9")
+    );
+    let page1 = app.get(&base).await;
+    assert_eq!(page1.status, StatusCode::OK);
+    assert_contains(
+        &page1.body,
+        &["3 versions", "versions 1–1 of 3", "more pages", "Next page"],
+    );
+    let request = app
+        .backend
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|request| request.path.ends_with("/history"))
+        .expect("history request");
+    assert_eq!(request.query("cursor"), Some("0"));
+    assert_eq!(request.query("limit"), Some("1"));
+    assert_eq!(request.query("from"), Some("1970-01-01T00:00:00Z"));
+
+    let page2 = app.get(&format!("{base}&cursor=1")).await;
+    assert_eq!(page2.status, StatusCode::OK);
+    assert_contains(
+        &page2.body,
+        &[
+            "3 versions",
+            "versions 2–2 of 3",
+            "First page",
+            "Previous page",
+            "Next page",
+            "limit=1",
+            "cursor=2",
+        ],
+    );
+
+    let last = app.get(&format!("{base}&cursor=2")).await;
+    assert_eq!(last.status, StatusCode::OK);
+    assert_contains(&last.body, &["versions 3–3 of 3", "Previous page"]);
+    assert!(!last.body.contains("Next page"));
+
+    let exact = app
+        .get(&format!(
+            "/history?kind=container&key={}&from=0&to=1705315200000000&limit=3",
+            enc("docker://api-7d9")
+        ))
+        .await;
+    assert_eq!(exact.status, StatusCode::OK);
+    assert_contains(&exact.body, &["versions 1–3 of 3"]);
+    assert!(!exact.body.contains("Next page"));
+
+    // A tx / limit / cursor combination is echoed into the next-page link.
+    let with_tx = app.get(&format!("{base}&tx=1&cursor=1")).await;
+    assert_eq!(with_tx.status, StatusCode::OK);
+    assert_contains(&with_tx.body, &["tx 1", "limit=1", "cursor=2"]);
+
+    let before = app
+        .backend
+        .requests()
+        .iter()
+        .filter(|request| request.path.ends_with("/history"))
+        .count();
+    let bad = app.get(&format!("{base}&cursor=bad")).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_contains(&bad.body, &["cursor must be a non-negative whole number"]);
+    let after = app
+        .backend
+        .requests()
+        .iter()
+        .filter(|request| request.path.ends_with("/history"))
+        .count();
+    assert_eq!(after, before, "invalid cursor must not call the backend");
 }

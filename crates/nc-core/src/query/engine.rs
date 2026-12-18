@@ -337,6 +337,7 @@ impl<'a> QueryEngine<'a> {
                         .collect(),
                 )
             };
+            let mut nodes: Vec<NodeRow> = Vec::new();
             for (id, rec) in g.entities.iter() {
                 if let Some(set) = &kind_set {
                     if !set.contains(&rec.kind.0) {
@@ -344,7 +345,7 @@ impl<'a> QueryEngine<'a> {
                     }
                 }
                 if let Some(view) = rec.chain.as_of(at, tx) {
-                    out.nodes.push(NodeRow {
+                    nodes.push(NodeRow {
                         id: id.0,
                         kind: g.name_of(rec.kind.0).to_string(),
                         key: rec.key.clone(),
@@ -352,12 +353,11 @@ impl<'a> QueryEngine<'a> {
                         vt_to: view.vt_to,
                         props: view.props,
                     });
-                    if out.nodes.len() >= limit {
-                        out.truncated = true;
-                        break;
-                    }
                 }
             }
+            // Stable output: dense ids ascending, independent of HashMap order.
+            nodes.sort_by_key(|node| node.id);
+            let mut edges: Vec<EdgeRow> = Vec::new();
             for (id, rec) in g.relations.iter() {
                 if let Some(set) = &rel_set {
                     if !set.contains(&rec.rel_type.0) {
@@ -368,7 +368,7 @@ impl<'a> QueryEngine<'a> {
                     if !endpoints_present(g, rec, at, tx) {
                         continue;
                     }
-                    out.edges.push(EdgeRow {
+                    edges.push(EdgeRow {
                         id: id.0,
                         src: rec.src.0,
                         dst: rec.dst.0,
@@ -378,12 +378,15 @@ impl<'a> QueryEngine<'a> {
                         props: view.props,
                         metrics: None,
                     });
-                    if out.edges.len() >= limit {
-                        out.truncated = true;
-                        break;
-                    }
                 }
             }
+            edges.sort_by_key(|edge| edge.id);
+            // `limit` is one cap over the combined row stream: nodes first
+            // (ascending id), then edges (ascending id). When nodes are cut,
+            // no edge is returned, so a page never carries a dangling edge.
+            out.truncated = apply_row_limit(&mut nodes, &mut edges, limit);
+            out.nodes = nodes;
+            out.edges = edges;
         });
 
         if with_metrics {
@@ -472,6 +475,7 @@ impl<'a> QueryEngine<'a> {
                 .keys()
                 .map(|id| (*id, entity_present_intervals(g, *id, tx)))
                 .collect();
+            let mut nodes: Vec<NodeRow> = Vec::new();
             for (id, rec) in g.entities.iter() {
                 if !kinds.is_empty() && !kinds.iter().any(|k| k == g.name_of(rec.kind.0)) {
                     continue;
@@ -486,7 +490,7 @@ impl<'a> QueryEngine<'a> {
                     .into_iter()
                     .find(|v| v.present)
                 {
-                    out.nodes.push(NodeRow {
+                    nodes.push(NodeRow {
                         id: id.0,
                         kind: g.name_of(rec.kind.0).to_string(),
                         key: rec.key.clone(),
@@ -494,12 +498,10 @@ impl<'a> QueryEngine<'a> {
                         vt_to: view.vt_to,
                         props: view.props,
                     });
-                    if out.nodes.len() >= limit {
-                        out.truncated = true;
-                        break;
-                    }
                 }
             }
+            nodes.sort_by_key(|node| node.id);
+            let mut edges: Vec<EdgeRow> = Vec::new();
             for (id, rec) in g.relations.iter() {
                 if !rel_types.is_empty()
                     && !rel_types.iter().any(|k| k == g.name_of(rec.rel_type.0))
@@ -520,7 +522,7 @@ impl<'a> QueryEngine<'a> {
                             .map(|interval| (view, interval))
                     });
                 if let Some((view, (vt_from, vt_to))) = chosen {
-                    out.edges.push(EdgeRow {
+                    edges.push(EdgeRow {
                         id: id.0,
                         src: rec.src.0,
                         dst: rec.dst.0,
@@ -530,12 +532,12 @@ impl<'a> QueryEngine<'a> {
                         props: view.props,
                         metrics: None,
                     });
-                    if out.edges.len() >= limit {
-                        out.truncated = true;
-                        break;
-                    }
                 }
             }
+            edges.sort_by_key(|edge| edge.id);
+            out.truncated = apply_row_limit(&mut nodes, &mut edges, limit);
+            out.nodes = nodes;
+            out.edges = edges;
         });
         Ok(out)
     }
@@ -660,6 +662,9 @@ impl<'a> QueryEngine<'a> {
                     }
                 }
             }
+            // Stable delta order: dense ids ascending for both lists.
+            out.nodes.sort_by_key(|node| node.id);
+            out.edges.sort_by_key(|edge| edge.id);
         });
         Ok(out)
     }
@@ -686,6 +691,23 @@ impl<'a> QueryEngine<'a> {
             .unwrap_or((at, at));
         let mut out = TraversalResult::default();
         let mut metric_cache: HashMap<u64, Option<f64>> = HashMap::new();
+        // Starts are seeds in request order; duplicates collapse to their first
+        // occurrence. Returning a subset of starts for a page is not a valid
+        // traversal, so more seeds than the node limit is an explicit error
+        // rather than a silently truncated walk.
+        let mut seen_starts: HashSet<u64> = HashSet::new();
+        let mut unique_starts: Vec<u64> = Vec::new();
+        for start in starts {
+            if seen_starts.insert(*start) {
+                unique_starts.push(*start);
+            }
+        }
+        if unique_starts.len() > max_nodes {
+            return Err(NcError::Invalid(format!(
+                "start count {} exceeds limit {max_nodes}; raise limit or split the request",
+                unique_starts.len()
+            )));
+        }
 
         self.graph.read(|g| {
             let rel_ids: Option<HashSet<u32>> = if rel_types.is_empty() {
@@ -701,26 +723,31 @@ impl<'a> QueryEngine<'a> {
             };
             let mut seen: HashSet<u64> = HashSet::new();
             let mut queue: VecDeque<(u64, u8, Vec<u64>)> = VecDeque::new();
-            for s in starts {
-                if seen.insert(*s) {
-                    queue.push_back((*s, 0, vec![*s]));
-                    out.nodes.push(VisitedNode {
-                        id: *s,
-                        depth: 0,
-                        via: None,
-                        path: vec![*s],
-                    });
+            for s in unique_starts {
+                // A start absent at the queried instant cannot seed a walk.
+                // HTTP resolves and validates starts first (404); this guard
+                // keeps direct engine callers from receiving ghost vertices.
+                let present = g
+                    .entities
+                    .get(&crate::model::EntityId(s))
+                    .and_then(|rec| rec.chain.as_of(at, ctx.tx))
+                    .is_some();
+                if !present || !seen.insert(s) {
+                    continue;
                 }
+                queue.push_back((s, 0, vec![s]));
+                out.nodes.push(VisitedNode {
+                    id: s,
+                    depth: 0,
+                    via: None,
+                    path: vec![s],
+                });
             }
-            while let Some((cur, depth, path)) = queue.pop_front() {
+            'bfs: while let Some((cur, depth, path)) = queue.pop_front() {
                 if depth >= max_depth {
                     continue;
                 }
-                if out.nodes.len() >= max_nodes {
-                    out.truncated = true;
-                    break;
-                }
-                for (rel_id, rel_type) in adjacency(g, cur, direction, rel_ids.as_ref()) {
+                for (rel_id, _rel_type) in adjacency(g, cur, direction, rel_ids.as_ref()) {
                     out.examined += 1;
                     let rec = match g.relations.get(&crate::model::RelationId(rel_id)) {
                         Some(r) => r,
@@ -763,10 +790,13 @@ impl<'a> QueryEngine<'a> {
                     });
                     out.edges.push(rel_id);
                     queue.push_back((next, depth + 1, new_path));
-                    let _ = rel_type;
-                    if out.nodes.len() >= max_nodes {
+                    // Discover one row past the limit: only that proves there
+                    // is more to visit (an exact fit is never marked truncated).
+                    if out.nodes.len() > max_nodes {
                         out.truncated = true;
-                        break;
+                        out.nodes.truncate(max_nodes);
+                        out.edges = out.nodes.iter().filter_map(|node| node.via).collect();
+                        break 'bfs;
                     }
                 }
             }
@@ -884,6 +914,19 @@ impl<'a> QueryEngine<'a> {
                 }
             }
 
+            // A path needs both endpoints to exist at the queried instant and
+            // belief. In particular src == dst must not report found=true when
+            // that entity is absent at `at`/`tx`.
+            let present = |id: u64| {
+                g.entities
+                    .get(&EntityId(id))
+                    .and_then(|rec| rec.chain.as_of(at, ctx.tx))
+                    .is_some()
+            };
+            if !present(src) || !present(dst) {
+                return;
+            }
+
             // State is (node, hops); each entry stores the cheapest known cost
             // for that state and the predecessor state plus edge that achieved
             // it. Keeping hops in the key preserves routes that reach a node
@@ -995,6 +1038,27 @@ fn metric_window(
         ))),
         None => Ok(None),
     }
+}
+
+/// Applies the unified row limit to a graph-shaped result.
+///
+/// Rows are ordered nodes first (by dense id), then edges (by dense id), and
+/// `limit` caps the combined stream. Cutting inside the node section returns no
+/// edges at all, so a response can never carry an edge whose endpoint node was
+/// truncated away. Returns true only when rows were actually dropped.
+fn apply_row_limit<T, U>(nodes: &mut Vec<T>, edges: &mut Vec<U>, limit: usize) -> bool {
+    let total = nodes.len().saturating_add(edges.len());
+    if total <= limit {
+        return false;
+    }
+    if nodes.len() >= limit {
+        nodes.truncate(limit);
+        edges.clear();
+    } else {
+        let remaining = limit - nodes.len();
+        edges.truncate(remaining);
+    }
+    true
 }
 
 /// Latest end of two half-open interval ends (`None` means +infinity).
@@ -1119,6 +1183,9 @@ fn adjacency(
             }
         }
     }
+    // HashMap iteration order must never leak into query results: BFS order
+    // and Dijkstra predecessor ties are both defined by relation id ascending.
+    out.sort_unstable_by_key(|(relation_id, rel_type)| (*relation_id, *rel_type));
     out
 }
 

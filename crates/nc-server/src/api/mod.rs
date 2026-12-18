@@ -16,6 +16,7 @@
 pub mod admin;
 pub mod dto;
 pub mod error;
+pub mod extract;
 pub mod ingest;
 mod openapi;
 pub mod query;
@@ -65,8 +66,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/changes", get(query::get_changes))
         .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(limit))
         .with_state(state)
+}
+
+async fn method_not_allowed() -> error::ApiError {
+    error::ApiError::method_not_allowed(
+        "method not allowed for this route; see the Allow header and GET /v1/capabilities for the supported surface",
+    )
 }
 
 async fn not_found() -> (StatusCode, Json<serde_json::Value>) {

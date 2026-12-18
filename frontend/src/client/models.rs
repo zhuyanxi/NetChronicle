@@ -196,6 +196,32 @@ pub struct Window {
     pub to: i64,
 }
 
+/// Shared pagination metadata for query result pages.
+///
+/// Query pages use an opaque offset cursor (`cursor` / `next_cursor`, with
+/// `offset` / `next_offset` as numeric mirrors). `total` is the full matched
+/// row count; `count` is the number of rows in this response. `truncated` is a
+/// legacy alias of `has_more` and is true only when another page exists.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PageMeta {
+    #[serde(default)]
+    pub cursor: String,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub next_offset: Option<usize>,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
 /// `GET /v1/graph/as-of`
 #[derive(Debug, Clone, Deserialize)]
 pub struct AsOfResponse {
@@ -208,6 +234,12 @@ pub struct AsOfResponse {
     pub node_count: usize,
     #[serde(default)]
     pub edge_count: usize,
+    #[serde(default)]
+    pub total_nodes: usize,
+    #[serde(default)]
+    pub total_edges: usize,
+    #[serde(flatten)]
+    pub page: PageMeta,
     #[serde(default)]
     pub nodes: Vec<Node>,
     #[serde(default)]
@@ -227,6 +259,12 @@ pub struct DuringResponse {
     pub node_count: usize,
     #[serde(default)]
     pub edge_count: usize,
+    #[serde(default)]
+    pub total_nodes: usize,
+    #[serde(default)]
+    pub total_edges: usize,
+    #[serde(flatten)]
+    pub page: PageMeta,
     #[serde(default)]
     pub nodes: Vec<Node>,
     #[serde(default)]
@@ -291,6 +329,12 @@ pub struct DiffResponse {
     /// Transaction-time belief applied to both snapshots; null = latest belief.
     #[serde(default)]
     pub tx: Option<u64>,
+    #[serde(default)]
+    pub total_nodes: usize,
+    #[serde(default)]
+    pub total_edges: usize,
+    #[serde(flatten)]
+    pub page: PageMeta,
     pub summary: DiffSummary,
     #[serde(default)]
     pub nodes: Vec<DiffNode>,
@@ -347,6 +391,12 @@ pub struct TraverseRequest {
     pub metric: Option<MetricPredicate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// Opaque offset cursor over visited nodes (from `next_cursor`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Numeric alias for `cursor`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -369,6 +419,10 @@ pub struct TraverseResponse {
     pub truncated: bool,
     #[serde(default)]
     pub examined: usize,
+    #[serde(default)]
+    pub start_count: usize,
+    #[serde(flatten)]
+    pub page: PageMeta,
     #[serde(default)]
     pub nodes: Vec<TraverseNode>,
     #[serde(default)]
@@ -445,6 +499,8 @@ pub struct HistoryResponse {
     pub tx: Option<u64>,
     #[serde(default)]
     pub version_count: usize,
+    #[serde(flatten)]
+    pub page: PageMeta,
     #[serde(default)]
     pub versions: Vec<EntityVersion>,
 }

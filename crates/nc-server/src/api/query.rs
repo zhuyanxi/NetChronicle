@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::Json;
 use nc_core::graph::store::Direction;
 use nc_core::graph::ChangeCursor;
@@ -16,6 +16,7 @@ use crate::api::dto::{
     MetricParams, PathRequest, TraverseRequest,
 };
 use crate::api::error::ApiError;
+use crate::api::extract::{ApiJson, ApiPath, ApiQuery};
 use crate::state::AppState;
 
 fn direction(name: &Option<String>) -> Result<Direction, ApiError> {
@@ -25,7 +26,7 @@ fn direction(name: &Option<String>) -> Result<Direction, ApiError> {
         "both" | "either" => Direction::Both,
         other => {
             return Err(ApiError::bad_request(format!(
-                "unknown direction '{other}'"
+                "unknown direction '{other}', expected out, in or both"
             )))
         }
     })
@@ -34,9 +35,91 @@ fn direction(name: &Option<String>) -> Result<Direction, ApiError> {
 fn agg(name: &Option<String>, default: AggKind) -> Result<AggKind, ApiError> {
     match name {
         None => Ok(default),
-        Some(n) => AggKind::parse(n)
-            .ok_or_else(|| ApiError::bad_request(format!("unknown aggregation '{n}'"))),
+        Some(n) => AggKind::parse(n).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "unknown aggregation '{n}', expected avg, sum, min, max, count or p99"
+            ))
+        }),
     }
+}
+
+/// Parses the shared query-page cursor.
+///
+/// Query result pages use a non-negative integer offset as an opaque cursor
+/// token (`"0"` is the first page). `offset` is accepted as a numeric alias;
+/// both together must agree. This is deliberately separate from the NC-011
+/// change-feed cursor (`commit_seq[.event_index]`): change events are addressed
+/// by commit position, while query rows are a deterministic list addressed by
+/// offset.
+fn parse_page_cursor(cursor: Option<&str>, offset: Option<usize>) -> Result<usize, ApiError> {
+    let from_cursor = match cursor {
+        None => None,
+        Some(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(ApiError::bad_request(format!(
+                    "invalid page cursor '{raw}': expected a non-negative integer offset"
+                )));
+            }
+            Some(raw.parse::<usize>().map_err(|_| {
+                ApiError::bad_request(format!("page cursor '{raw}' is out of range"))
+            })?)
+        }
+    };
+    match (from_cursor, offset) {
+        (Some(cursor), Some(offset)) if cursor != offset => Err(ApiError::bad_request(
+            "cursor and offset disagree; supply only one",
+        )),
+        (Some(cursor), _) => Ok(cursor),
+        (None, Some(offset)) => Ok(offset),
+        (None, None) => Ok(0),
+    }
+}
+
+/// Adds the shared pagination metadata to a response body.
+///
+/// `total` is the complete row count (before paging), `count` is the number of
+/// rows in this page. `truncated` is kept as an alias of `has_more` for older
+/// clients and is true only when another row actually exists: an exact-fit page
+/// is never marked truncated.
+fn with_page(mut body: Value, offset: usize, limit: usize, total: usize, count: usize) -> Value {
+    let next = if offset.saturating_add(count) < total {
+        Some(offset.saturating_add(count))
+    } else {
+        None
+    };
+    let has_more = next.is_some();
+    let meta = json!({
+        "cursor": offset.to_string(),
+        "next_cursor": next.map(|value| value.to_string()),
+        "offset": offset,
+        "next_offset": next,
+        "limit": limit,
+        "total": total,
+        "count": count,
+        "has_more": has_more,
+        "truncated": has_more,
+    });
+    if let (Value::Object(map), Value::Object(meta)) = (&mut body, meta) {
+        map.extend(meta);
+    }
+    body
+}
+
+/// Slices the deterministic `nodes ++ edges` row stream for one page.
+fn page_rows<'a, T, U>(
+    nodes: &'a [T],
+    edges: &'a [U],
+    offset: usize,
+    limit: usize,
+) -> (&'a [T], &'a [U]) {
+    let total = nodes.len().saturating_add(edges.len());
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let node_start = start.min(nodes.len());
+    let node_end = end.min(nodes.len());
+    let edge_start = start.saturating_sub(nodes.len()).min(edges.len());
+    let edge_end = end.saturating_sub(nodes.len()).min(edges.len());
+    (&nodes[node_start..node_end], &edges[edge_start..edge_end])
 }
 
 fn render_node(n: &nc_core::query::NodeRow) -> Value {
@@ -74,27 +157,50 @@ fn render_edge(e: &nc_core::query::EdgeRow) -> Value {
         ("tx" = Option<u64>, Query, description = "Transaction sequence to read as believed then"),
         ("kind" = Option<String>, Query, description = "Comma-separated entity kinds"),
         ("rel" = Option<String>, Query, description = "Comma-separated relation types"),
-        ("limit" = Option<usize>, Query, description = "Maximum result count"),
+        ("limit" = Option<usize>, Query, description = "Page size over the combined nodes-then-edges row stream (clamped to 1..=100000)"),
+        ("cursor" = Option<String>, Query, description = "Opaque page cursor (non-negative integer offset; default 0)"),
+        ("offset" = Option<usize>, Query, description = "Numeric alias for cursor"),
         ("metrics" = Option<bool>, Query, description = "Attach aggregated edge metrics"),
-        ("from" = Option<String>, Query, description = "Metric window start"),
-        ("to" = Option<String>, Query, description = "Metric window end")
+        ("from" = Option<String>, Query, description = "Metric window start (required when metrics=true)"),
+        ("to" = Option<String>, Query, description = "Metric window end (required when metrics=true; from < to)")
     ),
     responses((status = 200, description = "Graph snapshot", body = Value))
 )]
 pub async fn get_as_of(
     State(st): State<Arc<AppState>>,
-    Query(p): Query<AsOfParams>,
+    ApiQuery(p): ApiQuery<AsOfParams>,
 ) -> Result<Json<Value>, ApiError> {
     let now = st.now_micros();
     let at = crate::api::dto::resolve_opt(&p.t, now)?;
     let kinds = split_list(&p.kind);
     let rels = split_list(&p.rel);
     let limit = st.limit(p.limit);
-    let window = match (&p.from, &p.to) {
-        (Some(f), Some(t)) => Some((f.resolve(now)?, t.resolve(now)?)),
-        _ => None,
-    };
+    let offset = parse_page_cursor(p.cursor.as_deref(), p.offset)?;
     let with_metrics = p.metrics.unwrap_or(false);
+    let window = match (&p.from, &p.to) {
+        (Some(f), Some(t)) => {
+            let from = f.resolve(now)?;
+            let to = t.resolve(now)?;
+            if from >= to {
+                return Err(ApiError::bad_request("window must be non-empty: from < to"));
+            }
+            Some((from, to))
+        }
+        (None, None) => {
+            if with_metrics {
+                return Err(ApiError::bad_request(
+                    "metrics=true requires both from and to (a non-empty window)",
+                ));
+            }
+            None
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "from and to must be supplied together (and metrics=true requires both)",
+            ));
+        }
+    };
+    let tx = p.tx;
 
     let db = st.db.clone();
     let g = tokio::task::spawn_blocking(move || {
@@ -103,26 +209,33 @@ pub async fn get_as_of(
             TimeContext {
                 at: Some(at),
                 window,
-                tx: p.tx,
+                tx,
             },
             &kinds,
             &rels,
-            limit,
+            // Read the complete deterministic result set; the handler slices
+            // the page and reports exact total/has_more metadata.
+            usize::MAX,
             with_metrics,
         )
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(json!({
+    let (page_nodes, page_edges) = page_rows(&g.nodes, &g.edges, offset, limit);
+    let total = g.nodes.len().saturating_add(g.edges.len());
+    let count = page_nodes.len().saturating_add(page_edges.len());
+    let body = json!({
         "as_of": g.resolved_at,
-        "tx": p.tx,
-        "truncated": g.truncated,
-        "node_count": g.nodes.len(),
-        "edge_count": g.edges.len(),
-        "nodes": g.nodes.iter().map(render_node).collect::<Vec<_>>(),
-        "edges": g.edges.iter().map(render_edge).collect::<Vec<_>>(),
-    })))
+        "tx": tx,
+        "node_count": page_nodes.len(),
+        "edge_count": page_edges.len(),
+        "total_nodes": g.nodes.len(),
+        "total_edges": g.edges.len(),
+        "nodes": page_nodes.iter().map(render_node).collect::<Vec<_>>(),
+        "edges": page_edges.iter().map(render_edge).collect::<Vec<_>>(),
+    });
+    Ok(Json(with_page(body, offset, limit, total, count)))
 }
 
 /// GET /v1/graph/during
@@ -137,7 +250,9 @@ pub async fn get_as_of(
         ("tx" = Option<u64>, Query, description = "Transaction-time belief: versions, intervals, endpoint lifetimes and props as believed at commit N (default: latest)"),
         ("kind" = Option<String>, Query, description = "Comma-separated entity kinds"),
         ("rel" = Option<String>, Query, description = "Comma-separated relation types"),
-        ("limit" = Option<usize>, Query, description = "Maximum result count")
+        ("limit" = Option<usize>, Query, description = "Page size over the combined nodes-then-edges row stream (clamped to 1..=100000)"),
+        ("cursor" = Option<String>, Query, description = "Opaque page cursor (non-negative integer offset; default 0)"),
+        ("offset" = Option<usize>, Query, description = "Numeric alias for cursor")
     ),
     responses(
         (status = 200, description = "Graph elements that overlap the window", body = Value),
@@ -146,7 +261,7 @@ pub async fn get_as_of(
 )]
 pub async fn get_during(
     State(st): State<Arc<AppState>>,
-    Query(p): Query<DuringParams>,
+    ApiQuery(p): ApiQuery<DuringParams>,
 ) -> Result<Json<Value>, ApiError> {
     let now = st.now_micros();
     let from = p.from.resolve(now)?;
@@ -157,25 +272,31 @@ pub async fn get_during(
     let kinds = split_list(&p.kind);
     let rels = split_list(&p.rel);
     let limit = st.limit(p.limit);
+    let offset = parse_page_cursor(p.cursor.as_deref(), p.offset)?;
     let tx = p.tx;
 
     let db = st.db.clone();
     let g = tokio::task::spawn_blocking(move || {
         db.query()
-            .during_with_tx(from, to, tx, &kinds, &rels, limit)
+            .during_with_tx(from, to, tx, &kinds, &rels, usize::MAX)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(json!({
+    let (page_nodes, page_edges) = page_rows(&g.nodes, &g.edges, offset, limit);
+    let total = g.nodes.len().saturating_add(g.edges.len());
+    let count = page_nodes.len().saturating_add(page_edges.len());
+    let body = json!({
         "window": { "from": from, "to": to },
         "tx": tx,
-        "truncated": g.truncated,
-        "node_count": g.nodes.len(),
-        "edge_count": g.edges.len(),
-        "nodes": g.nodes.iter().map(render_node).collect::<Vec<_>>(),
-        "edges": g.edges.iter().map(render_edge).collect::<Vec<_>>(),
-    })))
+        "node_count": page_nodes.len(),
+        "edge_count": page_edges.len(),
+        "total_nodes": g.nodes.len(),
+        "total_edges": g.edges.len(),
+        "nodes": page_nodes.iter().map(render_node).collect::<Vec<_>>(),
+        "edges": page_edges.iter().map(render_edge).collect::<Vec<_>>(),
+    });
+    Ok(Json(with_page(body, offset, limit, total, count)))
 }
 
 /// GET /v1/graph/diff
@@ -189,7 +310,10 @@ pub async fn get_during(
         ("t2" = String, Query, description = "Second valid-time instant", example = json!("2024-01-15T11:00:00Z")),
         ("tx" = Option<u64>, Query, description = "Transaction-time belief applied to both snapshots and endpoint liveness (default: latest)"),
         ("kind" = Option<String>, Query, description = "Comma-separated entity kinds"),
-        ("rel" = Option<String>, Query, description = "Comma-separated relation types")
+        ("rel" = Option<String>, Query, description = "Comma-separated relation types"),
+        ("limit" = Option<usize>, Query, description = "Page size over node deltas then edge deltas (clamped to 1..=100000)"),
+        ("cursor" = Option<String>, Query, description = "Opaque page cursor (non-negative integer offset; default 0)"),
+        ("offset" = Option<usize>, Query, description = "Numeric alias for cursor")
     ),
     responses(
         (status = 200, description = "Structural and property differences", body = Value),
@@ -198,13 +322,15 @@ pub async fn get_during(
 )]
 pub async fn get_diff(
     State(st): State<Arc<AppState>>,
-    Query(p): Query<DiffParams>,
+    ApiQuery(p): ApiQuery<DiffParams>,
 ) -> Result<Json<Value>, ApiError> {
     let now = st.now_micros();
     let t1 = p.t1.resolve(now)?;
     let t2 = p.t2.resolve(now)?;
     let kinds = split_list(&p.kind);
     let rels = split_list(&p.rel);
+    let offset = parse_page_cursor(p.cursor.as_deref(), p.offset)?;
+    let limit = st.limit(p.limit);
     let tx = p.tx;
 
     let db = st.db.clone();
@@ -212,7 +338,12 @@ pub async fn get_diff(
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(json!({
+    let total_nodes = d.nodes.len();
+    let total_edges = d.edges.len();
+    let total = total_nodes.saturating_add(total_edges);
+    let (page_nodes, page_edges) = page_rows(&d.nodes, &d.edges, offset, limit);
+    let count = page_nodes.len().saturating_add(page_edges.len());
+    let body = json!({
         "t1": t1,
         "t2": t2,
         "tx": tx,
@@ -224,7 +355,9 @@ pub async fn get_diff(
             "edges_removed": d.edges_removed,
             "edges_changed": d.edges_changed,
         },
-        "nodes": d.nodes.iter().map(|n| json!({
+        "total_nodes": total_nodes,
+        "total_edges": total_edges,
+        "nodes": page_nodes.iter().map(|n| json!({
             "id": n.id,
             "kind": n.kind,
             "key": n.key,
@@ -234,7 +367,7 @@ pub async fn get_diff(
                 "key": c.key, "before": c.before, "after": c.after,
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-        "edges": d.edges.iter().map(|e| json!({
+        "edges": page_edges.iter().map(|e| json!({
             "id": e.id,
             "src": e.src,
             "dst": e.dst,
@@ -245,35 +378,80 @@ pub async fn get_diff(
                 "key": c.key, "before": c.before, "after": c.after,
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-    })))
+    });
+    Ok(Json(with_page(body, offset, limit, total, count)))
 }
 
 fn resolve_selectors(
     db: &nc_core::Database,
     selectors: &[EntitySelector],
+    at: i64,
+    tx: Option<u64>,
 ) -> Result<Vec<u64>, ApiError> {
     let mut out = Vec::with_capacity(selectors.len());
     for s in selectors {
-        if let Some(id) = s.id {
-            out.push(id);
-            continue;
-        }
-        let (Some(kind), Some(key)) = (s.kind.as_ref(), s.key.as_ref()) else {
-            return Err(ApiError::bad_request(
-                "selector needs either id or kind+key",
-            ));
+        let kind_raw = s.kind.as_deref().filter(|kind| !kind.is_empty());
+        let key_raw = s.key.as_deref().filter(|key| !key.is_empty());
+        let (id, label) = match (s.id, kind_raw, key_raw) {
+            (Some(id), None, None) => (id, format!("#{id}")),
+            (Some(id), Some(kind), Some(key)) => {
+                let resolved = db
+                    .graph()
+                    .entity_id(&EntityRef::new(kind, key))
+                    .ok_or_else(|| ApiError::not_found(format!("entity {kind}:{key} not found")))?;
+                if resolved.0 != id {
+                    return Err(ApiError::bad_request(format!(
+                        "selector id {id} does not match {kind}:{key} (resolved to id {})",
+                        resolved.0
+                    )));
+                }
+                (id, format!("{kind}:{key}"))
+            }
+            (Some(_), _, _) => {
+                return Err(ApiError::bad_request(
+                    "selector must supply either id alone or both kind and key",
+                ));
+            }
+            (None, Some(kind), Some(key)) => {
+                let resolved = db
+                    .graph()
+                    .entity_id(&EntityRef::new(kind, key))
+                    .ok_or_else(|| ApiError::not_found(format!("entity {kind}:{key} not found")))?;
+                (resolved.0, format!("{kind}:{key}"))
+            }
+            _ => {
+                return Err(ApiError::bad_request(
+                    "selector needs either id or kind+key",
+                ));
+            }
         };
-        let id = db
+        let identity_exists = db
             .graph()
-            .entity_id(&EntityRef::new(kind.clone(), key.clone()))
-            .ok_or_else(|| ApiError::not_found(format!("entity {kind}:{key} not found")))?;
-        out.push(id.0);
+            .read(|graph| graph.entities.contains_key(&nc_core::EntityId(id)));
+        if !identity_exists {
+            return Err(ApiError::not_found(format!("entity {label} not found")));
+        }
+        if db
+            .graph()
+            .entity_at(nc_core::EntityId(id), at, tx)
+            .is_none()
+        {
+            return Err(ApiError::not_found(format!(
+                "entity {label} is not present at the requested time (at={at}, tx={tx:?})"
+            )));
+        }
+        out.push(id);
     }
     Ok(out)
 }
 
-fn resolve_one(db: &nc_core::Database, s: &EntitySelector) -> Result<u64, ApiError> {
-    Ok(resolve_selectors(db, std::slice::from_ref(s))?[0])
+fn resolve_one(
+    db: &nc_core::Database,
+    s: &EntitySelector,
+    at: i64,
+    tx: Option<u64>,
+) -> Result<u64, ApiError> {
+    Ok(resolve_selectors(db, std::slice::from_ref(s), at, tx)?[0])
 }
 
 /// POST /v1/query/traverse
@@ -297,7 +475,7 @@ fn resolve_one(db: &nc_core::Database, s: &EntitySelector) -> Result<u64, ApiErr
 )]
 pub async fn post_traverse(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<TraverseRequest>,
+    ApiJson(req): ApiJson<TraverseRequest>,
 ) -> Result<Json<Value>, ApiError> {
     if req.start.is_empty() {
         return Err(ApiError::bad_request("start must not be empty"));
@@ -318,18 +496,29 @@ pub async fn post_traverse(
     let dir = direction(&req.direction)?;
     let rel_types = req.rel_types.clone().unwrap_or_default();
     let limit = st.limit(req.limit);
+    let offset = parse_page_cursor(req.cursor.as_deref(), req.offset)?;
     let max_depth = req.max_depth.unwrap_or(3);
     let tx = req.tx;
 
     let predicate = match &req.metric {
         None => None,
-        Some(m) => Some(MetricPredicate {
-            metric: m.name.clone(),
-            agg: agg(&m.agg, AggKind::Avg)?,
-            op: nc_core::query::CmpOp::parse(m.op.as_deref().unwrap_or(">="))
-                .ok_or_else(|| ApiError::bad_request("unknown comparison operator"))?,
-            value: m.value,
-        }),
+        Some(m) => {
+            if m.name.trim().is_empty() {
+                return Err(ApiError::bad_request("metric name must not be empty"));
+            }
+            Some(MetricPredicate {
+                metric: m.name.clone(),
+                agg: agg(&m.agg, AggKind::Avg)?,
+                op: nc_core::query::CmpOp::parse(m.op.as_deref().unwrap_or(">=")).ok_or_else(
+                    || {
+                        ApiError::bad_request(
+                            "unknown comparison operator, expected >, >=, < or <=",
+                        )
+                    },
+                )?,
+                value: m.value,
+            })
+        }
     };
     if predicate.is_some() && window.is_none() {
         return Err(ApiError::bad_request(
@@ -338,7 +527,21 @@ pub async fn post_traverse(
     }
 
     let db = st.db.clone();
-    let starts = resolve_selectors(&db, &req.start)?;
+    let resolved = resolve_selectors(&db, &req.start, at, tx)?;
+    let mut seen_starts = std::collections::HashSet::new();
+    let mut starts: Vec<u64> = Vec::new();
+    for start in resolved {
+        if seen_starts.insert(start) {
+            starts.push(start);
+        }
+    }
+    if starts.len() > limit {
+        return Err(ApiError::bad_request(format!(
+            "start count {} exceeds limit {limit}; raise limit or split the request",
+            starts.len()
+        )));
+    }
+    let total_start_count = starts.len();
     let out = tokio::task::spawn_blocking(move || {
         db.query().traverse(
             &starts,
@@ -351,22 +554,34 @@ pub async fn post_traverse(
             dir,
             &rel_types,
             predicate.as_ref(),
-            limit,
+            // Traverse the complete reachable set once so `total`, `has_more`
+            // and the offset pages are exact; the handler slices the page.
+            usize::MAX,
         )
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(json!({
+    let total = out.nodes.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let page_nodes = &out.nodes[start..end];
+    // Each non-start page node carries exactly its `via` edge; this keeps
+    // `edges` aligned with the returned nodes and never adds an edge whose
+    // child node was cut by the page limit.
+    let page_edges: Vec<u64> = page_nodes.iter().filter_map(|node| node.via).collect();
+    let count = page_nodes.len();
+    let body = json!({
         "as_of": at,
         "tx": tx,
-        "truncated": out.truncated,
         "examined": out.examined,
-        "nodes": out.nodes.iter().map(|n| json!({
+        "start_count": total_start_count,
+        "nodes": page_nodes.iter().map(|n| json!({
             "id": n.id, "depth": n.depth, "via": n.via, "path": n.path,
         })).collect::<Vec<_>>(),
-        "edges": out.edges,
-    })))
+        "edges": page_edges,
+    });
+    Ok(Json(with_page(body, offset, limit, total, count)))
 }
 
 /// POST /v1/query/path
@@ -390,7 +605,7 @@ pub async fn post_traverse(
 )]
 pub async fn post_path(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<PathRequest>,
+    ApiJson(req): ApiJson<PathRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let now = st.now_micros();
     let at = crate::api::dto::resolve_opt(&req.at, now)?;
@@ -417,6 +632,11 @@ pub async fn post_path(
                 .metric
                 .clone()
                 .ok_or_else(|| ApiError::bad_request("weight=metric requires metric"))?;
+            if metric.trim().is_empty() {
+                return Err(ApiError::bad_request(
+                    "weight=metric requires a non-empty metric name",
+                ));
+            }
             if window.is_none() {
                 return Err(ApiError::bad_request(
                     "weight=metric requires a non-empty window",
@@ -427,12 +647,16 @@ pub async fn post_path(
                 agg: agg(&req.agg, AggKind::Avg)?,
             }
         }
-        other => return Err(ApiError::bad_request(format!("unknown weight '{other}'"))),
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unknown weight '{other}', expected hops or metric"
+            )))
+        }
     };
 
     let db = st.db.clone();
-    let src = resolve_one(&db, &req.src)?;
-    let dst = resolve_one(&db, &req.dst)?;
+    let src = resolve_one(&db, &req.src, at, tx)?;
+    let dst = resolve_one(&db, &req.dst, at, tx)?;
     let out = tokio::task::spawn_blocking(move || {
         db.query().path(
             src,
@@ -473,21 +697,30 @@ pub async fn post_path(
         ("key" = String, Path, description = "Entity business key"),
         ("from" = Option<String>, Query, description = "History window start"),
         ("to" = Option<String>, Query, description = "History window end"),
-        ("tx" = Option<u64>, Query, description = "Transaction-time belief")
+        ("tx" = Option<u64>, Query, description = "Transaction-time belief"),
+        ("limit" = Option<usize>, Query, description = "Page size over resolved versions (clamped to 1..=100000)"),
+        ("cursor" = Option<String>, Query, description = "Opaque page cursor (non-negative integer offset; default 0)"),
+        ("offset" = Option<usize>, Query, description = "Numeric alias for cursor")
     ),
     responses(
         (status = 200, description = "Resolved entity versions", body = Value),
+        (status = 400, description = "Invalid window or cursor", body = Value),
         (status = 404, description = "Entity not found", body = Value)
     )
 )]
 pub async fn get_entity_history(
     State(st): State<Arc<AppState>>,
-    Path((kind, key)): Path<(String, String)>,
-    Query(p): Query<HistoryParams>,
+    ApiPath((kind, key)): ApiPath<(String, String)>,
+    ApiQuery(p): ApiQuery<HistoryParams>,
 ) -> Result<Json<Value>, ApiError> {
     let now = st.now_micros();
     let from = crate::api::dto::resolve_opt(&p.from, now - 3_600_000_000)?;
     let to = crate::api::dto::resolve_opt(&p.to, now + 1)?;
+    if from >= to {
+        return Err(ApiError::bad_request("window must be non-empty: from < to"));
+    }
+    let offset = parse_page_cursor(p.cursor.as_deref(), p.offset)?;
+    let limit = st.limit(p.limit);
     let tx = p.tx;
 
     let db = st.db.clone();
@@ -524,14 +757,20 @@ pub async fn get_entity_history(
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(json!({
+    let total = out.2.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let page = out.2[start..end].to_vec();
+    let count = page.len();
+    let body = json!({
         "kind": out.0,
         "key": out.1,
         "window": { "from": from, "to": to },
         "tx": tx,
-        "version_count": out.2.len(),
-        "versions": out.2,
-    })))
+        "version_count": total,
+        "versions": page,
+    });
+    Ok(Json(with_page(body, offset, limit, total, count)))
 }
 
 /// GET /v1/relations/{id}/metrics
@@ -555,14 +794,22 @@ pub async fn get_entity_history(
 )]
 pub async fn get_relation_metrics(
     State(st): State<Arc<AppState>>,
-    Path(rel_id): Path<u64>,
-    Query(p): Query<MetricParams>,
+    ApiPath(rel_id): ApiPath<u64>,
+    ApiQuery(p): ApiQuery<MetricParams>,
 ) -> Result<Json<Value>, ApiError> {
     let now = st.now_micros();
     let from = p.from.resolve(now)?;
     let to = p.to.resolve(now)?;
     if from >= to {
         return Err(ApiError::bad_request("window must be non-empty: from < to"));
+    }
+    if p.step.is_some_and(|step| step < 0) {
+        return Err(ApiError::bad_request(
+            "step must be a non-negative number of microseconds",
+        ));
+    }
+    if p.name.trim().is_empty() {
+        return Err(ApiError::bad_request("metric name must not be empty"));
     }
     let step = p.step.unwrap_or(0);
 
@@ -625,7 +872,7 @@ pub async fn get_relation_metrics(
 )]
 pub async fn get_changes(
     State(st): State<Arc<AppState>>,
-    Query(p): Query<ChangeParams>,
+    ApiQuery(p): ApiQuery<ChangeParams>,
 ) -> Result<Json<Value>, ApiError> {
     let cursor = resolve_change_cursor(&p)?;
     let limit = st.limit(p.limit);

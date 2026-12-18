@@ -6,8 +6,8 @@
 
 | 层 | 位置 | 运行方式 | 说明 |
 |---|---|---|---|
-| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs`、`regressions.rs` | `cargo test --workspace` | 当前默认 137 passed + 0 ignored；`--all-features` 210 passed + 0 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录/调度租约/PATH/DURING/tx/changes 回归已计入） |
-| 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 76 Rust tests + 172 smoke checks + 44 Playwright tests；详见 `frontend/docs/testing.md`，CI 接入见 NC-019 |
+| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs`、`regressions.rs` | `cargo test --workspace` | 当前默认 143 passed + 0 ignored；`--all-features` 216 passed + 0 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录/调度租约/PATH/DURING/tx/changes/分页/错误信封回归已计入） |
+| 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 80 Rust tests + 209 smoke checks + 47 Playwright tests；详见 `frontend/docs/testing.md`，CI 接入见 NC-019 |
 | 查询/API 缺陷复现 | `crates/nc-server/tests/regressions.rs` | `cargo test -p nc-server --test regressions` | 原 9 个 P1 复现已全部修复并取消 `#[ignore]`（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；随默认套件运行 |
 | 崩溃/恢复复现 | `crates/nc-core/tests/durability.rs`、`crates/nc-server/tests/crash_recovery.rs` | 需要 `test-failpoints` feature，见下 | 写 WAL、快照、提交、目录与子进程崩溃 |
 | 并发/可见性复现 | `crates/nc-core/tests/concurrency.rs` | 需要 `test-failpoints` feature | checkpoint/flush/GC 并发与失败注入 |
@@ -38,11 +38,11 @@ cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 
 ## 3. 已知缺陷复现矩阵
 
-截至 2026-12-18，NC-002–NC-012 已修复，原有 9 个 P1 复现全部取消 `#[ignore]` 并转为回归（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；NC-012 新增 DURING/DIFF `tx`、指标时间边界及测试。当前 **0 个** `#[ignore]` 复现。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **210 passed / 0 ignored / 0 failed**，默认套件为 **137 passed / 0 ignored / 0 failed**；前端见 `frontend/docs/testing.md`（76 Rust tests + 172 smoke checks + 44 e2e）。
+截至 2026-12-18，NC-002–NC-014 已修复，原有 9 个 P1 复现全部取消 `#[ignore]` 并转为回归（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；NC-012 新增 DURING/DIFF `tx`、指标时间边界，NC-013/014 新增查询结果分页/确定性/存在性契约、统一 JSON 错误信封与校验。当前 **0 个** `#[ignore]` 复现。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **216 passed / 0 ignored / 0 failed**，默认套件为 **143 passed / 0 ignored / 0 failed**；前端见 `frontend/docs/testing.md`（80 Rust tests + 209 smoke checks + 47 e2e）。
 
 当前已知缺陷复现矩阵为空；后续任务（NC-012–NC-022）新增复现时再按同样格式登记。
 
-### 3.1 已修复回归（NC-002–NC-012）
+### 3.1 已修复回归（NC-002–NC-014）
 
 以下用例已取消 `#[ignore]` 并进入常规 feature-gated 套件，验证 WAL 重开追加、torn-tail 截断与损坏策略：
 
@@ -174,6 +174,23 @@ NC-012 回归（DURING/DIFF `tx` 与指标时间边界）：
 - **测试**：`nc-core/tests/engine.rs` 新增 `during_and_diff_follow_the_belief_tx`（提交 1 建图、提交 2 变更、提交 3 删除；验 tx=0/1/2/3 下 DURING 属性/区间/端点有效区间与 DIFF 增删改）；`nc-server/tests/http.rs` 新增 `during_and_diff_accept_tx_and_report_the_belief`（5 个提交、tx 0–5 与 latest、响应 tx 回显）与 `tx_filters_topology_but_metric_values_stay_latest_wins`（提交 2 后采样 10@1000，提交 3 更新拓扑后采样 100@1500；tx=2 的 AS OF overlay 仍为 avg 55；TRAVERSE/PATH 在 tx=2 下用旧拓扑 + 最新指标 55；tx=1 看不到边；指标端点无 tx 字段）。
 - **前端**：`DuringQuery`/`DiffQuery` 与 `DuringResponse`/`DiffResponse` 增加 `tx`；`/graph` 的 AS OF/DURING/DIFF 表单均有 `Belief (tx)`，DIFF 同时把它传给 `/v1/graph/diff` 及前后两个 AS OF 快照；响应显示 `tx N`/`latest belief`，tab/reverse/AS OF window-end/表格 action 链接保留 tx。`/metrics`、`/api`（“Topology tx and metric time”）、`/graph` 提示明确指标仅有效时间/latest-wins、无事务时间；`/api` 移除旧 `tx` 缺口说明。fixtures 的 during/diff 增加 `"tx": null`，mock 回显 `tx`；routes/pages/e2e/smoke 更新（smoke **172/172**、Playwright **44/44**）。另为 graph 边增加 18px 透明命中区，修复 hint 变长后 Playwright 点击 SVG 边中心被 SVG 根元素截获的问题。
 - **文档**：`docs/api.md` 增加 “Time semantics: topology tx vs metric valid time”，DURING/DIFF 表与响应示例加入 `tx`，metrics 端点与 TRAVERSE/PATH 说明 `tx` 仅拓扑；`docs/architecture.md` 增加 metric time boundary、DURING/DIFF tx 与不变式 14；`README.md`/`README.zh-CN.md` 将 “Every answer is bitemporal” 改为精确的“拓扑双时态、指标仅有效时间”表述。
+
+NC-013 回归（查询结果契约：存在性、limit/truncated、确定性排序与分页）：
+
+- **引擎**：`as_of` / `during` 收集后按节点 id、边 id 升序排序，`limit` 改为对“节点后接边”的合并行流统一截断（节点优先；节点被截断时不返回任何边）；`diff` 节点/边 delta 按 id 排序；`traverse` 按 `(rel_id, rel_type)` 排序邻接，去重 starts 并保留请求顺序，多发现一行来判断精确 `truncated`（exact-fit 不再误报），唯一 starts 数超过 `max_nodes` 返回明确错误；`path` 邻接同样确定排序，源/终点不存在时不再返回 `found=true`（含 `src == dst`）。
+- **API**：AS OF/DURING/DIFF/TRAVERSE/HISTORY 支持 offset 游标分页：请求 `cursor`（非负整数字符串，`offset` 为数值别名，冲突/非法 400），响应新增 `cursor/next_cursor/offset/next_offset/limit/total/count/has_more/truncated`；AS OF/DURING/DIFF 增加 `total_nodes/total_edges`，DIFF `summary` 始终为完整计数；TRAVERSE `limit` 为每页 visited nodes（初始 starts 计入且不得超过 limit，`start_count` 回显唯一 seed 数），`edges` 仅为当前页非 start 节点的 `via` 边；HISTORY `version_count` 为完整匹配数、versions 为分页；`limit` 保持 `state.limit()` 的 1..=100000 clamp 并在文档/测试写明（0→1，>100000→100000）；路径仍为单条确定路线不分页。
+- **存在性**：TRAVERSE starts 与 PATH `src`/`dst` 必须存在于请求的 `at`/`tx`；未知或该时刻不在场的实体返回 `404 not_found`（`entity ... is not present at the requested time`）；selector 支持 `id` 或 `kind+key`，混用不一致/部分字段 400；如此修复 `at=-5` / K12 的幽灵 start、`src==dst` 不存在却 `found=true`、by-id 绕过存在性检查。`frontend/scripts/seed-canonical.py` 同步改为断言旧“dead start/dead path”场景返回 404，并新增 as-of 分页断言。
+- **测试**：`nc-core/tests/engine.rs` 新增 `query_limits_are_sorted_combined_and_exact_fit`（合并 limit、exact-fit、遍历截断/start 超限、path 缺失端点）；`nc-server/tests/http.rs` 新增 `graph_queries_sort_deterministically_and_paginate_without_dangling_edges`（AS OF/DURING/DIFF 排序、合并 limit、跨三页无重、无悬空边、exact-fit、offset/cursor 别名/冲突、越界空页、limit clamp）、`traverse_enforces_existence_starts_limit_and_stable_pagination`（404/400 存在性、BFS 顺序、分页、starts 超限、重复 start 去重、path 确定性 tie-break）与 `history_paginates_versions_and_keeps_valid_time_order`（版本分页/alias/越界/exact-fit）。
+- **前端**：models 新增共享 `PageMeta`（cursor/next_cursor/offset/limit/total/count/has_more）与各响应分页字段；`/graph` 三分支与 `/traverse`、`/history` 增加 pager（First/Previous/Next、`rows/versions/nodes X–Y of total`），分页 URL 保留 tx/window/filters/limit，表单提交重置游标；移除 “truncated 假阳性”告警/`raise limit` 规避；TRAVERSE 新增 nodes-per-page 与 starts 限制说明，HISTORY 新增 limit 字段；PATH 空态文案改为“端点在该时刻存在但无路线”，不存在端点展示统一 404 面板。mock 支持 cursor/offset/limit 分页，fixtures 按 id 排序并补齐分页元数据；`/api` 新增 “Query pagination and ordering”。routes 新增图分页/错误状态测试，pages 新增 traverse/history 分页测试，e2e 新增图/遍历/历史分页并移除旧假阳性断言（smoke **209/209**、Playwright **47/47**）。
+- **文档**：`docs/api.md` 新增 “Pagination and ordering” 章节与各端点 cursor/limit/排序/存在性说明；`docs/architecture.md` 新增 §4.1 确定性分页/存在性契约与不变式 15/16；README 等同步（见 NC-014 文档项）。
+
+NC-014 回归（HTTP 错误信封与请求校验统一）：
+
+- **统一提取器**：新增 `crates/nc-server/src/api/extract.rs` 的 `ApiJson/ApiQuery/ApiPath`，将 Axum 拒绝映射为 `{error:{code,message}}`：JSON 语法错误 400 `invalid_argument`；查询/路径参数缺失或类型错误 400 `invalid_argument`；JSON 形状/类型错误 422 `invalid_body`；缺/错 `Content-Type` 415 `unsupported_media_type`；超过 `max_body_bytes` 413 `payload_too_large`。`ApiError` 增加对应构造；`router()` 使用 `method_not_allowed_fallback` 为错误方法返回 405 `method_not_allowed`（保留 `Allow` 头，OPTIONS 同样 JSON 405）。未知路由保持 404 `route_not_found` envelope。
+- **校验补齐**：`as_of?metrics=true` 必须同时提供 `from`/`to` 且 `from<to`；`from`/`to` 必须成对提供，任何提供的窗口都校验非空；history `from<to`；metrics 负 `step` 与空 name 400；traverse/path 非法 direction/agg/op/weight、空 metric name、window 边界、start/dst 存在性均显式 4xx；改进枚举错误信息。未知查询参数与未知 JSON 字段按前向兼容策略**忽略**（文档/测试明确），已知字段类型错误按上述 422/400 规则处理。
+- **测试**：`nc-server/tests/http.rs` 新增 `extractor_and_method_failures_use_json_envelopes`（malformed JSON 400、错类型/缺字段 422、缺/错 content-type 415、缺 query 400、非法 path 参数 400、POST/DELETE/OPTIONS 405 + Allow、未知路由 404、未知字段忽略、`application/json; charset=utf-8`、小 body cap 413）与 `request_validation_covers_windows_steps_and_enums`（as-of overlay 窗口、history 窗口、负 step、空 name、traverse/path 枚举/窗口/metric/limit/max_depth 类型与未知字段忽略）。
+- **前端**：统一错误面板为 405/413/415/422 增加明确标题（方法不允许/body 过大/内容类型不支持/请求体被拒）并镜像状态与 `code`；新增 routes 测试覆盖四类状态面板与 Retry；`/api` 新增 “Errors and validation” 设计说明、更新 No CORS/OPTIONS 与 Metric windows 说明，移除旧双格式 caveat 表述；smoke/e2e 直接对真实 backend 断言 malformed JSON、错形状、缺 content-type、缺 query、非法 path、405、overlay 缺窗口、倒置 history 窗口的 JSON 信封。
+- **文档**：`docs/api.md` Errors 节重写错误码表（400/404/405/413/415/422/500/503）、校验规则与未知字段策略；architecture 加 §4.1/不变式 16；README/zh、frontend README、frontend/docs/testing 与 `/api` 同步。
 
 ### 3.2 通过的基线用例
 

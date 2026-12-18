@@ -15,10 +15,10 @@ testable with HTTP.
 | Page | Route | What you can do | Backend endpoints |
 |---|---|---|---|
 | **Overview** | `/` | Engine health, startup reconciliation, storage counters, demo-timeline shortcuts, job and change previews | `GET /v1/health`, `/v1/stats`, `/v1/jobs`, `/v1/changes`, `/v1/graph/as-of` |
-| **Graph explorer** | `/graph` | **AS OF** snapshot with optional belief `tx` and edge metric overlay; **DURING** window (earliest positive-length overlap, endpoint-lifetime-aware for edges, optional belief `tx`); **DIFF** with optional `tx` applied to both snapshots and added/removed/changed nodes and edges; SVG graph + complete tables | `GET /v1/graph/as-of`, `/v1/graph/during`, `/v1/graph/diff` |
-| **Traverse** | `/traverse` | Breadth-first walk from a start entity with direction, depth, relation types and an optional metric predicate (`avg(rps) >= 180`, over a non-empty window) | `POST /v1/query/traverse`, `GET /v1/graph/as-of` |
+| **Graph explorer** | `/graph` | **AS OF** snapshot with optional belief `tx` and edge metric overlay; **DURING** window (earliest positive-length overlap, endpoint-lifetime-aware for edges, optional belief `tx`); **DIFF** with optional `tx` applied to both snapshots and added/removed/changed nodes and edges; server-side pager (combined node+edge pages); SVG graph + complete tables | `GET /v1/graph/as-of`, `/v1/graph/during`, `/v1/graph/diff` |
+| **Traverse** | `/traverse` | Breadth-first walk from a start entity with direction, depth, relation types and an optional metric predicate (`avg(rps) >= 180`, over a non-empty window); detailed pager over visited nodes; absent start → 404 | `POST /v1/query/traverse`, `GET /v1/graph/as-of` |
 | **Path finder** | `/path` | Least-cost route by hops or by an aggregated edge metric under a required non-empty window; consistent cost/hops/nodes/edges and step table | `POST /v1/query/path`, `GET /v1/graph/as-of` |
-| **Entity history** | `/history` | Positive-length resolved version intervals, present/absent markers, property diffs, entity picker; zero-length same-valid_from corrections omitted | `GET /v1/entities/{kind}/{key}/history`, `GET /v1/graph/as-of` |
+| **Entity history** | `/history` | Positive-length resolved version intervals, present/absent markers, property diffs, entity picker; zero-length same-valid_from corrections omitted; server-side version pager | `GET /v1/entities/{kind}/{key}/history`, `GET /v1/graph/as-of` |
 | **Relation metrics** | `/metrics` | Series chart (raw points or step buckets), summary statistics, accessible data table, metric-name chips, relation picker; explicit valid-time-only/latest-wins boundary (no transaction time) | `GET /v1/relations/{id}/metrics`, `GET /v1/graph/as-of` |
 | **Change feed** | `/changes` | Cursor pagination (`commit_seq[.event_index]`, `next_cursor`, `has_more`), `gap`/`oldest_cursor` resync state, follow-mode URL state, snapshot/metrics links | `GET /v1/changes`, `GET /v1/health` |
 | **Write studio** | `/write` | JSON batch editors for entities, relations and metrics; error-preserving drafts; seed the canonical demo scenario | `POST /v1/entities`, `/v1/relations`, `/v1/metrics`, plus the seed batches |
@@ -177,7 +177,7 @@ browser ──HTTP──▶ topcoat console (Rust, 127.0.0.1:3000)
 | Query-parameter routes, not path params for keys | Entity keys contain slashes (`docker://api-7d9`); query encoding is unambiguous and keeps pickers/shareable forms trivial. The API client still percent-encodes path segments for `/v1/entities/{kind}/{key}/history`. |
 | Read pages fetch client-side? No — server-side only | No CORS on the engine; the console is a BFF/proxy. The browser only talks to the console (cookies, forms, assets, optional JSON copy). |
 | Live change feed = opaque cursor + follow URL state | The change feed is an in-memory ring of live commits; it resets on restart and is not rebuilt from WAL, and metrics are not in it. Cursors can point inside a commit (`commit_seq.event_index`) so a page limit never drops siblings. The page reports `has_more`, surfaces `gap`/`oldest_cursor` when events may have been lost, and keeps "follow" as explicit URL state instead of promising background polling. |
-| No client-side table sorting | Read endpoints return unstable array order; the console sorts by id server-side for stable rendering and keeps tables semantically ordered (newest runs first, feed in apply order). No misleading clickable headers. |
+| No client-side table sorting | Query results have a deterministic backend order (nodes/deltas by id, then edges; traversal BFS; history valid-time order). The console preserves that order and offers server-side paging; tables are not clickable sort headers. |
 | Server-rendered SVG + small JS vs canvas library | No chart/graph dependency, first paint contains the picture, tests can inspect links/tables, and the accessibility story (names, descriptions, data tables) is straightforward. |
 | Canonical scenario from the API audit | A deterministic 2024 timeline with deleted/recreated entities, multiple edge types, metric churn and known defects exercises every page and gives exact test expectations; the CLI `netchronicle demo` (2023, 5 containers) still works with the console, but the demo shortcuts only appear for the canonical topology. |
 | Own asset-bundling helper crate | Reproduces `topcoat asset bundle` without installing the separately released Topcoat CLI. Pins `ureq`/`rustls` to cached ring-based versions, avoiding a large aws-lc-sys build. |
@@ -200,6 +200,24 @@ The audit found live defects and traps; the console handles them explicitly inst
   used by metric overlays, predicates or weights. `/metrics`, `/graph` hints and `/api` document
   this boundary; the metrics endpoint has no `tx` parameter, and metric bitemporality is a
   Backlog design item.
+* **Query pagination, ordering and existence** — query list endpoints are deterministic: nodes
+  (or node deltas) sorted by id, then edges (or edge deltas) sorted by id; TRAVERSE is BFS order
+  (adjacency by relation id); history is valid-time order. `limit` caps one page of the primary row
+  stream and the response carries `cursor`/`next_cursor` (opaque offset token), `offset`/`limit`,
+  `total`/`count` and `has_more`; `truncated` is a legacy alias and is true only when more rows
+  actually exist (exact-fit pages are not truncated). A page cut inside nodes returns no edges;
+  `/graph`, `/traverse` and `/history` page through `next_cursor` with First/Previous/Next links
+  while preserving all filters and `tx`. TRAVERSE starts and PATH endpoints must exist at the
+  requested `at`/`tx`: absent/unknown endpoints are 404, not fabricated results (including an absent
+  `src == dst`). TRAVERSE unique starts count toward `limit` and exceeding it is 400. `limit` is
+  clamped by the backend to `1..=100000`; the UI validates before calling.
+* **Unified errors and validation** — every backend failure (including malformed JSON, missing or
+  ill-typed query/path params, missing JSON content type, oversized body, wrong method) is the JSON
+  envelope `{error:{code,message}}`; the console renders one error panel, mirrors the HTTP status,
+  and labels 405/413/415/422 explicitly. `/graph` pre-validates the metric overlay window (no
+  `metrics=true` request without both bounds); the backend rejects `metrics=true` without
+  `from`/`to`, `from >= to` windows, inverted history windows, negative metric `step` and invalid
+  enums/selectors. Unknown query parameters/JSON fields are ignored for forward compatibility.
 * **DURING & history semantics** — DURING returns each element's earliest positive-length interval
   overlapping `[from, to)`, not clipped to the window; relation rows report the effective interval
   intersected with both endpoint lifetimes, so late-written edges whose endpoints are dead
@@ -226,7 +244,8 @@ The audit found live defects and traps; the console handles them explicitly inst
   detail. Graceful shutdown stops claiming new runs, drains in-flight jobs, then flushes/checkpoints.
   Independent workers are not supported; the scheduler lease is held by the single server worker
   runtime.
-* **Other semantics** — `metrics=true` needs both window bounds; `kind` filters nodes only and `rel`
+* **Other semantics** — `metrics=true` needs both window bounds (the form pre-validates and the
+  backend returns 400 when they are missing or inverted); `kind` filters nodes only and `rel`
   edges only; metric PATH/traverse windows are validated locally and by the backend; job
   timestamps are milliseconds while everything else is microseconds; graph writes are not idempotent
   and upserts replace props; metrics ACK is buffered until flush; the change ring is in-memory.
@@ -237,27 +256,28 @@ The audit found live defects and traps; the console handles them explicitly inst
 ```bash
 cd frontend
 ./scripts/test.sh     # Rust unit + in-process integration tests (mock backend, fixtures)
-./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (172 checks)
+./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (209 checks)
 ./scripts/e2e.sh      # Playwright browser suite against a fresh real stack
 ```
 
 ### Rust tests (`cargo test`)
 
-Rust total: **76 tests** (29 unit + 15 route + 32 page).
+Rust total: **80 tests** (29 unit + 17 route + 34 page).
 
 * **Unit (29):** time parsing/formatting, query-value parsing, property formatting/diffing, graph
   layout invariants (determinism, bounds, component separation), chart geometry (ticks, single point,
   whiskers, ordering), theme parsing/redirect safety, canonical seed payload/timeline/link checks.
-* **In-process route tests (`tests/routes.rs`, 15):** drive the real Topcoat router with
+* **In-process route tests (`tests/routes.rs`, 17):** drive the real Topcoat router with
   `Router::handle` against a mock backend replaying fixtures captured from the canonical scenario.
   Covers the shell/overview, hashed assets + immutable cache headers, security headers, 404 inside
   the shell, backend-unreachable 502 and degraded health, theme cookie lifecycle (System/Light/Dark,
-  removal, open-redirect rejection), AS OF/DURING/DIFF rendering with belief `tx` propagation and
-  query validation, backend 400/503
-  mirroring and empty results.
-* **Page tests (`tests/pages.rs`, 32):** traverse (including metric-window validation), path
+  removal, open-redirect rejection), AS OF/DURING/DIFF rendering with belief `tx` propagation,
+  combined-row pagination (cursor/next links, exact fit, dangling-edge rule, filter/tx preservation),
+  unified 405/413/415/422 error panels, query validation, backend 400/503 mirroring and empty results.
+* **Page tests (`tests/pages.rs`, 34):** traverse (including metric-window validation and node
+  pagination / removed false-positive caveat), path
   (metric/hop routes, local window validation, backend 400 mirroring, no stale NC-009 warning),
-  history (positive-length timeline, no zero-length warning),
+  history (positive-length timeline, no zero-length warning, version pagination),
   metrics (raw, step, missing series, picker, metric time boundary copy), changes (cursor paging inside a commit, `has_more`,
   `gap`/`oldest_cursor`, invalid cursor, caught-up empty state),
   write studio (all three batch types, invalid JSON, backend error preserving draft, seed action
@@ -270,10 +290,11 @@ Rust total: **76 tests** (29 unit + 15 route + 32 page).
 
 ### Smoke test (`scripts/smoke.sh`)
 
-Starts a fresh real backend + console via `scripts/stack.sh`, runs `scripts/smoke_check.py` (172
-assertions: every page, validation errors, hashed assets, theme POST, write → backend persistence,
-invalid JSON draft preservation, job run → flash, health/stats), then tears the stack down. Latest
-run: **172/172 passed**.
+Starts a fresh real backend + console via `scripts/stack.sh`, runs `scripts/smoke_check.py` (209
+assertions: every page, query pagination/exact-fit/URL preservation, validation errors, unified JSON
+error envelopes for extractor/method/window failures, hashed assets, theme POST, write → backend
+persistence, invalid JSON draft preservation, job run → flash, health/stats), then tears the stack
+down. Latest run: **209/209 passed**.
 
 ### Browser E2E (`scripts/e2e.sh`)
 
@@ -287,18 +308,21 @@ real stack. Specs:
   labelled controls, table roles/captions, 404, invalid-query 400 with preserved form, backend 400.
 * `02-graph.spec.mjs` — AS OF + metric overlay, DURING (positive-length/effective interval
   semantics and belief `tx`), DIFF states/counts and `tx` applied to both snapshots (reverse diff
-  keeps `tx`), node/edge click navigation, zoom/pan/reset, DURING validation, ARIA validation bridge.
+  keeps `tx`), node/edge click navigation, zoom/pan/reset, DURING validation, ARIA validation bridge,
+  combined-row paging (limit=3 inside nodes/edges, exact fit, deterministic Next/Previous).
 * `03-query.spec.mjs` — traverse T2/T1, empty/guidance and validation states, 404; path P2/P1/P4,
-  failover route, metric-window validation, no stale inconsistency warning; history positive-length
+  failover route, metric-window validation, no stale inconsistency warning, live disconnected pair
+  (no route) vs absent endpoint (404); traverse and history pagination; history positive-length
   timeline + picker + 404; metrics chart/summary/table/hover readout/step mode/chips/404 + picker +
   valid-time-only boundary copy.
 * `04-ops.spec.mjs` — change feed commit-internal cursor paging/has_more/follow/links, write studio
   samples + invalid JSON + entity/relation/metrics writes verified through the real backend + seed;
   jobs run-now PRG for two jobs; API reference endpoint table, Swagger/OpenAPI links, single-writer,
   metric-window, DURING/history, topology-tx/metric-time and change-feed cursor caveats and
-  clipboard copy.
+  clipboard copy; direct backend assertions that malformed JSON / wrong shape / missing content type
+  / missing query / bad path / wrong method / window validation all share one JSON error envelope.
 
-Latest run: **44/44 tests passed** (29.6 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
+Latest run: **47/47 tests passed** (31.6 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
 
 ### Screenshots
 
@@ -350,9 +374,10 @@ frontend/
 * One writer per data directory (`data.lock`): do not point two backend servers at the same data
   directory. With `--no-workers`, periodic jobs do not fire; **Run now** executes synchronously and
   metrics remain buffered until a manual `metrics.flush` or graceful shutdown.
-* No client-side sorting, column resizing or pagination on graph tables; the backend has no offset
-  pagination and returns unstable array order, so pages sort by id and show one page bounded by the
-  query `limit`.
+* Query pages are server-side offset pages, not client-side table sorting/resizing. The UI sorts
+  rows by id for stable rendering and follows the backend's deterministic pager (nodes then edges);
+  changing a form value intentionally resets to page 0. PATH is one deterministic route and has no
+  pager.
 * Relation id lookup does not exist in the API; `/metrics` gets relation context from query
   parameters when navigated from the graph, otherwise it shows `Relation #id` and offers a picker.
 * Metric names are discovered from AS OF `metrics=true` keys or the `names` query parameter; there is

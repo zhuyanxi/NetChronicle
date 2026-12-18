@@ -1,10 +1,14 @@
 //! Uniform HTTP error envelope.
 //!
 //! Every failure the API can produce is either the caller's fault
-//! (400/404/409) or the engine refusing to serve (503). Storage failures are
-//! never masked as an empty 200: during an incident an empty topology answer is
-//! far more dangerous than an error, so a corrupt segment or a failed snapshot
-//! surfaces as 503 with the underlying reason.
+//! (400/404/405/413/415/422) or the engine refusing to serve (503). Extractor
+//! rejections (query/path/JSON/body limits) are wrapped by [`crate::api::extract`]
+//! into the same envelope, so every non-2xx response has
+//! `{"error":{"code":"...","message":"..."}}` and a JSON content type.
+//!
+//! Storage failures are never masked as an empty 200: during an incident an
+//! empty topology answer is far more dangerous than an error, so a corrupt
+//! segment or a failed snapshot surfaces as 503 with the underlying reason.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -56,6 +60,42 @@ impl ApiError {
         ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: "internal",
+            message: message.into(),
+        }
+    }
+
+    /// 405 for a known route called with an unsupported method.
+    pub fn method_not_allowed(message: impl Into<String>) -> Self {
+        ApiError {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            code: "method_not_allowed",
+            message: message.into(),
+        }
+    }
+
+    /// 413 for a request body over the configured limit.
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        ApiError {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "payload_too_large",
+            message: message.into(),
+        }
+    }
+
+    /// 415 for a missing or unsupported request content type.
+    pub fn unsupported_media_type(message: impl Into<String>) -> Self {
+        ApiError {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code: "unsupported_media_type",
+            message: message.into(),
+        }
+    }
+
+    /// 422 for a syntactically valid JSON body with the wrong shape or types.
+    pub fn unprocessable(message: impl Into<String>) -> Self {
+        ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "invalid_body",
             message: message.into(),
         }
     }

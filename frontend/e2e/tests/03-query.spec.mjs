@@ -170,7 +170,7 @@ test.describe("path finder", () => {
     await expect(steps.getByRole("link", { name: /#6/ })).toHaveAttribute("href", /\/metrics\?id=6/);
   });
 
-  test("hop-weighted path P1 is direct and a dead source yields no route", async ({ page }) => {
+  test("hop-weighted path is direct, live disconnected pairs have no route, absent endpoints are 404", async ({ page }) => {
     await page.goto(
       `/path?${q({
         src: "container:docker://api-7d9",
@@ -192,12 +192,12 @@ test.describe("path finder", () => {
     await expect(cell("Weight")).toContainText("hops");
     await expect(page.getByRole("region", { name: "Route steps table" }).locator("tbody tr")).toHaveCount(1);
 
-    // api-7d9 is dead at K12; P4 returns found=false.
+    // Both endpoints are live but no directed route exists: found=false.
     const response = await page.goto(
       `/path?${q({
-        src: "container:docker://api-7d9",
-        dst: "container:docker://db-1",
-        at: K12,
+        src: "container:docker://db-1",
+        dst: "service:checkout",
+        at: K5,
         max_depth: "8",
         direction: "out",
       })}`,
@@ -210,7 +210,22 @@ test.describe("path finder", () => {
         .locator('[aria-label="Path result summary"] .result-cell')
         .filter({ has: page.locator(".label", { hasText: /^Found$/ }) }),
     ).toContainText("no");
-    await expect(page.locator(".empty").filter({ hasText: "No route found" })).toContainText("weight = metric");
+    await expect(page.locator(".empty").filter({ hasText: "No route found" })).toContainText("weight hops");
+
+    // api-7d9 is absent at K12: the API rejects a start/destination that does
+    // not exist at the requested instant with 404, not a fabricated route.
+    const absent = await page.goto(
+      `/path?${q({
+        src: "container:docker://api-7d9",
+        dst: "container:docker://db-1",
+        at: K12,
+        max_depth: "8",
+        direction: "out",
+      })}`,
+    );
+    expect(absent.status()).toBe(404);
+    await expect(page.locator(".alert-warn")).toContainText("not present at the requested time");
+    await expect(page.getByRole("link", { name: "Retry" })).toBeVisible();
   });
 
   test("validation rejects missing selectors and metric weight without a metric", async ({ page }) => {
@@ -404,5 +419,49 @@ test.describe("relation metrics", () => {
     await expect(table.locator("tbody")).toContainText("docker://api-7d9");
     await expect(table.locator("tbody tr")).toHaveCount(5);
     await expect(table.getByRole("link", { name: "Open metrics" }).first()).toHaveAttribute("href", /\/metrics\?id=1/);
+  });
+
+  test("traverse and history pages paginate deterministically", async ({ page }) => {
+    await page.goto(
+      `/traverse?${q({
+        start: "container:docker://api-7d9",
+        at: K8,
+        max_depth: "2",
+        direction: "out",
+        limit: "1",
+      })}`,
+    );
+    await expect(page.locator(".badge").filter({ hasText: "nodes 1–1 of 3" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "more pages" })).toBeVisible();
+    await expect(page.locator("main")).not.toContainText("false positive");
+    await expect(page.locator("main")).not.toContainText("Traversal may be truncated");
+    await page.getByRole("link", { name: "Next page" }).click();
+    await expect(page).toHaveURL(/cursor=1/);
+    await expect(page).toHaveURL(/limit=1/);
+    await expect(page.locator(".badge").filter({ hasText: "nodes 2–2 of 3" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "First page" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Previous page" })).toBeVisible();
+    await page.getByRole("link", { name: "Next page" }).click();
+    await expect(page).toHaveURL(/cursor=2/);
+    await expect(page.locator(".badge").filter({ hasText: "nodes 3–3 of 3" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Next page" })).toHaveCount(0);
+
+    const historyUrl = `/history?${q({
+      kind: "container",
+      key: "docker://api-7d9",
+      from: "0",
+      to: "1705315200000000",
+      limit: "1",
+    })}`;
+    await page.goto(historyUrl);
+    await expect(page.locator(".badge").filter({ hasText: "3 versions" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "versions 1–1 of 3" })).toBeVisible();
+    await page.getByRole("link", { name: "Next page" }).click();
+    await expect(page).toHaveURL(/cursor=1/);
+    await expect(page.locator(".badge").filter({ hasText: "versions 2–2 of 3" })).toBeVisible();
+    await page.getByRole("link", { name: "Next page" }).click();
+    await expect(page).toHaveURL(/cursor=2/);
+    await expect(page.locator(".badge").filter({ hasText: "versions 3–3 of 3" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Next page" })).toHaveCount(0);
   });
 });

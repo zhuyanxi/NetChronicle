@@ -208,6 +208,15 @@ feed is an in-memory ring of live commits that is not rebuilt from the WAL: if t
 or the process restarted, a cursor older than the retained events gets `gap: true` so clients know
 to resync from AS OF / history instead of treating the empty page as "no changes".
 
+Query results are deterministic and offset-paginated: AS OF, DURING and DIFF return nodes (or node
+deltas) sorted by id and then edges sorted by id; TRAVERSE follows BFS order and HISTORY is in
+valid-time order. `cursor`/`next_cursor`, `offset`, `limit`, `total`, `count` and `has_more` walk the
+complete result without duplicates or dangling edges; `truncated` is true only when another row
+actually exists. TRAVERSE starts and PATH endpoints must exist at the requested `at`/`tx` or the
+request is `404 not_found`. Every API failure — including malformed JSON, missing/invalid query or
+path parameters, wrong content type, oversized bodies and wrong methods — returns the JSON envelope
+`{error:{code,message}}` with a matching 4xx/5xx status.
+
 ---
 
 ## Data model in one page

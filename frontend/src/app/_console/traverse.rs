@@ -21,8 +21,8 @@ use topcoat::{
 };
 
 use crate::client::models::{
-    AsOfResponse, Edge, MetricPredicate, Node, Selector, TraverseRequest, TraverseResponse,
-    WindowIn,
+    AsOfResponse, Edge, MetricPredicate, Node, PageMeta as PageInfo, Selector, TraverseRequest,
+    TraverseResponse, WindowIn,
 };
 use crate::client::{ApiClient, ApiError, AsOfQuery, ConsoleState, encode_segment};
 use crate::components::graph::{GraphEdgeInput, GraphNodeInput, LegendItem, graph_view};
@@ -55,6 +55,7 @@ struct TraverseQuery {
     op: Option<String>,
     value: Option<String>,
     limit: Option<String>,
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +82,7 @@ struct TraverseParams {
     max_depth: u8,
     direction: String,
     limit: Option<usize>,
+    cursor: String,
     rel_types: Vec<String>,
     predicate: Option<MetricPredicate>,
 }
@@ -128,8 +130,11 @@ struct TraversePrepared {
     node_count: usize,
     edge_count: usize,
     examined: usize,
-    truncated: bool,
-    limit_used: usize,
+    page: PageInfo,
+    pager_first: Option<String>,
+    pager_previous: Option<String>,
+    pager_next: Option<String>,
+    page_range: String,
     predicate: Option<PredicateSummary>,
     snapshot_error: Option<String>,
     start_live: Option<bool>,
@@ -154,6 +159,53 @@ fn history_href(kind: &str, key: &str) -> String {
 
 fn selector_text(kind: &str, key: &str) -> String {
     format!("{kind}:{key}")
+}
+
+/// Builds a `/traverse` URL preserving every traversal input, optionally with
+/// an offset cursor for paging. Forms omit the cursor (new query = page 0);
+/// pager links use the response's next/previous offset.
+fn traverse_query_href(params: &TraverseParams, cursor: Option<&str>) -> String {
+    let mut pairs: Vec<(&str, String)> = Vec::new();
+    if let Some(start) = &params.start {
+        pairs.push(("start", selector_text(&start.kind, &start.key)));
+    }
+    pairs.push(("at", format_rfc3339(params.at_us)));
+    pairs.push(("wfrom", format_rfc3339(params.wfrom_us)));
+    pairs.push(("wto", format_rfc3339(params.wto_us)));
+    if let Some(tx) = params.tx {
+        pairs.push(("tx", tx.to_string()));
+    }
+    pairs.push(("max_depth", params.max_depth.to_string()));
+    pairs.push(("direction", params.direction.clone()));
+    if !params.rel_types.is_empty() {
+        pairs.push(("rel_types", params.rel_types.join(",")));
+    }
+    if let Some(pred) = &params.predicate {
+        pairs.push(("metric", pred.name.clone()));
+        if let Some(agg) = &pred.agg {
+            pairs.push(("agg", agg.clone()));
+        }
+        if let Some(op) = &pred.op {
+            pairs.push(("op", op.clone()));
+        }
+        pairs.push(("value", pred.value.to_string()));
+    }
+    if let Some(limit) = params.limit {
+        pairs.push(("limit", limit.to_string()));
+    }
+    if let Some(cursor) = cursor {
+        pairs.push(("cursor", cursor.to_string()));
+    }
+    let mut out = String::from("/traverse?");
+    for (index, (key, value)) in pairs.iter().enumerate() {
+        if index > 0 {
+            out.push('&');
+        }
+        out.push_str(key);
+        out.push('=');
+        out.push_str(&enc(value));
+    }
+    out
 }
 
 /// Link to the relation metrics page for an edge, preserving the metric window
@@ -336,6 +388,17 @@ fn parse_params(query: &TraverseQuery, now: i64) -> (TraverseParams, Option<Stri
             }
         }
     };
+    let cursor = match query.cursor.as_deref().map(str::trim) {
+        None | Some("") => "0".to_string(),
+        Some(raw) => match parse_opt_usize("cursor", Some(raw)) {
+            Ok(Some(value)) => value.to_string(),
+            Ok(None) => "0".to_string(),
+            Err(message) => {
+                set_error(message);
+                "0".to_string()
+            }
+        },
+    };
 
     let tx_raw = raw(&query.tx);
     let tx = match parse_opt_u64("tx", Some(&tx_raw)) {
@@ -418,6 +481,7 @@ fn parse_params(query: &TraverseQuery, now: i64) -> (TraverseParams, Option<Stri
         max_depth,
         direction,
         limit,
+        cursor,
         rel_types,
         predicate,
     };
@@ -442,6 +506,8 @@ fn build_request(params: &TraverseParams) -> TraverseRequest {
         },
         metric: params.predicate.clone(),
         limit: params.limit,
+        cursor: Some(params.cursor.clone()),
+        offset: None,
     }
 }
 
@@ -792,15 +858,38 @@ fn prepare_traverse(data: &TraverseLoaded, params: &TraverseParams) -> TraverseP
         .snapshot_error
         .as_ref()
         .map(|error| format!("{} · {}", error.label(), error.message));
-
+    let meta = response.page.clone();
+    let page_range = if meta.total == 0 {
+        "0 nodes".to_string()
+    } else if meta.count == 0 {
+        format!("no nodes at this cursor · {} total", meta.total)
+    } else {
+        let start = meta.offset.saturating_add(1).min(meta.total);
+        let end = meta.offset.saturating_add(meta.count).min(meta.total);
+        format!("nodes {start}–{end} of {}", meta.total)
+    };
+    let pager_first = (meta.offset > 0).then(|| traverse_query_href(params, Some("0")));
+    let pager_previous = if meta.offset > 0 {
+        let previous = meta.offset.saturating_sub(meta.limit.max(1));
+        Some(traverse_query_href(params, Some(&previous.to_string())))
+    } else {
+        None
+    };
+    let pager_next = meta
+        .next_cursor
+        .as_deref()
+        .map(|cursor| traverse_query_href(params, Some(cursor)));
     TraversePrepared {
         as_of_label,
         tx: response.tx,
         node_count: response.nodes.len(),
         edge_count: response.edges.len(),
         examined: response.examined,
-        truncated: response.truncated,
-        limit_used: params.limit.unwrap_or(1000),
+        page: meta,
+        pager_first,
+        pager_previous,
+        pager_next,
+        page_range,
         predicate,
         snapshot_error,
         start_live,
@@ -948,7 +1037,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         <span class="field-hint">"Which side of an edge is followed from the current node. Default out."</span>
                     </div>
                     <div class="field">
-                        <label class="field-label" for="traverse-limit">"Limit" <span class="optional">"default 1000"</span></label>
+                        <label class="field-label" for="traverse-limit">"Limit" <span class="optional">"nodes per page · default 1000"</span></label>
                         <input
                             class="input input-mono"
                             id="traverse-limit"
@@ -960,7 +1049,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             value=(params.limit_input.as_str())
                             inputmode="numeric"
                         >
-                        <span class="field-hint">"Maximum visited nodes (1–100000)."</span>
+                        <span class="field-hint">"Visited nodes per page (1–100000). Unique start vertices count toward this limit and must not exceed it; follow the next-page link to continue."</span>
                     </div>
                     <div class="field">
                         <label class="field-label" for="traverse-tx">"Belief (tx)" <span class="optional">"optional"</span></label>
@@ -1138,8 +1227,9 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             if let Some(pred) = &prep.predicate {
                                 <span class="badge badge-gold">(pred.label.as_str())</span>
                             }
-                            if prep.truncated {
-                                <span class="badge badge-warn">"truncated · raise limit"</span>
+                            <span class="badge badge-neutral">(prep.page_range.as_str())</span>
+                            if prep.page.has_more {
+                                <span class="badge badge-info">"more pages"</span>
                             }
                         </div>
                         <div class="row wrap">
@@ -1159,6 +1249,23 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             </a>
                         </div>
                     </div>
+
+                    if prep.page.total > 0 {
+                        <div class="row wrap between pager" role="navigation" aria-label="Result pages">
+                            <span class="subtle xsmall">(prep.page_range.as_str())</span>
+                            <div class="row wrap">
+                                if let Some(href) = &prep.pager_first {
+                                    <a class="btn btn-sm btn-ghost" href=(href.as_str())>"First page"</a>
+                                }
+                                if let Some(href) = &prep.pager_previous {
+                                    <a class="btn btn-sm btn-ghost" href=(href.as_str())>"Previous page"</a>
+                                }
+                                if let Some(href) = &prep.pager_next {
+                                    <a class="btn btn-sm btn-primary" href=(href.as_str())>"Next page"(icon(Icon::ArrowRight))</a>
+                                }
+                            </div>
+                        </div>
+                    }
 
                     if let Some(message) = &prep.snapshot_error {
                         <div class="alert alert-warn" role="status">
@@ -1199,11 +1306,11 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         <div class="alert alert-warn" role="status">
                             (icon(Icon::Alert))
                             <div class="alert-body">
-                                <p class="alert-title">"Start node is not live at this instant"</p>
+                                <p class="alert-title">"Start node is not in the follow-up snapshot"</p>
                                 <p>
-                                    "The start identity was resolved, but the AS OF snapshot at "
+                                    "The traversal succeeded, but the AS OF snapshot at "
                                     (prep.as_of_label.as_str())
-                                    " does not contain it. It may have been deleted, or not created yet, at this valid time. Traversal still reports the start node at depth 0; no live edge can be traversed from a dead start."
+                                    " does not contain the start node. The API rejects a start that is absent at the requested at/tx with 404, so this usually means the snapshot and traversal used a different instant or belief."
                                 </p>
                                 <p class="xsmall">
                                     "Check "<a href=(prep.as_of_href.as_str())>"AS OF at this instant"</a>" or the entity history for when it existed."
@@ -1219,20 +1326,6 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 <p class="alert-title">"No edges were followed"</p>
                                 <p>
                                     "Only the start node is in the result. Check that the start is live at the valid instant, that direction and relation types include the edges you expect, that max_depth allows the hop, and (when a metric predicate is set) that the metric window contains samples passing the comparison."
-                                </p>
-                            </div>
-                        </div>
-                    }
-
-                    if prep.truncated {
-                        <div class="alert alert-warn" role="status">
-                            (icon(Icon::Alert))
-                            <div class="alert-body">
-                                <p class="alert-title">"Traversal may be truncated"</p>
-                                <p>
-                                    "The visited node count reached the limit ("
-                                    (prep.limit_used)
-                                    "). The engine also reports truncated when the count equals the limit at the boundary, so this can be a false positive. Raise the limit or narrow the filters if the result looks incomplete."
                                 </p>
                             </div>
                         </div>

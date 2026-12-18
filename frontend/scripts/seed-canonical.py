@@ -139,8 +139,17 @@ def verify(base):
 
     g = get(f"/v1/graph/as-of?t={K(18)}")
     check((g["node_count"], g["edge_count"]) == (5, 5), "as-of K18 counts", (g["node_count"], g["edge_count"]))
+    check((g["total"], g["count"], g["has_more"], g["truncated"], g["cursor"], g["next_cursor"]) ==
+          (10, 10, False, False, "0", None), "as-of pagination metadata", g)
     check(sorted(e["id"] for e in g["edges"]) == [1, 3, 4, 6, 7], "as-of K18 edge ids")
     check([n for n in g["nodes"] if n["id"] == 1][0]["props"]["restarted"] is True, "api-7d9 restarted prop")
+    gp = get(f"/v1/graph/as-of?t={K(18)}&limit=3")
+    check(([n["id"] for n in gp["nodes"]], [e["id"] for e in gp["edges"]],
+           gp["has_more"], gp["next_cursor"], gp["count"], gp["total"]) ==
+          ([1, 2, 3], [], True, "3", 3, 10), "as-of page inside nodes", gp)
+    gp2 = get(f"/v1/graph/as-of?t={K(18)}&limit=3&cursor=3")
+    check(([n["id"] for n in gp2["nodes"]], [e["id"] for e in gp2["edges"]],
+           gp2["has_more"], gp2["next_cursor"]) == ([4, 5], [1], True, "6"), "as-of page 2", gp2)
 
     g = get(f"/v1/graph/as-of?t={K(10)}")
     check((g["node_count"], g["edge_count"]) == (4, 3), "as-of deletion instant", (g["node_count"], g["edge_count"]))
@@ -190,7 +199,12 @@ def verify(base):
     check(([n["id"] for n in t["nodes"]], t["edges"]) == ([1, 4], [2]), "traverse T2 metric", t)
     t = post("/v1/query/traverse", {"start": [{"kind": "container", "key": "docker://api-7d9"}],
                                     "at": K(12), "max_depth": 2})
-    check(([n["id"] for n in t["nodes"]], t["edges"], t["examined"]) == ([1], [], 2), "traverse dead start", t)
+    status, t = call(base, "POST", "/v1/query/traverse",
+                     {"start": [{"kind": "container", "key": "docker://api-7d9"}],
+                      "at": K(12), "max_depth": 2})
+    check(status == 404 and t.get("error", {}).get("code") == "not_found" and
+          "not present at the requested time" in t.get("error", {}).get("message", ""),
+          "traverse dead start -> 404", t)
 
     p = post("/v1/query/path", {"src": {"kind": "container", "key": "docker://api-7d9"},
                                 "dst": {"kind": "container", "key": "docker://db-1"}, "at": K(5)})
@@ -202,7 +216,10 @@ def verify(base):
     check((p["found"], p["hops"], p["cost"], p["nodes"], p["edges"]) == (True, 2, 8.675, [1, 4, 3], [2, 6]), "path metric", p)
     p = post("/v1/query/path", {"src": {"kind": "container", "key": "docker://api-7d9"},
                                 "dst": {"kind": "container", "key": "docker://db-1"}, "at": K(12)})
-    check((p["found"], p["hops"], p["cost"], p["nodes"], p["edges"]) == (False, 0, 0.0, [], []), "path dead", p)
+    status, p = call(base, "POST", "/v1/query/path",
+                     {"src": {"kind": "container", "key": "docker://api-7d9"},
+                      "dst": {"kind": "container", "key": "docker://db-1"}, "at": K(12)})
+    check(status == 404 and p.get("error", {}).get("code") == "not_found", "path dead -> 404", p)
 
     c = get("/v1/changes?since=0")
     check((c["count"], c["next_cursor"], c["has_more"], c["gap"]) == (20, "8", False, False),

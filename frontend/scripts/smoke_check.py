@@ -96,6 +96,30 @@ def page_check(base, path, needles, status=200, name=None):
     return body
 
 
+def api_error_check(backend, path, method, body, headers, expected_status, expected_code, name):
+    """Asserts one backend failure is a JSON envelope with the right status/code."""
+    status, response_headers, text = request(
+        backend, path, method=method, body=body, headers=headers
+    )
+    try:
+        payload = json.loads(text)
+    except Exception:
+        payload = None
+    error = payload.get("error", {}) if isinstance(payload, dict) else {}
+    ok = (
+        status == expected_status
+        and response_headers.get("content-type", "").startswith("application/json")
+        and error.get("code") == expected_code
+        and isinstance(error.get("message"), str)
+        and bool(error.get("message"))
+    )
+    check(
+        name,
+        ok,
+        f"got status={status} content-type={response_headers.get('content-type')} body={text[:240]}",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default=os.environ.get("E2E_BASE_URL", "http://127.0.0.1:3099"))
@@ -134,6 +158,12 @@ def main():
     page_check(base, "/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&limit=0", [
         "Check the query fields", "limit must be at least 1",
     ], status=400, name="GET /graph invalid limit")
+    page_check(base, "/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&limit=3", [
+        "rows 1–3 of 11", "more pages", "Next page", "cursor=3",
+    ], name="GET /graph as-of page 1")
+    page_check(base, "/graph?mode=diff&t1=2024-01-15T10%3A32%3A30Z&t2=2024-01-15T10%3A38%3A30Z&limit=2", [
+        "rows 1–2 of 6", "more pages", "Next page",
+    ], name="GET /graph diff page 1")
     page_check(base, "/graph?mode=as-of&t=not-a-time", [
         "cannot parse timestamp", "Retry",
     ], status=400, name="GET /graph invalid time")
@@ -142,14 +172,20 @@ def main():
         "Traverse", "Metric predicate: rps avg >= 180", "2 nodes", "1 edges",
         "docker://api-7d9", "docker://cache-1", "Visited nodes", "Traversed edges",
     ], name="GET /traverse (scenario T2)")
+    page_check(base, "/traverse?start=container%3Adocker%3A%2F%2Fapi-7d9&at=2024-01-15T10%3A34%3A00Z&max_depth=2&direction=out&limit=1", [
+        "nodes 1–1 of 3", "more pages", "Next page", "Visited nodes",
+    ], name="GET /traverse page 1")
 
     page_check(base, "/path?src=container%3Adocker%3A%2F%2Fapi-7d9&dst=container%3Adocker%3A%2F%2Fdb-1&at=2024-01-15T10%3A32%3A30Z&wfrom=2024-01-15T10%3A30%3A00Z&wto=2024-01-15T10%3A35%3A00Z&max_depth=8&direction=out&weight=metric&metric=latency_p99&agg=avg", [
         "Path finder", "8.675", "cache-1",
     ], name="GET /path (scenario P2)")
 
+    page_check(base, "/path?src=container%3Adocker%3A%2F%2Fdb-1&dst=service%3Acheckout&at=2024-01-15T10%3A32%3A30Z", [
+        "Path finder", "No route found", "no route found", "db-1",
+    ], name="GET /path (live endpoints, no route)")
     page_check(base, "/path?src=container%3Adocker%3A%2F%2Fapi-7d9&dst=container%3Adocker%3A%2F%2Fdb-1&at=2024-01-15T10%3A36%3A00Z", [
-        "Path finder", "No route found", "no route found", "api-7d9",
-    ], name="GET /path (no route at K12)")
+        "not present at the requested time", "Retry",
+    ], status=404, name="GET /path (absent endpoint at K12 -> 404)")
 
     page_check(base, "/path?src=container%3Adocker%3A%2F%2Fapi-7d9&dst=container%3Adocker%3A%2F%2Fdb-1&weight=metric&metric=latency_p99", [
         "Check the query fields", "weight = metric requires a non-empty window",
@@ -159,6 +195,9 @@ def main():
         "Entity history", "docker://api-7d9", "present", "absent", "restarted",
         "Zero-length versions are omitted",
     ], name="GET /history api-7d9")
+    page_check(base, "/history?kind=container&key=docker%3A%2F%2Fapi-7d9&from=1705314600000000&to=1705315200000000&limit=1", [
+        "3 versions", "versions 1–1 of 3", "more pages", "Next page",
+    ], name="GET /history page 1")
 
     page_check(base, "/metrics?id=1&name=rps&from=1705314600000000&to=1705315200000000&names=rps%2Clatency_p99%2Cerror_count&src=container%3Adocker%3A%2F%2Fapi-7d9&dst=container%3Adocker%3A%2F%2Fdb-1&type=calls", [
         "Relation metrics", "avg", "215", "chart-svg", "Data table", "docker://api-7d9",
@@ -191,8 +230,27 @@ def main():
         "API reference", "Capabilities", "Swagger", "OpenAPI", "/v1/query/traverse",
         "Endpoint reference", "17 endpoints", "Single writer", "Metric windows",
         "DURING and history", "Change feed cursor and gaps", "Topology tx and metric time",
-        "no tx parameter",
+        "no tx parameter", "Query pagination and ordering", "Errors and validation",
     ], name="GET /api")
+
+    # Unified JSON error envelopes across extractor rejections and validation.
+    json_header = {"content-type": "application/json", "accept": "application/json"}
+    api_error_check(backend, "/v1/entities", "POST", "{", json_header, 400, "invalid_argument",
+                    "extractor: malformed JSON -> 400 envelope")
+    api_error_check(backend, "/v1/entities", "POST", '{"entities":"nope"}', json_header, 422, "invalid_body",
+                    "extractor: wrong JSON shape -> 422 envelope")
+    api_error_check(backend, "/v1/entities", "POST", '{"entities":[]}', {"accept": "application/json"},
+                    415, "unsupported_media_type", "extractor: missing content-type -> 415 envelope")
+    api_error_check(backend, "/v1/graph/diff", "GET", None, None, 400, "invalid_argument",
+                    "extractor: missing query -> 400 envelope")
+    api_error_check(backend, "/v1/relations/nope/metrics?name=rps&from=0&to=10", "GET", None, None,
+                    400, "invalid_argument", "extractor: invalid path param -> 400 envelope")
+    api_error_check(backend, "/v1/graph/as-of", "POST", "{}", json_header, 405, "method_not_allowed",
+                    "router: wrong method -> 405 envelope")
+    api_error_check(backend, "/v1/graph/as-of?metrics=true", "GET", None, None, 400, "invalid_argument",
+                    "validation: metrics=true without window -> 400 envelope")
+    api_error_check(backend, "/v1/entities/container/x/history?from=2000&to=1000", "GET", None, None,
+                    400, "invalid_argument", "validation: inverted history window -> 400 envelope")
 
     page_check(base, "/does-not-exist", [
         "This page is not in the chronicle", "app-shell",

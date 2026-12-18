@@ -685,3 +685,268 @@ fn extract_url(body: &str, needle: &str) -> String {
     let end = rest.find('"').expect("closing quote");
     rest[..end].to_owned()
 }
+
+#[tokio::test]
+async fn graph_pagination_is_combined_ordered_and_url_preserving() {
+    let app = TestApp::new();
+    // 5 nodes + 6 edges = 11 combined rows; limit=3 cuts inside the nodes.
+    let page1 = app
+        .get("/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&limit=3")
+        .await;
+    assert_eq!(page1.status, StatusCode::OK);
+    body_needles(
+        &page1.body,
+        &[
+            "rows 1–3 of 11",
+            "more pages",
+            "Next page",
+            "mode=as-of&amp;t=2024-01-15T10%3A32%3A30Z&amp;limit=3&amp;cursor=3",
+        ],
+    );
+    assert!(!page1.body.contains("false positive"));
+    assert!(!page1.body.contains("truncated · raise limit"));
+    assert!(!page1.body.contains("First page"));
+    let nodes_title = page1.body.find("Nodes at this instant").unwrap();
+    let edges_title = page1.body.find("Relations at this instant").unwrap();
+    assert_eq!(
+        page1.body[nodes_title..edges_title]
+            .matches("scope=\"row\" class=\"mono\"")
+            .count(),
+        3,
+        "page 1 contains the first three nodes"
+    );
+    assert_eq!(
+        page1.body[edges_title..]
+            .matches("scope=\"row\" class=\"mono\"")
+            .count(),
+        0,
+        "a page cut inside nodes must return no edges (no dangling edge rows)"
+    );
+    let request = app
+        .backend
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/v1/graph/as-of")
+        .expect("as-of request");
+    assert_eq!(request.query("cursor"), Some("0"));
+    assert_eq!(request.query("limit"), Some("3"));
+
+    let page2 = app
+        .get("/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&limit=3&cursor=3")
+        .await;
+    assert_eq!(page2.status, StatusCode::OK);
+    body_needles(
+        &page2.body,
+        &[
+            "rows 4–6 of 11",
+            "more pages",
+            "Next page",
+            "First page",
+            "Previous page",
+            "cursor=0",
+            "docker://cache-1",
+            "checkout",
+        ],
+    );
+    let nodes_title = page2.body.find("Nodes at this instant").unwrap();
+    let edges_title = page2.body.find("Relations at this instant").unwrap();
+    assert_eq!(
+        page2.body[nodes_title..edges_title]
+            .matches("scope=\"row\" class=\"mono\"")
+            .count(),
+        2,
+        "page 2 has nodes 4 and 5"
+    );
+    assert_eq!(
+        page2.body[edges_title..]
+            .matches("scope=\"row\" class=\"mono\"")
+            .count(),
+        1,
+        "page 2 adds the first edge after all nodes"
+    );
+
+    let page3 = app
+        .get("/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&limit=3&cursor=6")
+        .await;
+    assert_eq!(page3.status, StatusCode::OK);
+    body_needles(
+        &page3.body,
+        &["rows 7–9 of 11", "Next page", "Previous page"],
+    );
+    let nodes_title = page3.body.find("Nodes at this instant").unwrap();
+    let edges_title = page3.body.find("Relations at this instant").unwrap();
+    assert_eq!(
+        page3.body[nodes_title..edges_title]
+            .matches("scope=\"row\" class=\"mono\"")
+            .count(),
+        0,
+        "page 3 is edges-only after all nodes were returned"
+    );
+    assert_eq!(
+        page3.body[edges_title..]
+            .matches("scope=\"row\" class=\"mono\"")
+            .count(),
+        3
+    );
+
+    let last = app
+        .get("/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&limit=3&cursor=9")
+        .await;
+    assert_eq!(last.status, StatusCode::OK);
+    body_needles(&last.body, &["rows 10–11 of 11", "Previous page"]);
+    assert!(
+        !last.body.contains("Next page"),
+        "last page has no next link"
+    );
+    assert!(!last.body.contains("more pages"));
+    let edges_title = last.body.find("Relations at this instant").unwrap();
+    assert_eq!(
+        last.body[edges_title..]
+            .matches("scope=\"row\" class=\"mono\"")
+            .count(),
+        2
+    );
+
+    // Exact fit: 11 rows and limit=11 must not mark the result truncated and
+    // must not render another page link.
+    let exact = app
+        .get("/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&limit=11")
+        .await;
+    assert_eq!(exact.status, StatusCode::OK);
+    body_needles(&exact.body, &["rows 1–11 of 11"]);
+    assert!(!exact.body.contains("Next page"));
+    assert!(!exact.body.contains("more pages"));
+    assert!(!exact.body.contains("truncated"));
+
+    // A cursor past the end is an empty 200 page, not an error.
+    let beyond = app
+        .get("/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&cursor=99")
+        .await;
+    assert_eq!(beyond.status, StatusCode::OK);
+    body_needles(&beyond.body, &["no rows at this cursor · 11 total rows"]);
+    assert!(!beyond.body.contains("Next page"));
+
+    // Filters and belief tx survive the pager query string.
+    let during = app
+        .get(
+            "/graph?mode=during&from=2024-01-15T10%3A30%3A00Z&to=2024-01-15T10%3A40%3A00Z&tx=1&limit=2",
+        )
+        .await;
+    assert_eq!(during.status, StatusCode::OK);
+    body_needles(
+        &during.body,
+        &[
+            "tx 1",
+            "more pages",
+            "Next page",
+            "from=2024-01-15T10%3A30%3A00Z&amp;to=2024-01-15T10%3A40%3A00Z&amp;tx=1&amp;limit=2&amp;cursor=2",
+        ],
+    );
+
+    // DIFF deltas use the same combined pagination; the summary keeps full
+    // counts even when the page only contains node deltas.
+    let diff = app
+        .get("/graph?mode=diff&t1=2024-01-15T10%3A32%3A30Z&t2=2024-01-15T10%3A38%3A30Z&limit=2")
+        .await;
+    assert_eq!(diff.status, StatusCode::OK);
+    body_needles(
+        &diff.body,
+        &[
+            "rows 1–2 of 6",
+            "more pages",
+            "Next page",
+            ">2</span> nodes changed",
+            ">2</span> edges removed",
+        ],
+    );
+    let diff_nodes = diff.body.find("Node changes").unwrap();
+    let diff_edges = diff.body.find("Relation changes").unwrap();
+    assert_eq!(
+        diff.body[diff_nodes..diff_edges]
+            .matches("scope=\"row\" class=\"mono\"")
+            .count(),
+        2
+    );
+    assert_eq!(
+        diff.body[diff_edges..]
+            .matches("scope=\"row\" class=\"mono\"")
+            .count(),
+        0,
+        "limit=2 cuts inside node deltas; no edge deltas on page 1"
+    );
+    let diff2 = app
+        .get("/graph?mode=diff&t1=2024-01-15T10%3A32%3A30Z&t2=2024-01-15T10%3A38%3A30Z&limit=2&cursor=2")
+        .await;
+    assert_eq!(diff2.status, StatusCode::OK);
+    body_needles(&diff2.body, &["rows 3–4 of 6", "Previous page"]);
+    let diff_nodes = diff2.body.find("Node changes").unwrap();
+    let diff_edges = diff2.body.find("Relation changes").unwrap();
+    assert_eq!(
+        diff2.body[diff_nodes..diff_edges]
+            .matches("scope=\"row\" class=\"mono\"")
+            .count(),
+        0
+    );
+    assert_eq!(
+        diff2.body[diff_edges..]
+            .matches("scope=\"row\" class=\"mono\"")
+            .count(),
+        2
+    );
+    let diff_exact = app
+        .get("/graph?mode=diff&t1=2024-01-15T10%3A32%3A30Z&t2=2024-01-15T10%3A38%3A30Z&limit=6")
+        .await;
+    assert_eq!(diff_exact.status, StatusCode::OK);
+    body_needles(&diff_exact.body, &["rows 1–6 of 6"]);
+    assert!(!diff_exact.body.contains("Next page"));
+}
+
+#[tokio::test]
+async fn backend_error_panels_cover_unified_4xx_statuses() {
+    for (status, code, message, title, label) in [
+        (
+            405,
+            "method_not_allowed",
+            "method not allowed for this route",
+            "The method is not allowed for this route",
+            "405 method_not_allowed",
+        ),
+        (
+            413,
+            "payload_too_large",
+            "request body too large",
+            "The request body is too large",
+            "413 payload_too_large",
+        ),
+        (
+            415,
+            "unsupported_media_type",
+            "expected Content-Type: application/json",
+            "The request content type is not supported",
+            "415 unsupported_media_type",
+        ),
+        (
+            422,
+            "invalid_body",
+            "invalid request body: missing field",
+            "The backend rejected the request body",
+            "422 invalid_body",
+        ),
+    ] {
+        let app = TestApp::with_handler(move |request| {
+            if request.path == "/v1/graph/as-of" {
+                MockResponse::error(status, code, message)
+            } else {
+                canonical_handler(request)
+            }
+        });
+        let response = app
+            .get("/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z")
+            .await;
+        assert_eq!(response.status.as_u16(), status);
+        body_needles(
+            &response.body,
+            &[title, message, label, "Retry", "API reference"],
+        );
+    }
+}

@@ -1048,6 +1048,136 @@ fn limits_are_respected() {
 }
 
 #[test]
+fn query_limits_are_sorted_combined_and_exact_fit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cat) = open(tmp.path());
+    // ids: A=1, B=2, C=3; edges B->C=1, A->B=2.
+    db.ingest_graph(
+        &[
+            ent("container", "A", 1_000, &[]),
+            ent("container", "B", 1_000, &[]),
+            ent("container", "C", 1_000, &[]),
+        ],
+        &[
+            rel("B", "C", "calls", 1_000, &[]),
+            rel("A", "B", "calls", 1_000, &[]),
+        ],
+    )
+    .unwrap();
+    let engine = db.query();
+    let at = TimeContext::at(1_500);
+
+    // AS OF: one combined row limit over sorted nodes then sorted edges.
+    let g2 = engine.as_of(at, &[], &[], 2, false).unwrap();
+    assert_eq!(
+        g2.nodes.iter().map(|n| n.id).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert!(g2.edges.is_empty());
+    assert!(g2.truncated);
+    let g3 = engine.as_of(at, &[], &[], 3, false).unwrap();
+    assert_eq!(g3.nodes.len(), 3);
+    assert!(g3.edges.is_empty(), "nodes fill the combined limit first");
+    assert!(g3.truncated);
+    let g4 = engine.as_of(at, &[], &[], 4, false).unwrap();
+    assert_eq!(g4.nodes.len(), 3);
+    assert_eq!(g4.edges.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1]);
+    assert!(g4.truncated);
+    let g5 = engine.as_of(at, &[], &[], 5, false).unwrap();
+    assert_eq!(
+        g5.nodes.iter().map(|n| n.id).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert_eq!(
+        g5.edges.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert!(!g5.truncated, "exact fit is not truncated");
+    // Repeated reads are stable regardless of HashMap iteration order.
+    for _ in 0..3 {
+        let again = engine.as_of(at, &[], &[], 5, false).unwrap();
+        assert_eq!(
+            again.edges.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    // DURING uses the same combined limit and ordering.
+    let d2 = engine.during(900, 2_000, &[], &[], 2).unwrap();
+    assert_eq!(
+        d2.nodes.iter().map(|n| n.id).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert!(d2.edges.is_empty());
+    assert!(d2.truncated);
+    let d5 = engine.during(900, 2_000, &[], &[], 5).unwrap();
+    assert_eq!(
+        d5.edges.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert!(!d5.truncated);
+
+    // TRAVERSE: max_nodes caps visited nodes; BFS order is deterministic;
+    // exact fit is not truncated; more starts than the limit is an error.
+    let a = db
+        .graph()
+        .entity_id(&EntityRef::new("container", "A"))
+        .unwrap()
+        .0;
+    let b = db
+        .graph()
+        .entity_id(&EntityRef::new("container", "B"))
+        .unwrap()
+        .0;
+    let t1 = engine
+        .traverse(&[a], at, 3, Direction::Out, &[], None, 1)
+        .unwrap();
+    assert_eq!(t1.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), vec![a]);
+    assert!(t1.edges.is_empty());
+    assert!(t1.truncated, "B exists beyond the single-node page");
+    let t2 = engine
+        .traverse(&[a], at, 3, Direction::Out, &[], None, 2)
+        .unwrap();
+    assert_eq!(
+        t2.nodes.iter().map(|n| n.id).collect::<Vec<_>>(),
+        vec![a, b]
+    );
+    assert_eq!(t2.edges, vec![2], "A->B via edge id 2");
+    assert!(t2.truncated, "C exists beyond the two-node page");
+    let t3 = engine
+        .traverse(&[a], at, 3, Direction::Out, &[], None, 3)
+        .unwrap();
+    assert_eq!(
+        t3.nodes.iter().map(|n| n.id).collect::<Vec<_>>(),
+        vec![a, b, 3]
+    );
+    assert_eq!(t3.edges, vec![2, 1], "via edges in discovery order");
+    assert!(!t3.truncated, "exact fit is not truncated");
+    let starts_err = engine
+        .traverse(&[a, b], at, 3, Direction::Out, &[], None, 1)
+        .unwrap_err();
+    assert!(
+        starts_err
+            .to_string()
+            .contains("start count 2 exceeds limit 1"),
+        "{starts_err}"
+    );
+
+    // An absent src == dst must not fabricate found=true at the engine layer.
+    let absent = engine
+        .path(999, 999, at, 4, Direction::Out, &[], &PathWeight::Hops)
+        .unwrap();
+    assert!(!absent.found);
+    let live_self = engine
+        .path(a, a, at, 4, Direction::Out, &[], &PathWeight::Hops)
+        .unwrap();
+    assert!(live_self.found);
+    assert_eq!(live_self.hops, 0);
+    assert_eq!(live_self.nodes, vec![a]);
+    assert!(live_self.edges.is_empty());
+}
+
+#[test]
 fn metrics_gc_drops_old_segments() {
     let tmp = tempfile::tempdir().unwrap();
     let (db, cat) = open(tmp.path());

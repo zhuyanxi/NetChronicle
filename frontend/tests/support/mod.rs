@@ -83,6 +83,133 @@ fn parse_feed_cursor(token: &str) -> Option<(u64, u32)> {
     Some((commit, index))
 }
 
+fn page_args(
+    cursor: Option<&str>,
+    offset: Option<&str>,
+    limit: Option<&str>,
+    default_limit: usize,
+) -> (usize, usize) {
+    let offset = offset
+        .and_then(|value| value.parse::<usize>().ok())
+        .or_else(|| cursor.and_then(|value| value.parse::<usize>().ok()))
+        .unwrap_or(0);
+    let limit = limit
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(default_limit)
+        .clamp(1, 100_000);
+    (offset, limit)
+}
+
+fn set_page_meta(
+    value: &mut serde_json::Value,
+    offset: usize,
+    limit: usize,
+    total: usize,
+    count: usize,
+) {
+    let next = offset.saturating_add(count) < total;
+    let next_cursor = next.then(|| (offset + count).to_string());
+    value["cursor"] = serde_json::json!(offset.to_string());
+    value["next_cursor"] = serde_json::json!(next_cursor);
+    value["offset"] = serde_json::json!(offset);
+    value["next_offset"] = serde_json::json!(next_cursor.as_ref().map(|_| offset + count));
+    value["limit"] = serde_json::json!(limit);
+    value["total"] = serde_json::json!(total);
+    value["count"] = serde_json::json!(count);
+    value["has_more"] = serde_json::json!(next);
+    value["truncated"] = serde_json::json!(next);
+}
+
+/// Pages the combined `nodes ++ edges` stream of an AS OF / DURING / DIFF
+/// fixture exactly like the backend contract.
+fn paginate_graph_fixture(
+    mut value: serde_json::Value,
+    cursor: Option<&str>,
+    offset: Option<&str>,
+    limit: Option<&str>,
+) -> serde_json::Value {
+    let nodes = value["nodes"].as_array().cloned().unwrap_or_default();
+    let edges = value["edges"].as_array().cloned().unwrap_or_default();
+    let total_nodes = nodes.len();
+    let total_edges = edges.len();
+    let total = total_nodes + total_edges;
+    let (offset, limit) = page_args(cursor, offset, limit, 1000);
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let page_nodes: Vec<_> = nodes
+        .iter()
+        .skip(start.min(total_nodes))
+        .take(end.min(total_nodes).saturating_sub(start.min(total_nodes)))
+        .cloned()
+        .collect();
+    let page_edges: Vec<_> = edges
+        .iter()
+        .skip(start.saturating_sub(total_nodes).min(total_edges))
+        .take(
+            end.saturating_sub(total_nodes)
+                .saturating_sub(start.saturating_sub(total_nodes))
+                .min(total_edges),
+        )
+        .cloned()
+        .collect();
+    let count = page_nodes.len() + page_edges.len();
+    value["node_count"] = serde_json::json!(page_nodes.len());
+    value["edge_count"] = serde_json::json!(page_edges.len());
+    value["total_nodes"] = serde_json::json!(total_nodes);
+    value["total_edges"] = serde_json::json!(total_edges);
+    value["nodes"] = serde_json::json!(page_nodes);
+    value["edges"] = serde_json::json!(page_edges);
+    set_page_meta(&mut value, offset, limit, total, count);
+    value
+}
+
+fn paginate_history_fixture(
+    mut value: serde_json::Value,
+    cursor: Option<&str>,
+    offset: Option<&str>,
+    limit: Option<&str>,
+) -> serde_json::Value {
+    let versions = value["versions"].as_array().cloned().unwrap_or_default();
+    let total = versions.len();
+    let (offset, limit) = page_args(cursor, offset, limit, 1000);
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let page = versions[start..end].to_vec();
+    let count = page.len();
+    value["version_count"] = serde_json::json!(total);
+    value["versions"] = serde_json::json!(page);
+    set_page_meta(&mut value, offset, limit, total, count);
+    value
+}
+
+fn paginate_traverse_fixture(mut value: serde_json::Value, body: &str) -> serde_json::Value {
+    let request: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let offset = request["cursor"]
+        .as_str()
+        .and_then(|value| value.parse::<usize>().ok())
+        .or_else(|| request["offset"].as_u64().map(|value| value as usize))
+        .unwrap_or(0);
+    let limit = request["limit"]
+        .as_u64()
+        .map(|v| v as usize)
+        .unwrap_or(1000)
+        .clamp(1, 100_000);
+    let nodes = value["nodes"].as_array().cloned().unwrap_or_default();
+    let total = nodes.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let page_nodes = nodes[start..end].to_vec();
+    let page_edges: Vec<serde_json::Value> = page_nodes
+        .iter()
+        .filter_map(|node| node["via"].as_u64().map(serde_json::Value::from))
+        .collect();
+    let count = page_nodes.len();
+    value["nodes"] = serde_json::json!(page_nodes);
+    value["edges"] = serde_json::json!(page_edges);
+    set_page_meta(&mut value, offset, limit, total, count);
+    value
+}
+
 // ---------------------------------------------------------------------------
 // Mock backend
 // ---------------------------------------------------------------------------
@@ -431,6 +558,12 @@ pub fn canonical_handler(request: &MockRequest) -> MockResponse {
             if let Some(tx) = request.query("tx").and_then(|raw| raw.parse::<u64>().ok()) {
                 value["tx"] = serde_json::json!(tx);
             }
+            let value = paginate_graph_fixture(
+                value,
+                request.query("cursor"),
+                request.query("offset"),
+                request.query("limit"),
+            );
             MockResponse::ok(value.to_string())
         }
         ("GET", "/v1/graph/during") => {
@@ -439,6 +572,12 @@ pub fn canonical_handler(request: &MockRequest) -> MockResponse {
             if let Some(tx) = request.query("tx").and_then(|raw| raw.parse::<u64>().ok()) {
                 value["tx"] = serde_json::json!(tx);
             }
+            let value = paginate_graph_fixture(
+                value,
+                request.query("cursor"),
+                request.query("offset"),
+                request.query("limit"),
+            );
             MockResponse::ok(value.to_string())
         }
         ("GET", "/v1/graph/diff") => {
@@ -447,14 +586,22 @@ pub fn canonical_handler(request: &MockRequest) -> MockResponse {
             if let Some(tx) = request.query("tx").and_then(|raw| raw.parse::<u64>().ok()) {
                 value["tx"] = serde_json::json!(tx);
             }
+            let value = paginate_graph_fixture(
+                value,
+                request.query("cursor"),
+                request.query("offset"),
+                request.query("limit"),
+            );
             MockResponse::ok(value.to_string())
         }
         ("POST", "/v1/query/traverse") => {
-            if request.body.contains("\"metric\"") {
-                MockResponse::ok(fixture("traverse-t2"))
+            let value: serde_json::Value = if request.body.contains("\"metric\"") {
+                serde_json::from_str(fixture("traverse-t2")).unwrap()
             } else {
-                MockResponse::ok(fixture("traverse-t1"))
-            }
+                serde_json::from_str(fixture("traverse-t1")).unwrap()
+            };
+            let value = paginate_traverse_fixture(value, &request.body);
+            MockResponse::ok(value.to_string())
         }
         ("POST", "/v1/query/path") => {
             if request.body.contains("\"weight\":\"metric\"") {
@@ -468,7 +615,19 @@ pub fn canonical_handler(request: &MockRequest) -> MockResponse {
         }
         ("GET", path) if path.starts_with("/v1/entities/") && path.ends_with("/history") => {
             if path.contains("api-7d9") {
-                MockResponse::ok(fixture("history-api7d9"))
+                let value: serde_json::Value =
+                    serde_json::from_str(fixture("history-api7d9")).unwrap();
+                let mut value = value;
+                if let Some(tx) = request.query("tx").and_then(|raw| raw.parse::<u64>().ok()) {
+                    value["tx"] = serde_json::json!(tx);
+                }
+                let value = paginate_history_fixture(
+                    value,
+                    request.query("cursor"),
+                    request.query("offset"),
+                    request.query("limit"),
+                );
+                MockResponse::ok(value.to_string())
             } else {
                 MockResponse::error(404, "not_found", "entity container:missing not found")
             }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use nc_core::db::Catalog;
 use nc_core::metrics::store::{MetricSample, Owner};
@@ -61,6 +61,75 @@ async fn get(h: &Harness, path: &str) -> (StatusCode, Value) {
         .body(Body::empty())
         .unwrap();
     call(h, req).await
+}
+
+async fn raw(
+    h: &Harness,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    body: &str,
+) -> (StatusCode, HeaderMap, String) {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(content_type) = content_type {
+        builder = builder.header("content-type", content_type);
+    }
+    let req = builder.body(Body::from(body.to_string())).unwrap();
+    let response = h.app.clone().oneshot(req).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+fn json_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &str,
+    expected_status: StatusCode,
+    expected_code: &str,
+) -> Value {
+    assert_eq!(status, expected_status, "body: {body}");
+    let content_type = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        content_type.starts_with("application/json"),
+        "error must be JSON, got content-type {content_type:?}: {body}"
+    );
+    let value: Value = serde_json::from_str(body).unwrap_or_else(|_| {
+        panic!("error body is not JSON: {body}");
+    });
+    assert_eq!(value["error"]["code"], expected_code, "{value}");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "message must be present: {value}"
+    );
+    value
+}
+
+async fn get_error(h: &Harness, path: &str, expected: StatusCode, code: &str) -> Value {
+    let (status, headers, body) = raw(h, "GET", path, None, "").await;
+    json_error(status, &headers, &body, expected, code)
+}
+
+async fn post_error(
+    h: &Harness,
+    path: &str,
+    body: Value,
+    expected: StatusCode,
+    code: &str,
+) -> Value {
+    let (status, headers, text) =
+        raw(h, "POST", path, Some("application/json"), &body.to_string()).await;
+    json_error(status, &headers, &text, expected, code)
 }
 
 fn entities_body(items: Value) -> Value {
@@ -1805,4 +1874,1313 @@ async fn demo_dataset_is_queryable_over_http() {
         v["edge_count"], 3,
         "three edges stay open past the death window"
     );
+}
+
+#[tokio::test]
+async fn extractor_and_method_failures_use_json_envelopes() {
+    let (_d, h) = harness();
+
+    // Malformed JSON syntax -> 400 with the JSON envelope (not plain text).
+    let (status, headers, body) =
+        raw(&h, "POST", "/v1/entities", Some("application/json"), "{").await;
+    let v = json_error(
+        status,
+        &headers,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("malformed JSON"));
+
+    // Valid JSON but wrong shape/type -> 422 invalid_body.
+    let (status, headers, body) = raw(
+        &h,
+        "POST",
+        "/v1/entities",
+        Some("application/json"),
+        r#"{"entities":"not-an-array"}"#,
+    )
+    .await;
+    let v = json_error(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_body",
+    );
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("invalid request body"));
+    let (status, headers, body) =
+        raw(&h, "POST", "/v1/entities", Some("application/json"), "{}").await;
+    let v = json_error(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_body",
+    );
+    assert!(v["error"]["message"].as_str().unwrap().contains("entities"));
+
+    // Missing / wrong content type -> 415.
+    let (status, headers, body) = raw(&h, "POST", "/v1/entities", None, r#"{"entities":[]}"#).await;
+    json_error(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "unsupported_media_type",
+    );
+    let (status, headers, body) = raw(
+        &h,
+        "POST",
+        "/v1/entities",
+        Some("text/plain"),
+        r#"{"entities":[]}"#,
+    )
+    .await;
+    json_error(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "unsupported_media_type",
+    );
+
+    // Missing query parameter and wrong query type -> 400 envelope.
+    let v = get_error(
+        &h,
+        "/v1/graph/diff",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("missing field"));
+    let v = get_error(
+        &h,
+        "/v1/graph/as-of?tx=abc",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"].as_str().unwrap().contains("tx"));
+    get_error(
+        &h,
+        "/v1/graph/as-of?limit=abc",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+
+    // Invalid path parameter -> 400 envelope.
+    let v = get_error(
+        &h,
+        "/v1/relations/not-a-number/metrics?name=rps&from=0&to=100",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"].as_str().unwrap().contains("path"));
+
+    // Wrong method on a known route -> 405 envelope, preserving Allow.
+    let (status, headers, body) = raw(
+        &h,
+        "POST",
+        "/v1/graph/as-of",
+        Some("application/json"),
+        "{}",
+    )
+    .await;
+    json_error(
+        status,
+        &headers,
+        &body,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+    );
+    let allow = headers
+        .get("allow")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        allow.contains("GET"),
+        "405 must keep the Allow header, got {allow:?}"
+    );
+    let (status, headers, body) = raw(&h, "DELETE", "/v1/entities", None, "").await;
+    json_error(
+        status,
+        &headers,
+        &body,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+    );
+    let allow = headers
+        .get("allow")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        allow.contains("POST"),
+        "405 must keep the Allow header, got {allow:?}"
+    );
+    let (status, headers, body) = raw(&h, "OPTIONS", "/v1/entities", None, "").await;
+    json_error(
+        status,
+        &headers,
+        &body,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+    );
+
+    // Unknown route keeps its JSON envelope too.
+    let (status, headers, body) = raw(&h, "GET", "/v1/not-a-route", None, "").await;
+    json_error(
+        status,
+        &headers,
+        &body,
+        StatusCode::NOT_FOUND,
+        "route_not_found",
+    );
+
+    // Unknown JSON fields and unknown query parameters are ignored for forward
+    // compatibility (documented policy).
+    let (status, headers, body) = raw(
+        &h,
+        "POST",
+        "/v1/entities",
+        Some("application/json; charset=utf-8"),
+        r#"{"ignored":true,"entities":[{"kind":"container","key":"compat","valid_from":1000,"props":{},"future":"x"}]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(headers.get("content-type").is_some());
+    let (status, v) = get(&h, "/v1/graph/as-of?t=1500&unused=1").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["node_count"], 1, "{v}");
+
+    // Oversized body -> 413 envelope. Use a tiny body cap and a valid JSON body
+    // above it.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().join("data"),
+        workers: false,
+        max_body_bytes: 128,
+        ..ServerConfig::default()
+    };
+    let state = AppState::open(cfg).unwrap();
+    let small = Harness {
+        app: router(state.clone()),
+        state,
+    };
+    let big = json!({
+        "entities": [{ "kind": "container", "key": "x", "valid_from": 1_000,
+                       "props": { "pad": "x".repeat(256) } }]
+    })
+    .to_string();
+    assert!(big.len() > 128);
+    let (status, headers, body) = raw(
+        &small,
+        "POST",
+        "/v1/entities",
+        Some("application/json"),
+        &big,
+    )
+    .await;
+    json_error(
+        status,
+        &headers,
+        &body,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    );
+}
+
+#[tokio::test]
+async fn request_validation_covers_windows_steps_and_enums() {
+    let (_d, h) = harness();
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "S", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "A", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"S"}, "dst": {"kind":"container","key":"A"},
+              "type": "calls", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+
+    // as_of metric overlay requires both bounds and a non-empty window.
+    let v = get_error(
+        &h,
+        "/v1/graph/as-of?metrics=true",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("metrics=true requires both from and to"));
+    get_error(
+        &h,
+        "/v1/graph/as-of?metrics=true&from=1000",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    let v = get_error(
+        &h,
+        "/v1/graph/as-of?metrics=true&from=2000&to=1000",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("window must be non-empty"));
+    get_error(
+        &h,
+        "/v1/graph/as-of?from=1000&to=1000",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    get_error(
+        &h,
+        "/v1/graph/as-of?t=1500&from=1000",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    // A valid metrics window still works (no samples => empty overlay object).
+    let (status, v) = get(&h, "/v1/graph/as-of?t=1500&metrics=true&from=1000&to=2000").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["edge_count"], 1, "{v}");
+    assert!(v["edges"][0]["metrics"].is_object(), "{v}");
+
+    // history validates an explicitly empty/inverted window.
+    get_error(
+        &h,
+        "/v1/entities/container/S/history?from=2000&to=1000",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    get_error(
+        &h,
+        "/v1/entities/container/S/history?from=2000&to=2000",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    let (status, v) = get(&h, "/v1/entities/container/S/history?from=0&to=3000").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    // metrics endpoint: negative step and empty name are explicit 400s.
+    let v = get_error(
+        &h,
+        "/v1/relations/1/metrics?name=rps&from=0&to=100&step=-1",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"].as_str().unwrap().contains("step"));
+    get_error(
+        &h,
+        "/v1/relations/1/metrics?name=&from=0&to=100",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    get_error(
+        &h,
+        "/v1/relations/1/metrics?name=rps&from=100&to=100",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+
+    // traverse enum/validation failures are consistent 400 invalid_argument.
+    let base = |extra: Value| {
+        let mut body = json!({
+            "start": [{ "kind": "container", "key": "S" }],
+            "at": 1_500
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body
+    };
+    let v = post_error(
+        &h,
+        "/v1/query/traverse",
+        base(json!({ "direction": "sideways" })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown direction"));
+    let v = post_error(
+        &h,
+        "/v1/query/traverse",
+        base(json!({ "window": { "from": 2000, "to": 1000 } })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("window must be non-empty"));
+    let v = post_error(
+        &h,
+        "/v1/query/traverse",
+        base(json!({ "metric": { "name": "rps", "agg": "avg", "op": ">=", "value": 1.0 } })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("metric predicate requires a non-empty window"));
+    let v = post_error(
+        &h,
+        "/v1/query/traverse",
+        base(json!({
+            "window": { "from": 0, "to": 10 },
+            "metric": { "name": "rps", "agg": "median", "op": ">=", "value": 1.0 }
+        })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown aggregation"));
+    let v = post_error(
+        &h,
+        "/v1/query/traverse",
+        base(json!({
+            "window": { "from": 0, "to": 10 },
+            "metric": { "name": "rps", "agg": "avg", "op": "~", "value": 1.0 }
+        })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown comparison operator"));
+    let v = post_error(
+        &h,
+        "/v1/query/traverse",
+        base(json!({
+            "window": { "from": 0, "to": 10 },
+            "metric": { "name": " ", "agg": "avg", "op": ">=", "value": 1.0 }
+        })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("metric name must not be empty"));
+    // JSON type mismatch is 422 invalid_body; unknown JSON fields are ignored.
+    post_error(
+        &h,
+        "/v1/query/traverse",
+        base(json!({ "max_depth": 300 })),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_body",
+    )
+    .await;
+    post_error(
+        &h,
+        "/v1/query/traverse",
+        base(json!({ "limit": -1 })),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_body",
+    )
+    .await;
+    let (status, v) = post(
+        &h,
+        "/v1/query/traverse",
+        base(json!({ "future_option": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["nodes"].as_array().unwrap().len(), 2, "{v}");
+
+    // path enum/validation failures.
+    let path_base = |extra: Value| {
+        let mut body = json!({
+            "src": { "kind": "container", "key": "S" },
+            "dst": { "kind": "container", "key": "A" },
+            "at": 1_500
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body
+    };
+    let v = post_error(
+        &h,
+        "/v1/query/path",
+        path_base(json!({ "weight": "teleport" })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown weight"));
+    post_error(
+        &h,
+        "/v1/query/path",
+        path_base(json!({ "weight": "metric" })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    let v = post_error(
+        &h,
+        "/v1/query/path",
+        path_base(json!({
+            "window": { "from": 0, "to": 10 },
+            "weight": "metric",
+            "metric": " "
+        })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("non-empty metric name"));
+    let v = post_error(
+        &h,
+        "/v1/query/path",
+        path_base(json!({
+            "window": { "from": 0, "to": 10 },
+            "weight": "metric",
+            "metric": "rps",
+            "agg": "median"
+        })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown aggregation"));
+    post_error(
+        &h,
+        "/v1/query/path",
+        path_base(json!({ "direction": "sideways" })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    post_error(
+        &h,
+        "/v1/query/path",
+        path_base(json!({ "max_depth": 999 })),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_body",
+    )
+    .await;
+}
+
+fn ids_of(value: &Value, field: &str) -> Vec<u64> {
+    value[field]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing {field}: {value}"))
+        .iter()
+        .map(|row| {
+            row["id"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("missing id: {row}"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn graph_queries_sort_deterministically_and_paginate_without_dangling_edges() {
+    let (_d, h) = harness();
+    // Commit 1: A, B, C. Commit 2: B->C (edge 1), A->B (edge 2), A->C (edge 3).
+    let (s, entities) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "A", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "B", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "C", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{entities}");
+    let entity_ids: Vec<u64> = entities["entity_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_u64().unwrap())
+        .collect();
+    let (s, relations) = post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"B"}, "dst": {"kind":"container","key":"C"},
+              "type": "calls", "valid_from": 1_000, "props": {} },
+            { "src": {"kind":"container","key":"A"}, "dst": {"kind":"container","key":"B"},
+              "type": "calls", "valid_from": 1_000, "props": {} },
+            { "src": {"kind":"container","key":"A"}, "dst": {"kind":"container","key":"C"},
+              "type": "calls", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{relations}");
+    let relation_ids: Vec<u64> = relations["relation_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_u64().unwrap())
+        .collect();
+    assert_eq!(relation_ids, vec![1, 2, 3]);
+    // Commit 3 updates A at vt=2000; commit 4 deletes C at vt=2500 (closing
+    // B->C and A->C). The as-of instant 1500 and DURING [900,2000) still see
+    // all three nodes and all three edges.
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "A", "valid_from": 2_000, "props": { "phase": "new" } }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "C", "valid_from": 2_500, "op": "delete" }
+        ])),
+    )
+    .await;
+
+    // Deterministic ordering: nodes ascending id, then edges ascending id.
+    let mut first_body: Option<String> = None;
+    for _ in 0..4 {
+        let (s, v) = get(&h, "/v1/graph/as-of?t=1500").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(ids_of(&v, "nodes"), entity_ids, "{v}");
+        assert_eq!(ids_of(&v, "edges"), relation_ids, "{v}");
+        assert_eq!(v["total"], 6, "{v}");
+        assert_eq!(v["count"], 6, "{v}");
+        assert_eq!(v["total_nodes"], 3, "{v}");
+        assert_eq!(v["total_edges"], 3, "{v}");
+        assert_eq!(v["limit"], 1000, "{v}");
+        assert_eq!(v["cursor"], "0", "{v}");
+        assert!(v["next_cursor"].is_null(), "{v}");
+        assert_eq!(v["has_more"], false, "{v}");
+        assert_eq!(v["truncated"], false, "exact fit is not truncated: {v}");
+        let serialised = v.to_string();
+        if let Some(previous) = &first_body {
+            assert_eq!(
+                previous, &serialised,
+                "repeated requests must be byte-stable"
+            );
+        } else {
+            first_body = Some(serialised);
+        }
+    }
+
+    // Page the combined 6-row stream with limit=2: nodes [1,2] -> node[3]+edge[1]
+    // -> edges [2,3]. No page has an edge whose endpoint node is not in the
+    // stream so far, and every row appears exactly once.
+    let mut seen_nodes: Vec<u64> = Vec::new();
+    let mut seen_edges: Vec<u64> = Vec::new();
+    let mut cursor = "0".to_string();
+    let expected_shapes = [(2usize, 0usize, "2"), (1, 1, "4"), (0, 2, "")];
+    for (index, (want_nodes, want_edges, want_next)) in expected_shapes.iter().enumerate() {
+        let (s, v) = get(
+            &h,
+            &format!("/v1/graph/as-of?t=1500&limit=2&cursor={cursor}"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "page {index}: {v}");
+        assert_eq!(v["count"], want_nodes + want_edges, "page {index}: {v}");
+        assert_eq!(v["node_count"], *want_nodes, "page {index}: {v}");
+        assert_eq!(v["edge_count"], *want_edges, "page {index}: {v}");
+        assert_eq!(v["total"], 6, "page {index}: {v}");
+        assert_eq!(v["total_nodes"], 3, "page {index}: {v}");
+        assert_eq!(v["total_edges"], 3, "page {index}: {v}");
+        assert_eq!(v["cursor"], cursor, "page {index}: {v}");
+        let has_more = !want_next.is_empty();
+        assert_eq!(v["has_more"], has_more, "page {index}: {v}");
+        assert_eq!(v["truncated"], has_more, "page {index}: {v}");
+        assert_eq!(
+            v["next_cursor"].as_str().unwrap_or_default(),
+            *want_next,
+            "page {index}: {v}"
+        );
+        if *want_nodes == 0 {
+            assert_eq!(v["next_offset"], Value::Null, "page {index}: {v}");
+        } else {
+            assert_eq!(v["next_offset"], want_next.parse::<u64>().unwrap());
+        }
+        seen_nodes.extend(ids_of(&v, "nodes"));
+        seen_edges.extend(ids_of(&v, "edges"));
+        cursor = want_next.to_string();
+    }
+    assert_eq!(seen_nodes, entity_ids, "all nodes exactly once");
+    assert_eq!(seen_edges, relation_ids, "all edges exactly once");
+    // The first page cut inside nodes, so it carried no edge (no dangling edge).
+    let (_, page0) = get(&h, "/v1/graph/as-of?t=1500&limit=2").await;
+    assert!(page0["edges"].as_array().unwrap().is_empty(), "{page0}");
+    assert_eq!(page0["nodes"].as_array().unwrap().len(), 2, "{page0}");
+
+    // Exact fit and one-row-short are distinguished; offset is an alias for
+    // cursor, and both together must agree.
+    let (_, exact) = get(&h, "/v1/graph/as-of?t=1500&limit=6").await;
+    assert_eq!(exact["count"], 6, "{exact}");
+    assert_eq!(exact["has_more"], false, "{exact}");
+    assert_eq!(exact["truncated"], false, "{exact}");
+    assert!(exact["next_cursor"].is_null(), "{exact}");
+    let (_, short) = get(&h, "/v1/graph/as-of?t=1500&limit=5").await;
+    assert_eq!(short["count"], 5, "{short}");
+    assert_eq!(short["has_more"], true, "{short}");
+    assert_eq!(short["truncated"], true, "{short}");
+    assert_eq!(short["next_cursor"], "5", "{short}");
+    let (_, offset_page) = get(&h, "/v1/graph/as-of?t=1500&limit=2&offset=2").await;
+    let (_, cursor_page) = get(&h, "/v1/graph/as-of?t=1500&limit=2&cursor=2").await;
+    assert_eq!(offset_page, cursor_page, "offset and cursor are aliases");
+    get_error(
+        &h,
+        "/v1/graph/as-of?t=1500&cursor=2&offset=3",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    for bad in ["abc", "-1", "1.5", ""] {
+        get_error(
+            &h,
+            &format!("/v1/graph/as-of?t=1500&cursor={bad}"),
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+        )
+        .await;
+    }
+    let (s, beyond) = get(&h, "/v1/graph/as-of?t=1500&cursor=99").await;
+    assert_eq!(s, StatusCode::OK, "{beyond}");
+    assert!(beyond["nodes"].as_array().unwrap().is_empty(), "{beyond}");
+    assert!(beyond["edges"].as_array().unwrap().is_empty(), "{beyond}");
+    assert_eq!(beyond["count"], 0, "{beyond}");
+    assert_eq!(beyond["total"], 6, "{beyond}");
+    assert_eq!(beyond["has_more"], false, "{beyond}");
+    assert_eq!(beyond["truncated"], false, "{beyond}");
+    assert!(beyond["next_cursor"].is_null(), "{beyond}");
+
+    // limit=0 is clamped to 1 by state.limit(); a huge limit clamps to 100000.
+    let (s, clamped_low) = get(&h, "/v1/graph/as-of?t=1500&limit=0").await;
+    assert_eq!(s, StatusCode::OK, "{clamped_low}");
+    assert_eq!(clamped_low["limit"], 1, "{clamped_low}");
+    assert_eq!(clamped_low["count"], 1, "{clamped_low}");
+    assert_eq!(clamped_low["has_more"], true, "{clamped_low}");
+    let (s, clamped_high) = get(&h, "/v1/graph/as-of?t=1500&limit=100001").await;
+    assert_eq!(s, StatusCode::OK, "{clamped_high}");
+    assert_eq!(clamped_high["limit"], 100_000, "{clamped_high}");
+    assert_eq!(clamped_high["count"], 6, "{clamped_high}");
+    assert_eq!(clamped_high["has_more"], false, "{clamped_high}");
+
+    // DURING uses the same ordering, combined limit and pagination contract.
+    let (_, during_all) = get(&h, "/v1/graph/during?from=900&to=2000").await;
+    assert_eq!(ids_of(&during_all, "nodes"), entity_ids);
+    assert_eq!(ids_of(&during_all, "edges"), relation_ids);
+    assert_eq!(during_all["total"], 6, "{during_all}");
+    assert_eq!(during_all["count"], 6, "{during_all}");
+    assert_eq!(during_all["has_more"], false, "{during_all}");
+    assert_eq!(during_all["truncated"], false, "{during_all}");
+    let (_, during_exact) = get(&h, "/v1/graph/during?from=900&to=2000&limit=6").await;
+    assert_eq!(during_exact["has_more"], false, "{during_exact}");
+    assert_eq!(during_exact["truncated"], false, "{during_exact}");
+    let (_, during_page1) = get(&h, "/v1/graph/during?from=900&to=2000&limit=4").await;
+    assert_eq!(ids_of(&during_page1, "nodes"), entity_ids, "{during_page1}");
+    assert_eq!(ids_of(&during_page1, "edges"), vec![1], "{during_page1}");
+    assert_eq!(during_page1["has_more"], true, "{during_page1}");
+    assert_eq!(during_page1["next_cursor"], "4", "{during_page1}");
+    let (_, during_page2) = get(&h, "/v1/graph/during?from=900&to=2000&limit=4&cursor=4").await;
+    assert!(
+        during_page2["nodes"].as_array().unwrap().is_empty(),
+        "{during_page2}"
+    );
+    assert_eq!(ids_of(&during_page2, "edges"), vec![2, 3], "{during_page2}");
+    assert_eq!(during_page2["has_more"], false, "{during_page2}");
+    assert_eq!(during_page2["truncated"], false, "{during_page2}");
+
+    // DIFF deltas are sorted by id and paginated with the same metadata;
+    // summary counters always describe the complete comparison.
+    let (_, diff_all) = get(&h, "/v1/graph/diff?t1=1500&t2=3000").await;
+    assert_eq!(diff_all["summary"]["nodes_changed"], 1, "{diff_all}");
+    assert_eq!(diff_all["summary"]["nodes_removed"], 1, "{diff_all}");
+    assert_eq!(diff_all["summary"]["edges_removed"], 2, "{diff_all}");
+    assert_eq!(ids_of(&diff_all, "nodes"), vec![1, 3], "{diff_all}");
+    assert_eq!(ids_of(&diff_all, "edges"), vec![1, 3], "{diff_all}");
+    assert_eq!(diff_all["total"], 4, "{diff_all}");
+    assert_eq!(diff_all["count"], 4, "{diff_all}");
+    assert_eq!(diff_all["has_more"], false, "{diff_all}");
+    assert_eq!(diff_all["truncated"], false, "{diff_all}");
+    assert_eq!(diff_all["total_nodes"], 2, "{diff_all}");
+    assert_eq!(diff_all["total_edges"], 2, "{diff_all}");
+    let (_, diff_page1) = get(&h, "/v1/graph/diff?t1=1500&t2=3000&limit=2").await;
+    assert_eq!(ids_of(&diff_page1, "nodes"), vec![1, 3], "{diff_page1}");
+    assert!(
+        diff_page1["edges"].as_array().unwrap().is_empty(),
+        "{diff_page1}"
+    );
+    assert_eq!(diff_page1["has_more"], true, "{diff_page1}");
+    assert_eq!(diff_page1["next_cursor"], "2", "{diff_page1}");
+    assert_eq!(diff_page1["total"], 4, "{diff_page1}");
+    assert_eq!(diff_page1["summary"]["edges_removed"], 2, "{diff_page1}");
+    let (_, diff_page2) = get(&h, "/v1/graph/diff?t1=1500&t2=3000&limit=2&cursor=2").await;
+    assert!(
+        diff_page2["nodes"].as_array().unwrap().is_empty(),
+        "{diff_page2}"
+    );
+    assert_eq!(ids_of(&diff_page2, "edges"), vec![1, 3], "{diff_page2}");
+    assert_eq!(diff_page2["has_more"], false, "{diff_page2}");
+    assert_eq!(diff_page2["truncated"], false, "{diff_page2}");
+    let (_, diff_exact) = get(&h, "/v1/graph/diff?t1=1500&t2=3000&limit=4").await;
+    assert_eq!(diff_exact["has_more"], false, "{diff_exact}");
+    assert_eq!(diff_exact["truncated"], false, "{diff_exact}");
+    let (_, diff_a) = get(&h, "/v1/graph/diff?t1=1500&t2=3000").await;
+    let (_, diff_b) = get(&h, "/v1/graph/diff?t1=1500&t2=3000").await;
+    assert_eq!(diff_a, diff_b, "DIFF order must be stable");
+}
+
+#[tokio::test]
+async fn traverse_enforces_existence_starts_limit_and_stable_pagination() {
+    let (_d, h) = harness();
+    // S=1, A=2, B=3, D=4; S->A=1, S->B=2, A->D=3, B->D=4.
+    let (s, entities) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "S", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "A", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "B", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "D", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{entities}");
+    let entity_ids: Vec<u64> = entities["entity_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_u64().unwrap())
+        .collect();
+    let [s_id, a_id, b_id, d_id] = [entity_ids[0], entity_ids[1], entity_ids[2], entity_ids[3]];
+    let (s, relations) = post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"S"}, "dst": {"kind":"container","key":"A"},
+              "type": "calls", "valid_from": 1_000, "props": {} },
+            { "src": {"kind":"container","key":"S"}, "dst": {"kind":"container","key":"B"},
+              "type": "calls", "valid_from": 1_000, "props": {} },
+            { "src": {"kind":"container","key":"A"}, "dst": {"kind":"container","key":"D"},
+              "type": "calls", "valid_from": 1_000, "props": {} },
+            { "src": {"kind":"container","key":"B"}, "dst": {"kind":"container","key":"D"},
+              "type": "calls", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{relations}");
+    let relation_ids: Vec<u64> = relations["relation_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_u64().unwrap())
+        .collect();
+    let [rel_sa, rel_sb, rel_ad, _rel_bd] = [
+        relation_ids[0],
+        relation_ids[1],
+        relation_ids[2],
+        relation_ids[3],
+    ];
+
+    // Starts that exist as identities but not at the queried instant are 404,
+    // including when addressed by dense id. Unknown ids are also 404.
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({ "start": [{ "kind": "container", "key": "S" }], "at": 500 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["error"]["code"], "not_found", "{v}");
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("not present at the requested time"));
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({ "start": [{ "id": s_id }], "at": 500 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({ "start": [{ "id": 999_999 }], "at": 1_500 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({ "start": [{ "id": s_id, "kind": "container", "key": "A" }], "at": 1_500 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("does not match"));
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({ "start": [{ "kind": "container" }], "at": 1_500 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({ "start": [
+            { "kind": "container", "key": "S" },
+            { "kind": "container", "key": "ghost" }
+        ], "at": 1_500 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["error"]["code"], "not_found", "{v}");
+
+    // By-id start works when the entity exists at the queried instant.
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({ "start": [{ "id": s_id }], "at": 1_500, "max_depth": 3 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ids_of(&v, "nodes"), entity_ids, "{v}");
+    assert_eq!(v["total"], 4, "{v}");
+    assert_eq!(v["has_more"], false, "{v}");
+    assert_eq!(v["truncated"], false, "{v}");
+
+    // Deterministic BFS discovery order and exact-fit semantics.
+    let mut baseline: Option<Value> = None;
+    for _ in 0..3 {
+        let (s, v) = post(
+            &h,
+            "/v1/query/traverse",
+            json!({
+                "start": [{ "kind": "container", "key": "S" }],
+                "at": 1_500,
+                "max_depth": 3,
+                "limit": 4
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(ids_of(&v, "nodes"), vec![s_id, a_id, b_id, d_id], "{v}");
+        // Each non-start node's via edge: A<-S->A(1), B<-S->B(2), D<-A->D(3).
+        assert_eq!(v["edges"], json!([rel_sa, rel_sb, rel_ad]), "{v}");
+        assert_eq!(v["count"], 4, "{v}");
+        assert_eq!(v["total"], 4, "{v}");
+        assert_eq!(v["has_more"], false, "{v}");
+        assert_eq!(v["truncated"], false, "exact fit: {v}");
+        assert_eq!(v["limit"], 4, "{v}");
+        assert_eq!(v["cursor"], "0", "{v}");
+        assert!(v["next_cursor"].is_null(), "{v}");
+        if let Some(previous) = &baseline {
+            assert_eq!(previous, &v, "repeated traversal must be byte-stable");
+        } else {
+            baseline = Some(v);
+        }
+    }
+
+    // Page with limit=2: [S,A] then [B,D]. Edges align with page nodes only.
+    let (_, page1) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({
+            "start": [{ "kind": "container", "key": "S" }],
+            "at": 1_500,
+            "max_depth": 3,
+            "limit": 2
+        }),
+    )
+    .await;
+    assert_eq!(ids_of(&page1, "nodes"), vec![s_id, a_id], "{page1}");
+    assert_eq!(page1["edges"], json!([rel_sa]), "{page1}");
+    assert_eq!(page1["count"], 2, "{page1}");
+    assert_eq!(page1["total"], 4, "{page1}");
+    assert_eq!(page1["has_more"], true, "{page1}");
+    assert_eq!(page1["truncated"], true, "{page1}");
+    assert_eq!(page1["next_cursor"], "2", "{page1}");
+    let (_, page2) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({
+            "start": [{ "kind": "container", "key": "S" }],
+            "at": 1_500,
+            "max_depth": 3,
+            "limit": 2,
+            "cursor": "2"
+        }),
+    )
+    .await;
+    assert_eq!(ids_of(&page2, "nodes"), vec![b_id, d_id], "{page2}");
+    assert_eq!(page2["edges"], json!([rel_sb, rel_ad]), "{page2}");
+    assert_eq!(page2["has_more"], false, "{page2}");
+    assert_eq!(page2["truncated"], false, "{page2}");
+    assert!(page2["next_cursor"].is_null(), "{page2}");
+    // The page's `path` retains the full route even where ancestors are on an
+    // earlier page.
+    assert_eq!(
+        page2["nodes"][1]["path"],
+        json!([s_id, a_id, d_id]),
+        "{page2}"
+    );
+
+    // Walk all four nodes with limit=1: every row exactly once, edges exactly
+    // the three via-edges in discovery order, never an edge on a start-only page.
+    let mut nodes_seen: Vec<u64> = Vec::new();
+    let mut edges_seen: Vec<u64> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..4 {
+        let mut body = json!({
+            "start": [{ "kind": "container", "key": "S" }],
+            "at": 1_500,
+            "max_depth": 3,
+            "limit": 1
+        });
+        if let Some(cursor) = &cursor {
+            body["cursor"] = json!(cursor);
+        }
+        let (s, v) = post(&h, "/v1/query/traverse", body).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        nodes_seen.extend(ids_of(&v, "nodes"));
+        edges_seen.extend(
+            v["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e.as_u64().unwrap()),
+        );
+        cursor = v["next_cursor"].as_str().map(str::to_string);
+    }
+    assert_eq!(nodes_seen, entity_ids, "all visited nodes exactly once");
+    assert_eq!(
+        edges_seen,
+        vec![rel_sa, rel_sb, rel_ad],
+        "via edges exactly once"
+    );
+    assert!(cursor.is_none(), "walks ended with no next cursor");
+
+    // Traverse limit=0 clamps to the minimum page size of 1.
+    let (s, clamped) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({
+            "start": [{ "kind": "container", "key": "S" }],
+            "at": 1_500,
+            "limit": 0
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{clamped}");
+    assert_eq!(clamped["limit"], 1, "{clamped}");
+    assert_eq!(clamped["count"], 1, "{clamped}");
+    assert_eq!(clamped["has_more"], true, "{clamped}");
+
+    // More unique starts than limit is an explicit 400, not a truncated walk.
+    let v = post_error(
+        &h,
+        "/v1/query/traverse",
+        json!({
+            "start": [
+                { "kind": "container", "key": "S" },
+                { "kind": "container", "key": "A" }
+            ],
+            "at": 1_500,
+            "limit": 1
+        }),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("exceeds limit"));
+    // Duplicate selectors collapse to one unique seed, so this is allowed.
+    let (s, v) = post(
+        &h,
+        "/v1/query/traverse",
+        json!({
+            "start": [
+                { "kind": "container", "key": "S" },
+                { "id": s_id }
+            ],
+            "at": 1_500,
+            "limit": 1
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["start_count"], 1, "{v}");
+    assert_eq!(v["count"], 1, "{v}");
+    assert_eq!(v["has_more"], true, "{v}");
+
+    // cursor/offset aliases and conflict handling in the POST body.
+    let base_body = |extra: Value| {
+        let mut body = json!({
+            "start": [{ "kind": "container", "key": "S" }],
+            "at": 1_500,
+            "limit": 2
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body
+    };
+    let (_, by_cursor) = post(
+        &h,
+        "/v1/query/traverse",
+        base_body(json!({ "cursor": "2" })),
+    )
+    .await;
+    let (_, by_offset) = post(&h, "/v1/query/traverse", base_body(json!({ "offset": 2 }))).await;
+    assert_eq!(by_cursor, by_offset, "cursor and offset are aliases");
+    let v = post_error(
+        &h,
+        "/v1/query/traverse",
+        base_body(json!({ "cursor": "2", "offset": 3 })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    assert!(v["error"]["message"].as_str().unwrap().contains("disagree"));
+    post_error(
+        &h,
+        "/v1/query/traverse",
+        base_body(json!({ "cursor": "not-an-offset" })),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+
+    // PATH existence: absent-at-time and src==dst must not fabricate a route.
+    let src = json!({ "kind": "container", "key": "S" });
+    let dst = json!({ "kind": "container", "key": "D" });
+    let (s, v) = post(
+        &h,
+        "/v1/query/path",
+        json!({ "src": src, "dst": src, "at": 500 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (s, v) = post(
+        &h,
+        "/v1/query/path",
+        json!({ "src": src, "dst": { "id": 999_999 }, "at": 1_500 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (s, v) = post(
+        &h,
+        "/v1/query/path",
+        json!({ "src": src, "dst": src, "at": 1_500 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["found"], true, "{v}");
+    assert_eq!(v["hops"], 0, "{v}");
+    assert_eq!(v["cost"], 0.0, "{v}");
+    assert_eq!(v["nodes"], json!([s_id]), "{v}");
+    assert!(v["edges"].as_array().unwrap().is_empty(), "{v}");
+    let (s, v) = post(
+        &h,
+        "/v1/query/path",
+        json!({ "src": { "id": s_id }, "dst": { "id": s_id }, "at": 1_500 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["found"], true, "{v}");
+
+    // PATH tie-breaking is deterministic: S->A->D and S->B->D both cost 2;
+    // the lower relation-id route (S->A=1, A->D=3) wins every time.
+    let mut path_baseline: Option<Value> = None;
+    for _ in 0..5 {
+        let (s, v) = post(
+            &h,
+            "/v1/query/path",
+            json!({ "src": src, "dst": dst, "at": 1_500, "max_depth": 5 }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["found"], true, "{v}");
+        assert_eq!(v["hops"], 2, "{v}");
+        assert_eq!(v["nodes"], json!([s_id, a_id, d_id]), "{v}");
+        assert_eq!(v["edges"], json!([rel_sa, rel_ad]), "{v}");
+        if let Some(previous) = &path_baseline {
+            assert_eq!(previous, &v, "path tie-break must be stable");
+        } else {
+            path_baseline = Some(v);
+        }
+    }
+}
+
+#[tokio::test]
+async fn history_paginates_versions_and_keeps_valid_time_order() {
+    let (_d, h) = harness();
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "H", "valid_from": 1_000, "props": { "phase": "one" } }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "H", "valid_from": 1_500, "props": { "phase": "two" } }
+        ])),
+    )
+    .await;
+    post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "H", "valid_from": 2_000, "props": { "phase": "three" } }
+        ])),
+    )
+    .await;
+
+    // page size 2 of 3 versions
+    let (s, page1) = get(
+        &h,
+        "/v1/entities/container/H/history?from=0&to=3000&limit=2",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{page1}");
+    assert_eq!(page1["version_count"], 3, "{page1}");
+    assert_eq!(page1["total"], 3, "{page1}");
+    assert_eq!(page1["count"], 2, "{page1}");
+    assert_eq!(page1["has_more"], true, "{page1}");
+    assert_eq!(page1["truncated"], true, "{page1}");
+    assert_eq!(page1["next_cursor"], "2", "{page1}");
+    assert_eq!(page1["next_offset"], 2, "{page1}");
+    assert_eq!(page1["versions"].as_array().unwrap().len(), 2, "{page1}");
+    assert_eq!(page1["versions"][0]["valid_from"], 1_000, "{page1}");
+    assert_eq!(page1["versions"][1]["valid_from"], 1_500, "{page1}");
+
+    let (s, page2) = get(
+        &h,
+        "/v1/entities/container/H/history?from=0&to=3000&limit=2&cursor=2",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{page2}");
+    assert_eq!(page2["version_count"], 3, "{page2}");
+    assert_eq!(page2["count"], 1, "{page2}");
+    assert_eq!(page2["has_more"], false, "{page2}");
+    assert_eq!(page2["truncated"], false, "{page2}");
+    assert!(page2["next_cursor"].is_null(), "{page2}");
+    assert_eq!(page2["versions"][0]["valid_from"], 2_000, "{page2}");
+
+    // Exact fit is not truncated.
+    let (_, exact) = get(
+        &h,
+        "/v1/entities/container/H/history?from=0&to=3000&limit=3",
+    )
+    .await;
+    assert_eq!(exact["count"], 3, "{exact}");
+    assert_eq!(exact["has_more"], false, "{exact}");
+    assert_eq!(exact["truncated"], false, "{exact}");
+
+    // offset alias, beyond-end page, conflict and invalid cursor.
+    let (_, by_offset) = get(
+        &h,
+        "/v1/entities/container/H/history?from=0&to=3000&limit=2&offset=2",
+    )
+    .await;
+    assert_eq!(page2, by_offset);
+    let (s, beyond) = get(
+        &h,
+        "/v1/entities/container/H/history?from=0&to=3000&cursor=10",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{beyond}");
+    assert!(
+        beyond["versions"].as_array().unwrap().is_empty(),
+        "{beyond}"
+    );
+    assert_eq!(beyond["version_count"], 3, "{beyond}");
+    assert_eq!(beyond["count"], 0, "{beyond}");
+    assert_eq!(beyond["has_more"], false, "{beyond}");
+    get_error(
+        &h,
+        "/v1/entities/container/H/history?cursor=1&offset=2",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+    get_error(
+        &h,
+        "/v1/entities/container/H/history?cursor=oops",
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    )
+    .await;
+
+    // The default page still returns all three and the window order is stable
+    // across repeated calls.
+    let (_, all_a) = get(&h, "/v1/entities/container/H/history?from=0&to=3000").await;
+    let (_, all_b) = get(&h, "/v1/entities/container/H/history?from=0&to=3000").await;
+    assert_eq!(all_a, all_b);
+    assert_eq!(all_a["versions"].as_array().unwrap().len(), 3, "{all_a}");
+    assert_eq!(all_a["limit"], 1000, "{all_a}");
+    assert_eq!(all_a["has_more"], false, "{all_a}");
 }

@@ -255,6 +255,12 @@ pub struct TraverseRequest {
     /// Result cap.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Opaque page cursor over visited nodes (non-negative integer offset; default `"0"`).
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Numeric alias for `cursor`; pass at most one of `cursor` / `offset`.
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 /// Body of POST /v1/query/path.
@@ -311,6 +317,12 @@ pub struct AsOfParams {
     /// Page size.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Opaque page cursor (non-negative integer offset; default `"0"`).
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Numeric alias for `cursor`; pass at most one of `cursor` / `offset`.
+    #[serde(default)]
+    pub offset: Option<usize>,
     /// Attach aggregated metrics, requires from and to.
     #[serde(default)]
     pub metrics: Option<bool>,
@@ -341,6 +353,12 @@ pub struct DuringParams {
     /// Page size.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Opaque page cursor (non-negative integer offset; default `"0"`).
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Numeric alias for `cursor`; pass at most one of `cursor` / `offset`.
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 /// Query parameters of GET /v1/graph/diff.
@@ -360,6 +378,15 @@ pub struct DiffParams {
     /// Comma separated relation types.
     #[serde(default)]
     pub rel: Option<String>,
+    /// Page size over node deltas followed by edge deltas.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Opaque page cursor (non-negative integer offset; default `"0"`).
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Numeric alias for `cursor`; pass at most one of `cursor` / `offset`.
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 /// Query parameters of GET /v1/relations/{id}/metrics.
@@ -391,6 +418,15 @@ pub struct HistoryParams {
     /// Transaction-time belief.
     #[serde(default)]
     pub tx: Option<u64>,
+    /// Page size over resolved versions.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Opaque page cursor (non-negative integer offset; default `"0"`).
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Numeric alias for `cursor`; pass at most one of `cursor` / `offset`.
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 /// Query parameters of GET /v1/changes.

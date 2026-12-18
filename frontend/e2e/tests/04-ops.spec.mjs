@@ -311,6 +311,9 @@ test.describe("API reference", () => {
     await expect(page.locator("main")).toContainText("DURING and history");
     await expect(page.locator("main")).toContainText("Topology tx and metric time");
     await expect(page.locator("main")).toContainText("no tx parameter");
+    await expect(page.locator("main")).toContainText("Query pagination and ordering");
+    await expect(page.locator("main")).toContainText("Errors and validation");
+    await expect(page.locator("main")).toContainText("method_not_allowed");
     await expect(page.locator("main")).toContainText("Metric windows");
     await expect(page.locator("main")).toContainText("retention.gc");
     await expect(page.locator("main")).toContainText("NC_RETENTION_DAYS=0");
@@ -337,5 +340,66 @@ test.describe("API reference", () => {
     await expect(page.locator("#status-announcer")).toContainText(/Copied to clipboard|Clipboard unavailable/);
     const text = await page.evaluate(() => navigator.clipboard.readText());
     expect(text).toContain("/api-doc/openapi.json");
+  });
+
+  test("backend failures share one JSON error envelope across extractor and method errors", async ({ request }) => {
+    const json = { "content-type": "application/json", accept: "application/json" };
+    const checks = [
+      {
+        name: "malformed JSON",
+        response: await request.post(`${backend}/v1/entities`, { headers: json, data: Buffer.from("{") }),
+        status: 400,
+        code: "invalid_argument",
+      },
+      {
+        name: "wrong JSON shape",
+        response: await request.post(`${backend}/v1/entities`, { headers: json, data: JSON.stringify({ entities: "nope" }) }),
+        status: 422,
+        code: "invalid_body",
+      },
+      {
+        name: "missing content type",
+        response: await request.post(`${backend}/v1/entities`, { headers: { accept: "application/json" }, data: Buffer.from('{"entities":[]}') }),
+        status: 415,
+        code: "unsupported_media_type",
+      },
+      {
+        name: "missing required query",
+        response: await request.get(`${backend}/v1/graph/diff`),
+        status: 400,
+        code: "invalid_argument",
+      },
+      {
+        name: "invalid path parameter",
+        response: await request.get(`${backend}/v1/relations/nope/metrics?name=rps&from=0&to=10`),
+        status: 400,
+        code: "invalid_argument",
+      },
+      {
+        name: "wrong method",
+        response: await request.post(`${backend}/v1/graph/as-of`, { headers: json, data: JSON.stringify({}) }),
+        status: 405,
+        code: "method_not_allowed",
+      },
+      {
+        name: "metrics overlay without window",
+        response: await request.get(`${backend}/v1/graph/as-of?metrics=true`),
+        status: 400,
+        code: "invalid_argument",
+      },
+      {
+        name: "inverted history window",
+        response: await request.get(`${backend}/v1/entities/container/x/history?from=2000&to=1000`),
+        status: 400,
+        code: "invalid_argument",
+      },
+    ];
+    for (const item of checks) {
+      expect(item.response.status(), item.name).toBe(item.status);
+      expect(item.response.headers()["content-type"], item.name).toContain("application/json");
+      const body = await item.response.json();
+      expect(body.error?.code, item.name).toBe(item.code);
+      expect(body.error?.message, item.name).toBeTruthy();
+    }
   });
 });

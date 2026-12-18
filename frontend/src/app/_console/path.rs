@@ -1235,13 +1235,13 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <span class="empty-icon">(icon(Icon::Flag))</span>
                             <h2 class="empty-title" id="path-no-route-title">"No route found"</h2>
                             <p class="empty-body">
-                                "Both selectors resolve to existing entity identities, but no route satisfies the current constraints at this valid instant."
+                                "Both endpoints exist at the requested at/tx, but no route satisfies the current constraints at this valid instant."
                             </p>
                             if !prep.liveness_note.is_empty() {
                                 <p class="empty-body">(prep.liveness_note.as_str())</p>
                             }
                             <ul class="small">
-                                <li>"An endpoint may not be live at this instant (deleted, not created yet, or hidden by the belief commit tx)."</li>
+                                <li>"An endpoint that does not exist at at/tx is rejected with 404 not_found before search; both endpoints are live for this empty result."</li>
                                 <li>"Direction, relation types or max_depth may exclude the only route. The current constraints are: "(prep.constraints.as_str())</li>
                                 <li>"For weight = metric, a non-empty window is required; missing samples or a missing series cost 1.0 so they do not block a route, and negative aggregates clamp to 0.0."</li>
                             </ul>

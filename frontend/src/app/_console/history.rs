@@ -13,14 +13,16 @@ use topcoat::{
     view::{View, view},
 };
 
-use crate::client::models::{AsOfResponse, HistoryResponse, Node, PropChange, Props};
+use crate::client::models::{
+    AsOfResponse, HistoryResponse, Node, PageMeta as PageInfo, PropChange, Props,
+};
 use crate::client::{ApiClient, ApiError, AsOfQuery, ConsoleState, encode_segment};
 use crate::components::{
     backend_error, error_status, kind_badge, page_header, prop_changes, prop_tags,
 };
 use crate::seed::{DEMO_PRIMARY_EDGE_ID, ScenarioLink, scenario_links};
 use crate::ui::{Icon, PageMeta, icon};
-use crate::util::parse::parse_opt_u64;
+use crate::util::parse::{parse_opt_u64, parse_opt_usize};
 use crate::util::props::{find_previous_present, prop_diff};
 use crate::util::time::{format_rfc3339, format_ts, now_micros, parse_time};
 
@@ -33,6 +35,8 @@ struct HistoryQuery {
     from: Option<String>,
     to: Option<String>,
     tx: Option<String>,
+    cursor: Option<String>,
+    limit: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,12 +47,15 @@ struct HistoryParams {
     from_input: String,
     to_input: String,
     tx_input: String,
+    limit_input: String,
     // Parsed/validated values.
     kind: Option<String>,
     key: Option<String>,
     from_us: i64,
     to_us: i64,
     tx: Option<u64>,
+    cursor: String,
+    limit: Option<usize>,
 }
 
 enum HistoryLoaded {
@@ -99,6 +106,11 @@ struct TimelineData {
     traverse_href: String,
     path_from_href: String,
     path_to_href: String,
+    page: PageInfo,
+    page_range: String,
+    pager_first: Option<String>,
+    pager_previous: Option<String>,
+    pager_next: Option<String>,
 }
 
 enum HistoryPrepared {
@@ -112,6 +124,29 @@ fn enc(value: &str) -> String {
 
 fn selector_text(kind: &str, key: &str) -> String {
     format!("{kind}:{key}")
+}
+
+/// Builds a `/history` URL preserving the identity/window/belief and page
+/// limit, optionally with an offset cursor. Forms omit the cursor so a new
+/// query starts at page 0.
+fn history_query_href(params: &HistoryParams, cursor: Option<&str>) -> String {
+    let mut href = format!(
+        "/history?kind={}&key={}&from={}&to={}",
+        enc(params.kind.as_deref().unwrap_or_default()),
+        enc(params.key.as_deref().unwrap_or_default()),
+        enc(&format_rfc3339(params.from_us)),
+        enc(&format_rfc3339(params.to_us))
+    );
+    if let Some(tx) = params.tx {
+        href.push_str(&format!("&tx={tx}"));
+    }
+    if let Some(limit) = params.limit {
+        href.push_str(&format!("&limit={limit}"));
+    }
+    if let Some(cursor) = cursor {
+        href.push_str(&format!("&cursor={}", enc(cursor)));
+    }
+    href
 }
 
 fn history_examples() -> Vec<ScenarioLink> {
@@ -182,6 +217,35 @@ fn parse_params(query: &HistoryQuery, now: i64) -> (HistoryParams, Option<String
             None
         }
     };
+    let limit_raw = raw(&query.limit);
+    let limit = if limit_raw.is_empty() {
+        None
+    } else {
+        match parse_opt_usize("limit", Some(&limit_raw)) {
+            Ok(Some(value)) if (1..=MAX_LIMIT).contains(&value) => Some(value),
+            Ok(_) => {
+                set_error(format!(
+                    "limit must be a whole number between 1 and {MAX_LIMIT}"
+                ));
+                None
+            }
+            Err(message) => {
+                set_error(message);
+                None
+            }
+        }
+    };
+    let cursor = match query.cursor.as_deref().map(str::trim) {
+        None | Some("") => "0".to_string(),
+        Some(raw) => match parse_opt_usize("cursor", Some(raw)) {
+            Ok(Some(value)) => value.to_string(),
+            Ok(None) => "0".to_string(),
+            Err(message) => {
+                set_error(message);
+                "0".to_string()
+            }
+        },
+    };
 
     let params = HistoryParams {
         kind_raw,
@@ -189,11 +253,14 @@ fn parse_params(query: &HistoryQuery, now: i64) -> (HistoryParams, Option<String
         from_input,
         to_input,
         tx_input: tx_raw,
+        limit_input: limit_raw,
         kind,
         key,
         from_us,
         to_us,
         tx,
+        cursor,
+        limit,
     };
     (params, error)
 }
@@ -208,6 +275,8 @@ async fn load_history(api: &ApiClient, params: &HistoryParams) -> Result<History
             Some(&format_rfc3339(params.from_us)),
             Some(&format_rfc3339(params.to_us)),
             params.tx,
+            Some(params.cursor.as_str()),
+            params.limit,
         )
         .await?;
     Ok(HistoryLoaded::History(response))
@@ -278,6 +347,27 @@ fn prepare_history(data: &HistoryLoaded, params: &HistoryParams, now: i64) -> Hi
                 enc(&key),
                 enc(&picker_to)
             );
+            let meta = response.page.clone();
+            let page_range = if meta.total == 0 {
+                "0 versions".to_string()
+            } else if meta.count == 0 {
+                format!("no versions at this cursor · {} total", meta.total)
+            } else {
+                let start = meta.offset.saturating_add(1).min(meta.total);
+                let end = meta.offset.saturating_add(meta.count).min(meta.total);
+                format!("versions {start}–{end} of {}", meta.total)
+            };
+            let pager_first = (meta.offset > 0).then(|| history_query_href(params, Some("0")));
+            let pager_previous = if meta.offset > 0 {
+                let previous = meta.offset.saturating_sub(meta.limit.max(1));
+                Some(history_query_href(params, Some(&previous.to_string())))
+            } else {
+                None
+            };
+            let pager_next = meta
+                .next_cursor
+                .as_deref()
+                .map(|cursor| history_query_href(params, Some(cursor)));
 
             let mut rows: Vec<VersionRow> = Vec::with_capacity(response.versions.len());
             for (index, version) in response.versions.iter().enumerate() {
@@ -336,6 +426,11 @@ fn prepare_history(data: &HistoryLoaded, params: &HistoryParams, now: i64) -> Hi
                 traverse_href,
                 path_from_href,
                 path_to_href,
+                page: meta,
+                page_range,
+                pager_first,
+                pager_previous,
+                pager_next,
             })
         }
     }
@@ -464,6 +559,21 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         >
                         <span class="field-hint">"Show only versions recorded at or before commit N. Empty = latest belief."</span>
                     </div>
+                    <div class="field">
+                        <label class="field-label" for="history-limit">"Limit" <span class="optional">"versions per page · default 1000"</span></label>
+                        <input
+                            class="input input-mono"
+                            id="history-limit"
+                            name="limit"
+                            type="number"
+                            min="1"
+                            max="100000"
+                            step="1"
+                            value=(params.limit_input.as_str())
+                            inputmode="numeric"
+                        >
+                        <span class="field-hint">"Resolved versions per page, in valid-time order. Follow the next-page link to continue."</span>
+                    </div>
                 </div>
                 <div class="form-actions">
                     <button class="btn btn-primary" type="submit">
@@ -471,7 +581,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         "Load history"
                     </button>
                     <a class="btn btn-ghost" href="/history">"Browse entities"</a>
-                    <span class="form-note">"Times accept RFC 3339 UTC, epoch microseconds or now. The identity is kind + key."</span>
+                    <span class="form-note">"Times accept RFC 3339 UTC, epoch microseconds or now. The identity is kind + key; limit pages the version list without changing the window."</span>
                 </div>
             </div>
         </form>
@@ -634,7 +744,28 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                     <span class="badge badge-neutral">"latest belief"</span>
                                 }
                                 <span class="badge badge-neutral">(format!("{} versions", data.version_count))</span>
+                                <span class="badge badge-neutral">(data.page_range.as_str())</span>
+                                if data.page.has_more {
+                                    <span class="badge badge-info">"more pages"</span>
+                                }
                             </div>
+
+                            if data.page.total > 0 {
+                                <div class="row wrap between pager" role="navigation" aria-label="Result pages">
+                                    <span class="subtle xsmall">(data.page_range.as_str())</span>
+                                    <div class="row wrap">
+                                        if let Some(href) = &data.pager_first {
+                                            <a class="btn btn-sm btn-ghost" href=(href.as_str())>"First page"</a>
+                                        }
+                                        if let Some(href) = &data.pager_previous {
+                                            <a class="btn btn-sm btn-ghost" href=(href.as_str())>"Previous page"</a>
+                                        }
+                                        if let Some(href) = &data.pager_next {
+                                            <a class="btn btn-sm btn-primary" href=(href.as_str())>"Next page"(icon(Icon::ArrowRight))</a>
+                                        }
+                                    </div>
+                                </div>
+                            }
 
                             <div class="alert alert-info" role="note">
                                 (icon(Icon::Info))

@@ -31,8 +31,16 @@ Sources read: [README.md](../README.md), [docs/api.md](api.md), [docs/architectu
 > DIFF (DIFF applies one `tx` to both snapshots and endpoint liveness), documented and surfaced the
 > boundary that transaction time applies to topology only while metric samples are valid-time
 > only/latest-wins with no commit dimension, and removed the old "DURING/DIFF have no tx" caveat.
-> Treat `docs/api.md` as the current contract and this inventory as the historical audit behind the
-> console.
+> NC-013 (2026-12-18) added deterministic ordering (nodes/deltas by id, then edges; adjacency by
+> relation id), combined-row offset pagination (`cursor`/`next_cursor`, `offset`, `limit`, `total`,
+> `count`, `has_more`; exact-fit is not truncated), and 404 existence checks for TRAVERSE starts and
+> PATH endpoints (including absent `src == dst`). NC-014 (2026-12-18) replaced all plain-text
+> extractor rejections and the empty 405 with the uniform `{error:{code,message}}` envelope
+> (`invalid_body` 422, `unsupported_media_type` 415, `payload_too_large` 413,
+> `method_not_allowed` 405) and added window/history/step/enum validation. Sections below that
+> describe plain-text extractor failures, unstable ordering, missing pagination or the old
+> "DURING/DIFF have no tx" state are **historical audit evidence only**. Treat `docs/api.md` as the
+> current contract and this inventory as the historical audit behind the console.
 
 ---
 

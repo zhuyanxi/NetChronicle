@@ -179,6 +179,8 @@ curl 'localhost:8080/v1/relations/7/metrics?name=rps&from=0&to=1800000000000000&
 的内存环形缓冲，不会从 WAL 重建：ring 溢出或进程重启后，早于保留事件的游标会得到 `gap: true`，客户端据此
 从 AS OF / history 重新同步，而不是把空页误认为“没有变更”。
 
+查询结果是确定性的、按 offset 游标分页：AS OF、DURING、DIFF 先按 id 返回节点（或节点 delta），再按 id 返回边（或边 delta）；TRAVERSE 按 BFS 顺序，HISTORY 按有效时间顺序。响应通过 `cursor`/`next_cursor`、`offset`、`limit`、`total`、`count` 与 `has_more` 遍历完整结果，不重复、不产生悬空边；`truncated` 只在确实还有下一行时为 true。TRAVERSE 的 start 与 PATH 的 src/dst 必须在请求的 `at`/`tx` 时存在，否则返回 `404 not_found`。所有 API 失败——包括 malformed JSON、查询/路径参数缺失或非法、content-type 错误、body 过大、方法不允许——都返回 `{error:{code,message}}` JSON 信封与对应的 4xx/5xx 状态码。
+
 ---
 
 ## 一页了解数据模型

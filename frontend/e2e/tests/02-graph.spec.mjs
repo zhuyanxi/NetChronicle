@@ -90,10 +90,13 @@ test.describe("graph explorer", () => {
     expect(transform).toContain("scale(1.5625");
 
     // Drag from an empty spot of the canvas pans without triggering a link.
+    await canvas.scrollIntoViewIfNeeded();
     const box = await canvas.boundingBox();
-    await page.mouse.move(box.x + 80, box.y + 80);
+    // Start in the empty lower-right part of the canvas (nodes cluster around
+    // the centre; this point stays clear at the current zoom level).
+    await page.mouse.move(box.x + box.width - 110, box.y + box.height - 90);
     await page.mouse.down();
-    await page.mouse.move(box.x + 180, box.y + 150, { steps: 6 });
+    await page.mouse.move(box.x + box.width - 10, box.y + box.height - 20, { steps: 6 });
     await page.mouse.up();
     transform = await svg.evaluate((element) => element.style.transform);
     expect(transform).toContain("translate(100px, 70px)");
@@ -211,5 +214,54 @@ test.describe("graph explorer", () => {
     await expect(page.locator("#status-announcer")).toContainText("invalid fields");
     await from.fill(K(0));
     await expect(from).toHaveAttribute("aria-invalid", "false");
+  });
+
+  test("query pages walk combined rows deterministically without false truncation", async ({ page }) => {
+    // 5 nodes + 6 edges = 11 combined rows; limit=3 cuts inside the nodes.
+    await page.goto(`/graph?${q({ mode: "as-of", t: K5, limit: "3" })}`);
+    await expect(page.locator(".badge").filter({ hasText: "rows 1–3 of 11" })).toBeVisible();
+    await expect(page.locator(".badge").filter({ hasText: "more pages" })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Nodes at this instant" }).locator("tbody tr")).toHaveCount(3);
+    await expect(page.getByRole("region", { name: "Relations at this instant" }).locator("tbody tr")).toHaveCount(0);
+    await expect(page.locator("main")).not.toContainText("false positive");
+    await expect(page.locator("main")).not.toContainText("truncated · raise limit");
+
+    await page.getByRole("link", { name: "Next page" }).click();
+    await expect(page).toHaveURL(/cursor=3/);
+    await expect(page.locator(".badge").filter({ hasText: "rows 4–6 of 11" })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Nodes at this instant" }).locator("tbody tr")).toHaveCount(2);
+    await expect(page.getByRole("region", { name: "Relations at this instant" }).locator("tbody tr")).toHaveCount(1);
+    await expect(page.getByRole("link", { name: "Previous page" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "First page" })).toBeVisible();
+
+    await page.getByRole("link", { name: "Next page" }).click();
+    await expect(page).toHaveURL(/cursor=6/);
+    await expect(page.locator(".badge").filter({ hasText: "rows 7–9 of 11" })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Nodes at this instant" }).locator("tbody tr")).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Relations at this instant" }).locator("tbody tr")).toHaveCount(3);
+
+    await page.getByRole("link", { name: "Next page" }).click();
+    await expect(page).toHaveURL(/cursor=9/);
+    await expect(page.locator(".badge").filter({ hasText: "rows 10–11 of 11" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Next page" })).toHaveCount(0);
+    await expect(page.locator(".badge").filter({ hasText: "more pages" })).toHaveCount(0);
+
+    // Exact fit is not truncated and offers no next link.
+    await page.goto(`/graph?${q({ mode: "as-of", t: K5, limit: "11" })}`);
+    await expect(page.locator(".badge").filter({ hasText: "rows 1–11 of 11" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Next page" })).toHaveCount(0);
+    await expect(page.locator("main")).not.toContainText("truncated");
+
+    // DIFF delta rows paginate the same way; the summary keeps full counts.
+    await page.goto(`/graph?${q({ mode: "diff", t1: K5, t2: K17, limit: "2" })}`);
+    await expect(page.locator(".badge").filter({ hasText: "rows 1–2 of 6" })).toBeVisible();
+    await expect(page.locator(".diff-stat").filter({ hasText: "2 nodes changed" })).toBeVisible();
+    await expect(page.locator(".diff-stat").filter({ hasText: "2 edges removed" })).toBeVisible();
+    await page.getByRole("link", { name: "Next page" }).click();
+    await expect(page).toHaveURL(/cursor=2/);
+    await expect(page.locator(".badge").filter({ hasText: "rows 3–4 of 6" })).toBeVisible();
+    const diffNodes = page.getByRole("region", { name: "Node changes" });
+    await expect(diffNodes.locator("tbody tr")).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Relation changes" }).locator("tbody tr")).toHaveCount(2);
   });
 });

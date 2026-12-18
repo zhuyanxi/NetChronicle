@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::Json;
 use serde_json::{json, Value};
 
 use crate::api::error::ApiError;
+use crate::api::extract::ApiPath;
 use crate::state::AppState;
 
 /// GET /v1/health
@@ -194,7 +195,7 @@ pub async fn list_jobs(State(st): State<Arc<AppState>>) -> Result<Json<Value>, A
 )]
 pub async fn run_job(
     State(st): State<Arc<AppState>>,
-    Path(name): Path<String>,
+    ApiPath(name): ApiPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     let jobs = st.scheduler.list_jobs()?;
     let job = jobs
@@ -285,7 +286,7 @@ async fn run_manual_sync(
 )]
 pub async fn get_job(
     State(st): State<Arc<AppState>>,
-    Path(name): Path<String>,
+    ApiPath(name): ApiPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     let jobs = st.scheduler.list_jobs()?;
     let job = jobs

@@ -34,6 +34,7 @@ struct GraphQuery {
     kind: Option<String>,
     rel: Option<String>,
     limit: Option<String>,
+    cursor: Option<String>,
     metrics: Option<String>,
     mfrom: Option<String>,
     mto: Option<String>,
@@ -79,6 +80,7 @@ struct GraphParams {
     kind: Option<String>,
     rel: Option<String>,
     limit: Option<usize>,
+    cursor: String,
     overlay_requested: bool,
     overlay_active: bool,
     mfrom: String,
@@ -121,6 +123,17 @@ fn parse_params(query: &GraphQuery, now: i64) -> (GraphParams, Option<String>) {
             set_error(message);
             None
         }
+    };
+    let cursor = match query.cursor.as_deref().map(str::trim) {
+        None | Some("") => "0".to_string(),
+        Some(raw) => match parse_opt_usize("cursor", Some(raw)) {
+            Ok(Some(value)) => value.to_string(),
+            Ok(None) => "0".to_string(),
+            Err(message) => {
+                set_error(message);
+                "0".to_string()
+            }
+        },
     };
 
     let t_raw = normalize_input(query.t.as_deref().unwrap_or(""));
@@ -180,6 +193,7 @@ fn parse_params(query: &GraphQuery, now: i64) -> (GraphParams, Option<String>) {
         kind: csv(query.kind.as_deref()),
         rel: csv(query.rel.as_deref()),
         limit,
+        cursor,
         overlay_requested,
         overlay_active,
         mfrom,
@@ -217,6 +231,7 @@ async fn load_graph(api: &ApiClient, params: &GraphParams) -> Result<GraphData, 
                     kind: params.kind.clone(),
                     rel: params.rel.clone(),
                     limit: params.limit,
+                    cursor: Some(params.cursor.clone()),
                     metrics: params.overlay_active,
                     from: Some(params.mfrom.clone()),
                     to: Some(params.mto.clone()),
@@ -237,6 +252,7 @@ async fn load_graph(api: &ApiClient, params: &GraphParams) -> Result<GraphData, 
                     kind: params.kind.clone(),
                     rel: params.rel.clone(),
                     limit: params.limit,
+                    cursor: Some(params.cursor.clone()),
                     tx: params.tx,
                 })
                 .await?;
@@ -250,6 +266,8 @@ async fn load_graph(api: &ApiClient, params: &GraphParams) -> Result<GraphData, 
                 t2: params.t2.clone(),
                 kind: params.kind.clone(),
                 rel: params.rel.clone(),
+                limit: params.limit,
+                cursor: Some(params.cursor.clone()),
                 tx: params.tx,
             };
             let before_query = AsOfQuery {
@@ -778,8 +796,11 @@ fn diff_graph(
     (nodes, edges, legend, empty, refs)
 }
 
-fn tab_href(mode: Mode, params: &GraphParams) -> String {
-    match mode {
+/// Builds a `/graph` URL for `mode` with all filters, optionally carrying a
+/// page cursor. Forms omit the cursor so a new query starts at page 0; tabs
+/// keep the cursor only for the active mode; pager links pass the next cursor.
+fn query_href(mode: Mode, params: &GraphParams, cursor: Option<&str>) -> String {
+    let mut href = match mode {
         Mode::AsOf => {
             let mut href = format!("/graph?mode=as-of&t={}", enc(&params.t));
             if let Some(tx) = params.tx {
@@ -838,7 +859,71 @@ fn tab_href(mode: Mode, params: &GraphParams) -> String {
             if let Some(rel) = &params.rel {
                 href.push_str(&format!("&rel={}", enc(rel)));
             }
+            if let Some(limit) = params.limit {
+                href.push_str(&format!("&limit={limit}"));
+            }
             href
+        }
+    };
+    if let Some(cursor) = cursor {
+        href.push_str(&format!("&cursor={}", enc(cursor)));
+    }
+    href
+}
+
+fn tab_href(mode: Mode, params: &GraphParams) -> String {
+    let cursor = if mode == params.mode {
+        Some(params.cursor.as_str())
+    } else {
+        None
+    };
+    query_href(mode, params, cursor)
+}
+
+fn page_href(params: &GraphParams, offset: usize) -> String {
+    let cursor = offset.to_string();
+    query_href(params.mode, params, Some(cursor.as_str()))
+}
+
+/// Pager state derived from the response's shared page metadata.
+struct Pager {
+    first: Option<String>,
+    previous: Option<String>,
+    next: Option<String>,
+    range: String,
+    has_more: bool,
+    total: usize,
+}
+
+impl Pager {
+    fn from_page(params: &GraphParams, meta: &crate::client::models::PageMeta) -> Self {
+        let start = meta.offset;
+        let end = meta.offset.saturating_add(meta.count);
+        let previous = (start > 0).then(|| {
+            let prev = start.saturating_sub(meta.limit.max(1));
+            page_href(params, prev)
+        });
+        let next = meta.next_cursor.as_deref().map(|_| page_href(params, end));
+        let first = (start > 0).then(|| page_href(params, 0));
+        let range = if meta.total == 0 {
+            "0 rows".to_string()
+        } else if meta.count == 0 {
+            format!("no rows at this cursor · {} total rows", meta.total)
+        } else {
+            format!(
+                "rows {}–{} of {}",
+                start.saturating_add(1).min(meta.total),
+                end.min(meta.total),
+                meta.total
+            )
+        };
+        Self {
+            first,
+            previous,
+            next,
+            range,
+            has_more: meta.has_more,
+            total: meta.total,
         }
     }
 }
@@ -876,6 +961,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
     let as_of_href = tab_href(Mode::AsOf, &params);
     let during_href = tab_href(Mode::During, &params);
     let diff_href = tab_href(Mode::Diff, &params);
+    let reload_href = query_href(params.mode, &params, Some(params.cursor.as_str()));
     let now_str = format_rfc3339(now);
     let hour_ago = format_rfc3339(now - 3_600_000_000);
     let reset_href = format!("/graph?mode={}", params.mode.as_str());
@@ -889,7 +975,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
         (status)
         page_header(
             meta: PageMeta::graph(),
-            <a class="btn btn-ghost" href=(as_of_href.as_str())>
+            <a class="btn btn-ghost" href=(reload_href.as_str())>
                 (icon(Icon::Refresh))
                 "Reload"
             </a>
@@ -970,7 +1056,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <input class="input" id="graph-rel" name="rel" type="text" value=(rel_value.as_str()) placeholder="calls,routes_to" autocomplete="off" spellcheck="false">
                         </div>
                         <div class="field">
-                            <label class="field-label" for="graph-limit">"Limit" <span class="optional">"default 1000"</span></label>
+                            <label class="field-label" for="graph-limit">"Limit" <span class="optional">"rows per page · default 1000"</span></label>
                             <input class="input input-mono" id="graph-limit" name="limit" type="number" min="1" max="100000" step="1" value=(limit_value.as_str()) inputmode="numeric">
                         </div>
                     </div>
@@ -1017,7 +1103,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <input class="input" id="graph-rel-d" name="rel" type="text" value=(rel_value.as_str()) placeholder="calls,routes_to" autocomplete="off" spellcheck="false">
                         </div>
                         <div class="field">
-                            <label class="field-label" for="graph-limit-d">"Limit" <span class="optional">"default 1000"</span></label>
+                            <label class="field-label" for="graph-limit-d">"Limit" <span class="optional">"rows per page · default 1000"</span></label>
                             <input class="input input-mono" id="graph-limit-d" name="limit" type="number" min="1" max="100000" step="1" value=(limit_value.as_str()) inputmode="numeric">
                         </div>
                     </div>
@@ -1045,6 +1131,10 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <label class="field-label" for="graph-rel-x">"Relation types" <span class="optional">"comma separated"</span></label>
                             <input class="input" id="graph-rel-x" name="rel" type="text" value=(rel_value.as_str()) placeholder="calls,routes_to" autocomplete="off" spellcheck="false">
                         </div>
+                        <div class="field">
+                            <label class="field-label" for="graph-limit-x">"Limit" <span class="optional">"rows per page · default 1000"</span></label>
+                            <input class="input input-mono" id="graph-limit-x" name="limit" type="number" min="1" max="100000" step="1" value=(limit_value.as_str()) inputmode="numeric">
+                        </div>
                     </div>
                 }
                 <div class="form-actions">
@@ -1054,7 +1144,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                     </button>
                     <a class="btn btn-ghost" href=(reset_href.as_str())>"Reset"</a>
                     <span class="form-note">
-                        "Times accept RFC 3339 UTC, epoch microseconds or now; leave empty and the server clock is used."
+                        "Times accept RFC 3339 UTC, epoch microseconds or now. limit caps the page's combined rows: nodes (ascending id) first, then edges (ascending id); follow the next-page link to continue without duplicates."
                     </span>
                 </div>
             </div>
@@ -1079,6 +1169,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             let at = format_rfc3339(response.as_of);
                             let from = if params.overlay_active { Some(params.mfrom.as_str()) } else { None };
                             let to = if params.overlay_active { Some(params.mto.as_str()) } else { None };
+                            let pager = Pager::from_page(&params, &response.page);
 
                             <div class="row wrap between" aria-label="Query summary">
                                 <div class="row wrap">
@@ -1092,8 +1183,9 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                     if *overlay {
                                         <span class="badge badge-gold">"metrics overlay"</span>
                                     }
-                                    if response.truncated {
-                                        <span class="badge badge-warn">"truncated · raise limit"</span>
+                                    <span class="badge badge-neutral">(pager.range.as_str())</span>
+                                    if pager.has_more {
+                                        <span class="badge badge-info">"more pages"</span>
                                     }
                                 </div>
                                 <div class="row wrap">
@@ -1102,6 +1194,23 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                     <a class="chip" href=(format!("/graph?mode=during&from={}&to={}", enc(&hour_ago), enc(&now_str)))>"DURING last hour"</a>
                                 </div>
                             </div>
+
+                            if pager.total > 0 {
+                                <div class="row wrap between pager" role="navigation" aria-label="Result pages">
+                                    <span class="subtle xsmall">(pager.range.as_str())</span>
+                                    <div class="row wrap">
+                                        if let Some(href) = &pager.first {
+                                            <a class="btn btn-sm btn-ghost" href=(href.as_str())>"First page"</a>
+                                        }
+                                        if let Some(href) = &pager.previous {
+                                            <a class="btn btn-sm btn-ghost" href=(href.as_str())>"Previous page"</a>
+                                        }
+                                        if let Some(href) = &pager.next {
+                                            <a class="btn btn-sm btn-primary" href=(href.as_str())>"Next page"(icon(Icon::ArrowRight))</a>
+                                        }
+                                    </div>
+                                </div>
+                            }
 
                             if overlay_warning && !*overlay {
                                 <div class="alert alert-warn" role="status">
@@ -1262,15 +1371,6 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 </div>
                             </section>
 
-                            if response.truncated {
-                                <div class="alert alert-warn" role="status">
-                                    (icon(Icon::Alert))
-                                    <div class="alert-body">
-                                        <p class="alert-title">"Result may be truncated"</p>
-                                        <p>"The engine sets truncated when the result count reaches limit (which can be a false positive at exactly the boundary). Raise the limit or narrow the time/filters if the counts look incomplete."</p>
-                                    </div>
-                                </div>
-                            }
                         }
                         GraphData::During { response } => {
                             let refs = node_refs(&response.nodes);
@@ -1285,6 +1385,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 enc(&to),
                                 tx_suffix(response.tx)
                             );
+                            let pager = Pager::from_page(&params, &response.page);
 
                             <div class="row wrap between" aria-label="Query summary">
                                 <div class="row wrap">
@@ -1295,14 +1396,32 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                         <span class="badge badge-neutral">"latest belief"</span>
                                     }
                                     <span class="badge badge-neutral">(format!("{} nodes · {} edges existed at some point", response.node_count, response.edge_count))</span>
-                                    if response.truncated {
-                                        <span class="badge badge-warn">"truncated · raise limit"</span>
+                                    <span class="badge badge-neutral">(pager.range.as_str())</span>
+                                    if pager.has_more {
+                                        <span class="badge badge-info">"more pages"</span>
                                     }
                                 </div>
                                 <div class="row wrap">
                                     <a class="chip" href=(at_to.as_str())>"AS OF window end"</a>
                                 </div>
                             </div>
+
+                            if pager.total > 0 {
+                                <div class="row wrap between pager" role="navigation" aria-label="Result pages">
+                                    <span class="subtle xsmall">(pager.range.as_str())</span>
+                                    <div class="row wrap">
+                                        if let Some(href) = &pager.first {
+                                            <a class="btn btn-sm btn-ghost" href=(href.as_str())>"First page"</a>
+                                        }
+                                        if let Some(href) = &pager.previous {
+                                            <a class="btn btn-sm btn-ghost" href=(href.as_str())>"Previous page"</a>
+                                        }
+                                        if let Some(href) = &pager.next {
+                                            <a class="btn btn-sm btn-primary" href=(href.as_str())>"Next page"(icon(Icon::ArrowRight))</a>
+                                        }
+                                    </div>
+                                </div>
+                            }
 
                             <div class="alert alert-info" role="note">
                                 (icon(Icon::Info))
@@ -1450,15 +1569,6 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 </div>
                             </section>
 
-                            if response.truncated {
-                                <div class="alert alert-warn" role="status">
-                                    (icon(Icon::Alert))
-                                    <div class="alert-body">
-                                        <p class="alert-title">"Result may be truncated"</p>
-                                        <p>"Raise the limit or narrow the window if the counts look incomplete."</p>
-                                    </div>
-                                </div>
-                            }
                         }
                         GraphData::Diff { response, before, after } => {
                             let (nodes, edges, legend, empty_message, refs) =
@@ -1469,13 +1579,15 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             let t2_label = format_ts(response.t2);
                             let summary = &response.summary;
                             let changed = !response.nodes.is_empty() || !response.edges.is_empty();
+                            let pager = Pager::from_page(&params, &response.page);
                             let reverse_href = format!(
-                                "/graph?mode=diff&t1={}&t2={}{}{}{}",
+                                "/graph?mode=diff&t1={}&t2={}{}{}{}{}",
                                 enc(&t2),
                                 enc(&t1),
                                 params.kind.as_deref().map(|k| format!("&kind={}", enc(k))).unwrap_or_default(),
                                 params.rel.as_deref().map(|r| format!("&rel={}", enc(r))).unwrap_or_default(),
                                 tx_suffix(response.tx),
+                                params.limit.map(|l| format!("&limit={l}")).unwrap_or_default(),
                             );
 
                             <div class="row wrap between" aria-label="Diff summary">
@@ -1492,12 +1604,33 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                     <span class="diff-stat added"><span class="n">(summary.edges_added)</span>" edges added"</span>
                                     <span class="diff-stat removed"><span class="n">(summary.edges_removed)</span>" edges removed"</span>
                                     <span class="diff-stat changed"><span class="n">(summary.edges_changed)</span>" edges changed"</span>
+                                    <span class="badge badge-neutral">(pager.range.as_str())</span>
+                                    if pager.has_more {
+                                        <span class="badge badge-info">"more pages"</span>
+                                    }
                                 </div>
                                 <div class="row wrap">
                                     <a class="chip" href=(reverse_href.as_str())>"Reverse diff"(icon(Icon::Refresh))</a>
                                     <a class="chip" href=(format!("/graph?mode=as-of&t={}{}", enc(&t2), tx_suffix(response.tx)))>"AS OF t2"</a>
                                 </div>
                             </div>
+
+                            if pager.total > 0 {
+                                <div class="row wrap between pager" role="navigation" aria-label="Result pages">
+                                    <span class="subtle xsmall">(pager.range.as_str())</span>
+                                    <div class="row wrap">
+                                        if let Some(href) = &pager.first {
+                                            <a class="btn btn-sm btn-ghost" href=(href.as_str())>"First page"</a>
+                                        }
+                                        if let Some(href) = &pager.previous {
+                                            <a class="btn btn-sm btn-ghost" href=(href.as_str())>"Previous page"</a>
+                                        }
+                                        if let Some(href) = &pager.next {
+                                            <a class="btn btn-sm btn-primary" href=(href.as_str())>"Next page"(icon(Icon::ArrowRight))</a>
+                                        }
+                                    </div>
+                                </div>
+                            }
 
                             if !changed {
                                 <div class="empty">

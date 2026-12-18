@@ -51,7 +51,9 @@ Intervals are **half-open**, `[valid_from, valid_to)`, and `null` means "still o
 
 ### Errors
 
-Every failure has the same envelope:
+Every failure has the same envelope and a JSON content type — including malformed JSON, missing or
+invalid query/path parameters, wrong content type, oversized bodies and wrong methods (extractor
+rejections are wrapped by the API, not returned as plain text):
 
 ```json
 { "error": { "code": "invalid_argument", "message": "entities must not be empty" } }
@@ -59,14 +61,39 @@ Every failure has the same envelope:
 
 | code | HTTP | meaning |
 |------|------|---------|
-| `invalid_argument` | 400 | the request cannot be interpreted |
-| `not_found` | 404 | the referenced entity/relation/series/job does not exist |
+| `invalid_argument` | 400 | malformed JSON syntax, missing/invalid query or path parameter, invalid cursor, enum, window or semantic value |
+| `invalid_body` | 422 | syntactically valid JSON whose shape or field types do not match (missing required field, wrong type/range) |
+| `not_found` | 404 | the referenced entity/relation/series/job does not exist, or a query selector is not present at the requested `at`/`tx` |
 | `route_not_found` | 404 | no such endpoint (see `GET /v1/capabilities`) |
+| `method_not_allowed` | 405 | known route called with an unsupported method; the `Allow` header lists allowed methods (OPTIONS is also a JSON 405) |
+| `payload_too_large` | 413 | request body exceeds the configured `max_body_bytes` limit |
+| `unsupported_media_type` | 415 | JSON write endpoint called without `Content-Type: application/json` |
 | `internal` | 500 | engine bug; the message carries the detail |
 | `unavailable` | 503 | storage refused: corrupt segment, snapshot failure, IO |
 
 A storage failure never degrades into an empty 200. During an incident an empty topology answer
 is more dangerous than an error.
+
+**Validation rules**
+
+* `as_of?metrics=true` requires both `from` and `to` with `from < to`; `from` and `to` must be
+  supplied together, and any provided window is validated even without `metrics=true`.
+* `traverse` metric predicates and `path` with `weight=metric` require a non-empty window;
+  any provided window (metric or not) must satisfy `from < to`. `history` windows and
+  `/v1/relations/{id}/metrics` windows must also satisfy `from < to`.
+* Metric `step` must be non-negative (0/omitted means raw points); a metric name must not be
+  empty. `direction` accepts `out`, `in` or `both` (and the documented long spellings); `agg`
+  accepts `avg`/`mean`, `sum`, `max`, `min`, `count`, `p99`; `op` accepts `>`, `>=`, `<`, `<=`
+  (or `gt`, `gte`, `lt`, `lte`); `path.weight` accepts `hops` or `metric`.
+* A selector supplies either `id` alone or both `kind` and `key`. Supplying both with a
+  mismatched id is 400. TRAVERSE starts and PATH `src`/`dst` must exist **at the requested
+  `at`/`tx`**; if an identity is absent there the request is 404 `not_found` (not a fabricated
+  start node or `found: true`). Unknown selector ids/identities are likewise 404.
+* Unknown query parameters and unknown JSON object fields are **ignored** for forward
+  compatibility. Known fields with the wrong JSON type are 422 `invalid_body`; wrong query/path
+  types are 400 `invalid_argument`. Invalid enum/parameter values are 400.
+* `limit` is clamped to `1..=100000` (0 becomes 1; larger becomes 100000). Clients should send
+  a value in range; the UI validates before calling.
 
 ---
 
@@ -238,6 +265,43 @@ durability acknowledgement:
 
 ## Query endpoints
 
+### Pagination and ordering (AS OF, DURING, DIFF, TRAVERSE, HISTORY)
+
+All list-bearing query responses share one deterministic page contract:
+
+* **Order.** AS OF, DURING and DIFF return nodes (or node deltas) sorted by `id` ascending,
+  followed by edges (or edge deltas) sorted by `id` ascending. TRAVERSE returns visited nodes
+  in BFS discovery order (starts in request order after de-duplication, adjacent edges sorted
+  by relation id); its `edges` array is the `via` edge of each non-start returned node, in the
+  same order. History versions are in valid-time order. PATH is one deterministic route
+  (equal-cost/equal-hop ties break by relation id) and is not paginated.
+* **Primary rows and `limit`.** `limit` caps one page of primary rows: the combined
+  `nodes ++ edges` stream for AS OF/DURING, the combined `node deltas ++ edge deltas` stream
+  for DIFF, visited nodes for TRAVERSE (each non-start node carries its `via` edge), and
+  resolved versions for history. `total` is the complete row count; `count` is the number of
+  rows in this response. `limit` defaults to the server `default_limit` (1000) and is clamped
+  to `1..=100000`.
+* **Cursor.** `cursor` / `next_cursor` are opaque strings encoding a non-negative row offset
+  (`"0"` is the first page; `"12"` is the page starting at row 12). `offset` / `next_offset`
+  are numeric mirrors accepted as request aliases and returned for convenience. Supplying both
+  `cursor` and `offset` with different values is 400; an invalid cursor is 400. These are list
+  offsets — distinct from the NC-011 change-feed cursor (`commit_seq[.event_index]`). On an
+  empty page `next_cursor` is `null`; a cursor beyond the end returns an empty 200 page with
+  the full `total`.
+* **Flags.** `has_more` is true exactly when another row follows this page. `truncated` is a
+  legacy alias of `has_more`; an exact-fit page (`offset + count == total`) is never
+  truncated. Follow `next_cursor` while `has_more` is true to read every row exactly once.
+* **No dangling edges.** Nodes precede edges in the stream: a page that ends inside the node
+  section returns no edges at all, and an edge only references nodes returned on the same or
+  an earlier page. `total_nodes` / `total_edges` report the complete counts for graph-shaped
+  results; `node_count` / `edge_count` count rows on this page.
+* **TRAVERSE starts.** All unique starts are seeded together; unique starts count toward the
+  page's `limit`. If there are more unique start vertices than `limit`, the request is 400
+  `invalid_argument` (`start count N exceeds limit M; raise limit or split the request`)
+  rather than silently truncating the seed set. Duplicate start selectors collapse to one.
+  `start_count` in the response is the number of unique seeds. `examined` reports adjacency
+  entries examined for the full deterministic traversal behind the page.
+
 ### `GET /v1/graph/as-of`
 
 Snapshot of the whole graph at one instant.
@@ -248,15 +312,19 @@ Snapshot of the whole graph at one instant.
 | `tx` | transaction-time belief: "what topology did we believe at commit N" (default: latest); the metric overlay is valid-time only |
 | `kind` | comma separated vertex kinds to include |
 | `rel` | comma separated relation types to include |
-| `limit` | page size, default 1000, max 100000 |
+| `limit` | page size over the combined nodes-then-edges stream (default 1000, clamped to 1..=100000) |
+| `cursor` | opaque list cursor (non-negative row offset; default `"0"`) |
+| `offset` | numeric alias for `cursor`; both together must agree |
 | `metrics=true` | attach aggregated metrics per edge |
-| `from`, `to` | metric window (required when `metrics=true`) |
+| `from`, `to` | metric window: both required when `metrics=true`, supplied together, `from < to`; any provided window is validated |
 
 ```json
 {
   "as_of": 1700000000000000,
   "tx": null,
-  "truncated": false,
+  "cursor": "0", "next_cursor": null, "offset": 0, "next_offset": null,
+  "limit": 1000, "total": 3, "count": 3, "has_more": false, "truncated": false,
+  "total_nodes": 2, "total_edges": 1,
   "node_count": 2,
   "edge_count": 1,
   "nodes": [
@@ -276,7 +344,9 @@ With `metrics=true` each edge gains an object such as
 `{"rps.avg": 132.4, "rps.max": 201.0, "rps.p99": 198.0, ...}` aggregated over the window.
 The overlay is valid-time only (latest-wins, no transaction time): `tx` selects the topology
 belief, but the aggregate always uses all metric samples currently stored in `[from, to)`.
-`/v1/relations/{id}/metrics` has no `tx` parameter.
+`/v1/relations/{id}/metrics` has no `tx` parameter. `metrics=true` without both window bounds,
+or a window with `from >= to`, is `400 invalid_argument` (the overlay is never silently
+skipped); `from` without `to` is also `400`.
 
 For a same-`valid_from` correction, AS OF resolves to the version recorded by the latest commit
 at or before `tx`; at an older `tx` the correction is invisible and the earlier version is
@@ -290,10 +360,12 @@ Everything that existed at **any point** inside a window.
 |-------------|---------|
 | `from`, `to` | window, required, `from < to` |
 | `tx` | transaction-time belief: versions, resolved intervals, endpoint lifetimes and properties as believed at commit N (default: latest) |
-| `kind`, `rel`, `limit` | as above |
+| `kind`, `rel` | as above |
+| `limit`, `cursor`, `offset` | shared list pagination over the combined nodes-then-edges stream (see above) |
 
 Same response shape as `as-of`, with `window` instead of `as_of`; the response echoes `"tx"`
-(`null` for latest belief).
+(`null` for latest belief) and carries the page metadata (`total_nodes`, `total_edges`,
+`total`/`count`, `has_more`, `cursor`/`next_cursor`, …).
 
 Semantics:
 
@@ -317,7 +389,8 @@ Semantics:
   endpoint's lifetime instead of claiming to exist after the endpoint died. Properties come from
   the relation version that produced the effective interval.
 * Each element appears at most once (its earliest overlapping interval); use entity history for
-  the full version chain. `limit` caps the returned rows, with nodes collected before relations.
+  the full version chain. `limit` caps the combined node-then-edge row stream; a page cut
+  inside nodes returns no edges (see “Pagination and ordering”).
 
 ### `GET /v1/graph/diff`
 
@@ -328,12 +401,16 @@ Structural and property differences between two instants.
 | `t1`, `t2` | the two instants, required and distinct |
 | `tx` | transaction-time belief applied to both snapshots and endpoint liveness (default: latest) |
 | `kind`, `rel` | filters |
+| `limit`, `cursor`, `offset` | shared list pagination over node deltas then edge deltas (see above) |
 
 ```json
 {
   "t1": 1700000000000000,
   "t2": 1700003600000000,
   "tx": null,
+  "cursor": "0", "next_cursor": null, "offset": 0, "limit": 1000,
+  "total": 3, "count": 3, "has_more": false, "truncated": false,
+  "total_nodes": 1, "total_edges": 2,
   "summary": {
     "nodes_added": 1, "nodes_removed": 0, "nodes_changed": 2,
     "edges_added": 0, "edges_removed": 2, "edges_changed": 0
@@ -353,6 +430,9 @@ A changed entity carries `changes: [{ "key": "phase", "before": "Pending", "afte
 Both `t1`/`t2` snapshots are read with the same `tx`, so added/removed/changed rows and endpoint
 liveness describe one historical belief. The response echoes `"tx"` (`null` for latest belief).
 DIFF has no metric component; metric samples have no transaction time.
+`summary` counters always describe the complete comparison; `nodes` and `edges` are the page's
+delta rows (sorted by id, node deltas first) and `total_nodes`/`total_edges` are the complete
+delta counts. A page cut inside node deltas contains no edge deltas.
 
 ### `POST /v1/query/traverse`
 
@@ -369,13 +449,14 @@ satisfy a predicate over a window.
   "direction": "out",
   "rel_types": ["calls"],
   "metric": { "name": "rps", "agg": "avg", "op": ">=", "value": 100 },
-  "limit": 1000
+  "limit": 1000,
+  "cursor": "0"
 }
 ```
 
 | field | default | meaning |
 |-------|---------|---------|
-| `start` | required | one or more selectors |
+| `start` | required | one or more selectors; every start must exist at `at`/`tx` (absent/unknown → 404). Duplicate selectors collapse to one seed |
 | `at` | now | the valid instant the walk uses (set it explicitly for historical data) |
 | `window` | none | aggregation window `[from, to)`; required and non-empty (`from < to`) when `metric` is set; a provided window is validated even without `metric` |
 | `tx` | latest | transaction-time belief for topology only; metric predicate samples are latest-wins |
@@ -383,7 +464,9 @@ satisfy a predicate over a window.
 | `direction` | `out` | `out`, `in` or `both` |
 | `rel_types` | all | relation types to follow |
 | `metric` | none | a hop is only taken if the edge's aggregate over `window` passes |
-| `limit` | 1000 | result cap |
+| `limit` | 1000 | visited nodes per page (clamped to `1..=100000`); all unique starts must fit (`starts > limit` → 400); follow `next_cursor` for more |
+| `cursor` | `"0"` | opaque list cursor (non-negative offset over visited nodes) |
+| `offset` | none | numeric alias for `cursor`; both together must agree |
 
 Aggregations: `avg`, `sum`, `max`, `min`, `count`, `p99`.
 Operators: `&gt;`, `&gt;=`, `&lt;`, `&lt;=` (also `gt`, `gte`, `lt`, `lte`).
@@ -396,12 +479,23 @@ window never satisfy the predicate. The response's `as_of` is the resolved `at` 
 predicate runs, it aggregates the samples currently stored in `window` — metric samples have no
 commit dimension and are not filtered by `tx`.
 
+Start selectors are validated against the requested instant and belief: an identity that exists
+but is not live at `at`/`tx`, or an unknown id, is `404 not_found` rather than a fabricated
+depth-0 node. The response is a page over visited nodes in deterministic BFS order (starts in
+request order; adjacent edges by relation id); `edges` is exactly the `via` edge of each
+non-start node on this page. `total` is the full visited count, `count` the page's node count,
+and `start_count` the unique seed count. Follow `next_cursor` while `has_more` is true; an
+exact-fit page has `truncated: false`. PATH-style existence: see “Pagination and ordering”.
+
 ```json
 {
   "as_of": 1700000000000000,
   "tx": null,
   "truncated": false,
   "examined": 5,
+  "start_count": 1,
+  "cursor": "0", "next_cursor": null, "offset": 0, "next_offset": null,
+  "limit": 1000, "total": 2, "count": 2, "has_more": false,
   "nodes": [
     { "id": 1, "depth": 0, "via": null, "path": [1] },
     { "id": 3, "depth": 1, "via": 7, "path": [1, 3] }
@@ -451,6 +545,11 @@ only routes with at most that many edges are considered.
 
 Contract:
 
+* `src` and `dst` must exist at `at`/`tx`; absent-at-time or unknown endpoints are
+  `404 not_found`. This includes `src == dst`: a live entity yields `found: true`, `hops: 0`,
+  `cost: 0.0`, `nodes: [id]`, `edges: []`; an absent one is 404, never `found: true`.
+  Selectors accept either `id` alone or both `kind` and `key`; mixed, mismatched or partial
+  selectors are 400.
 * `weight=metric` requires a non-empty `window`; a missing window is `400 invalid_argument`
   (`weight=metric requires a non-empty window`) and never silently falls back to hop weighting.
   A provided window with `from >= to` is `400` (`window must be non-empty: from < to`).
@@ -463,8 +562,9 @@ Contract:
 * `cost`, `hops`, `nodes` and `edges` always describe one actual route: `cost` is the sum of the
   returned edges' steps, `hops == edges.length`, and `nodes.length == hops + 1`. For
   `found: false` the response is `hops: 0, cost: 0.0, nodes: [], edges: []`.
-* Equal-cost routes prefer fewer hops; combinations with equal cost and equal hops keep the
-  first discovered predecessor (edge ids follow adjacency order).
+* Equal-cost routes prefer fewer hops; combinations with equal cost and equal hops are resolved
+  deterministically by first-discovered predecessor in relation-id order. PATH returns one
+  route and is not paginated.
 
 ### `GET /v1/entities/{kind}/{key}/history`
 
@@ -475,12 +575,17 @@ Positive-length resolved version intervals for one vertex.
 | `from` | window start, default one hour ago |
 | `to` | window end, default now |
 | `tx` | transaction-time belief for the entity version chain (default: latest); metrics do not participate in history |
+| `limit` | versions per page (default 1000, clamped to 1..=100000) |
+| `cursor` | opaque list cursor (non-negative version offset; default `"0"`) |
+| `offset` | numeric alias for `cursor`; both together must agree |
 
 ```json
 {
   "kind": "pod", "key": "p",
   "window": { "from": 0, "to": 1700000000000000 },
   "tx": null,
+  "cursor": "0", "next_cursor": null, "offset": 0, "limit": 1000,
+  "total": 2, "count": 2, "has_more": false, "truncated": false,
   "version_count": 2,
   "versions": [
     { "index": 0, "valid_from": 1700000000000000, "valid_to": 1700000002000000,
@@ -497,7 +602,9 @@ Semantics:
 
 * Rows are the positive-length resolved intervals overlapping `[from, to)`, ordered by valid
   time; `valid_from`/`valid_to` are the resolved bounds and are not clipped to the window.
-  Open-ended intervals overlap any window. `version_count` is the number of returned rows.
+  Open-ended intervals overlap any window. `version_count` and `total` are the complete
+  matching version count, `count` is the page size and `versions` contains only the page;
+  follow `next_cursor` while `has_more`. `from >= to` is `400 invalid_argument`.
 * Zero-length versions are omitted: a same-`valid_from` correction supersedes its predecessor at
   that instant (`[t, t)` is not observable), so only the latest committed positive-length version
   appears. At an older `tx` that hides the later correction, the earlier version is positive and
@@ -509,9 +616,9 @@ Semantics:
 
 | query param | meaning |
 |-------------|---------|
-| `name` | metric name, required |
+| `name` | metric name, required and non-empty |
 | `from`, `to` | window, required |
-| `step` | bucket width in microseconds; absent or 0 means raw points |
+| `step` | bucket width in microseconds; absent or 0 means raw points; negative is `400 invalid_argument` |
 
 ```json
 {

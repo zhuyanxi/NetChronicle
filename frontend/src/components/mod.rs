@@ -78,6 +78,10 @@ pub async fn backend_error(cx: &Cx, error: &ApiError) -> Result<impl View> {
     } else {
         match error.status {
             Some(400) => "The backend rejected the request",
+            Some(405) => "The method is not allowed for this route",
+            Some(413) => "The request body is too large",
+            Some(415) => "The request content type is not supported",
+            Some(422) => "The backend rejected the request body",
             Some(503) => "Storage refused the request",
             Some(500) => "The engine reported an internal error",
             _ => "The backend returned an error",
