@@ -179,7 +179,11 @@ impl GraphSnapshot {
         inner.total_anchors = self.total_anchors;
         for e in self.entities {
             let id = EntityId(e.id);
-            inner.entity_lookup.insert((e.kind, e.key.clone()), id);
+            inner
+                .entity_lookup
+                .entry(e.kind)
+                .or_default()
+                .insert(e.key.clone(), id);
             inner.entities.insert(
                 id,
                 crate::graph::store::EntityRecord {
@@ -192,16 +196,7 @@ impl GraphSnapshot {
         for r in self.relations {
             let id = RelationId(r.id);
             inner.relation_lookup.insert((r.src, r.dst, r.rel_type), id);
-            inner
-                .out_adj
-                .entry((r.src, r.rel_type))
-                .or_default()
-                .push(id);
-            inner
-                .in_adj
-                .entry((r.dst, r.rel_type))
-                .or_default()
-                .push(id);
+            inner.add_relation_adjacency(r.src, r.dst, r.rel_type, id);
             inner.relations.insert(
                 id,
                 RelationRecord {
@@ -507,5 +502,108 @@ mod tests {
         assert!(GraphSnapshot::load(&dir.path().join("nope.bin"))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn into_inner_rebuilds_adjacency_index_without_duplicate_types() {
+        let mut inner = GraphInner::new();
+        let kind = inner.intern_kind("container").0;
+        let calls = inner.intern_rel("calls").0;
+        let replies = inner.intern_rel("replies").0;
+        let owns = inner.intern_rel("owns").0;
+        for (key, id) in [("a", 0u64), ("b", 1), ("c", 2)] {
+            let op = GraphOp::EntityVersion {
+                id,
+                kind,
+                key: key.to_string(),
+                vt_from: 100,
+                vt_to: None,
+                commit_seq: 1,
+                ingest_ts: 100,
+                props: Some(props(id as i64)),
+            };
+            crate::graph::apply_op(&mut inner, &op, 64, 4).unwrap();
+        }
+        // Two relations share `(a, calls)`; a self-loop adds `(c, calls)` to
+        // both directions. Rebuild must index each node/type pair once.
+        let relations = [
+            (0u64, 0u64, 1u64, calls),
+            (1, 0, 1, calls),
+            (2, 1, 0, replies),
+            (3, 2, 2, calls),
+            (4, 0, 2, owns),
+        ];
+        for (id, src, dst, rel_type) in relations {
+            let op = GraphOp::RelationVersion {
+                id,
+                src,
+                dst,
+                rel_type,
+                vt_from: 100,
+                vt_to: None,
+                commit_seq: 1,
+                ingest_ts: 100,
+                props: Some(props(id as i64)),
+            };
+            crate::graph::apply_op(&mut inner, &op, 64, 4).unwrap();
+        }
+
+        let bytes = GraphSnapshot::capture(&inner).encode();
+        let rebuilt = GraphSnapshot::decode(&bytes).unwrap().into_inner(4);
+
+        assert_eq!(
+            rebuilt.out_adj_by_node.get(&0),
+            Some(&vec![calls, owns]),
+            "a has outgoing calls (two relations) and owns"
+        );
+        assert_eq!(
+            rebuilt.in_adj_by_node.get(&0),
+            Some(&vec![replies]),
+            "a only receives b's replies"
+        );
+        assert_eq!(rebuilt.out_adj_by_node.get(&1), Some(&vec![replies]));
+        assert_eq!(rebuilt.in_adj_by_node.get(&1), Some(&vec![calls]));
+        assert_eq!(rebuilt.out_adj_by_node.get(&2), Some(&vec![calls]));
+        assert_eq!(
+            rebuilt.in_adj_by_node.get(&2),
+            Some(&vec![calls, owns]),
+            "c receives its self-loop and a's owns"
+        );
+        for types in rebuilt
+            .out_adj_by_node
+            .values()
+            .chain(rebuilt.in_adj_by_node.values())
+        {
+            assert!(
+                types.windows(2).all(|w| w[0] < w[1]),
+                "rebuilt type lists must stay sorted and duplicate-free: {types:?}"
+            );
+        }
+        assert_eq!(rebuilt.out_adj.get(&(0, calls)).unwrap().len(), 2);
+        assert_eq!(rebuilt.in_adj.get(&(2, calls)).unwrap().len(), 1);
+
+        use crate::graph::store::{Direction, GraphStore};
+        use crate::model::EntityId;
+        let store = GraphStore::from_inner(rebuilt, 4, 64, None);
+        assert_eq!(
+            store.adjacency(EntityId(0), Direction::Out, None),
+            vec![
+                (RelationId(0), calls),
+                (RelationId(1), calls),
+                (RelationId(4), owns)
+            ]
+        );
+        assert_eq!(
+            store.adjacency(EntityId(2), Direction::In, None),
+            vec![(RelationId(3), calls), (RelationId(4), owns)]
+        );
+        assert_eq!(
+            store.adjacency(EntityId(1), Direction::Both, None),
+            vec![
+                (RelationId(0), calls),
+                (RelationId(1), calls),
+                (RelationId(2), replies)
+            ]
+        );
     }
 }

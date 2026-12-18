@@ -336,14 +336,23 @@ pub struct GraphInner {
     pub entities: HashMap<EntityId, EntityRecord>,
     /// Edges.
     pub relations: HashMap<RelationId, RelationRecord>,
-    /// (kind, key) to id.
-    pub entity_lookup: HashMap<(u32, String), EntityId>,
+    /// Kind id → key → entity id. Nested so lookups can borrow `&str` without
+    /// allocating an owned key on every call.
+    pub entity_lookup: HashMap<u32, HashMap<String, EntityId>>,
     /// (src, dst, type) to id.
     pub relation_lookup: HashMap<(u64, u64, u32), RelationId>,
     /// out-adjacency grouped by relation type.
     pub out_adj: HashMap<(u64, u32), Vec<RelationId>>,
     /// in-adjacency grouped by relation type.
     pub in_adj: HashMap<(u64, u32), Vec<RelationId>>,
+    /// Node → sorted out-relation types with a non-empty `out_adj` bucket.
+    ///
+    /// Secondary index derived from `out_adj`: a type is present exactly when
+    /// `(node, type)` has a non-empty bucket. It is never serialised; snapshots
+    /// rebuild it from the relation records.
+    pub out_adj_by_node: HashMap<u64, Vec<u32>>,
+    /// Node → sorted in-relation types with a non-empty `in_adj` bucket.
+    pub in_adj_by_node: HashMap<u64, Vec<u32>>,
     /// Next vertex id.
     pub next_entity: u64,
     /// Reserved ceiling for vertex ids.
@@ -383,9 +392,54 @@ impl GraphInner {
         self.interner.resolve(id).unwrap_or("")
     }
 
+    /// Records a newly inserted relation in the adjacency maps and keeps the
+    /// node → relation-type secondary index in sync.
+    pub(crate) fn add_relation_adjacency(
+        &mut self,
+        src: u64,
+        dst: u64,
+        rel_type: u32,
+        id: RelationId,
+    ) {
+        self.out_adj.entry((src, rel_type)).or_default().push(id);
+        self.in_adj.entry((dst, rel_type)).or_default().push(id);
+        index_adj_type(&mut self.out_adj_by_node, src, rel_type);
+        index_adj_type(&mut self.in_adj_by_node, dst, rel_type);
+    }
+
+    /// Removes a relation inserted by a rolled-back commit from both adjacency
+    /// maps, dropping a secondary-index entry only once its bucket is empty.
+    pub(crate) fn remove_relation_adjacency(
+        &mut self,
+        src: u64,
+        dst: u64,
+        rel_type: u32,
+        id: RelationId,
+    ) {
+        let out_key = (src, rel_type);
+        if let Some(list) = self.out_adj.get_mut(&out_key) {
+            list.retain(|r| *r != id);
+            if list.is_empty() {
+                self.out_adj.remove(&out_key);
+                unindex_adj_type(&mut self.out_adj_by_node, src, rel_type);
+            }
+        }
+        let in_key = (dst, rel_type);
+        if let Some(list) = self.in_adj.get_mut(&in_key) {
+            list.retain(|r| *r != id);
+            if list.is_empty() {
+                self.in_adj.remove(&in_key);
+                unindex_adj_type(&mut self.in_adj_by_node, dst, rel_type);
+            }
+        }
+    }
+
     /// Looks up a vertex by its external identity.
     pub fn find_entity(&self, kind: u32, key: &str) -> Option<EntityId> {
-        self.entity_lookup.get(&(kind, key.to_string())).copied()
+        self.entity_lookup
+            .get(&kind)
+            .and_then(|by_key| by_key.get(key))
+            .copied()
     }
 
     /// Looks up an edge by its endpoints and type.
@@ -505,7 +559,11 @@ pub fn apply_op(
                 // so a rejected version cannot leave an empty-chain entity.
                 let mut chain = VersionChain::new(stride);
                 chain.insert(*vt_from, *vt_to, *commit_seq, *ingest_ts, props.clone())?;
-                inner.entity_lookup.insert((*kind, key.clone()), id);
+                inner
+                    .entity_lookup
+                    .entry(*kind)
+                    .or_default()
+                    .insert(key.clone(), id);
                 inner.entities.insert(
                     id,
                     EntityRecord {
@@ -566,8 +624,7 @@ pub fn apply_op(
                         chain,
                     },
                 );
-                inner.out_adj.entry((*src, *rel_type)).or_default().push(id);
-                inner.in_adj.entry((*dst, *rel_type)).or_default().push(id);
+                inner.add_relation_adjacency(*src, *dst, *rel_type, id);
             }
             inner.next_relation = inner.next_relation.max(id.0.saturating_add(1));
             inner.total_versions += 1;
@@ -635,17 +692,49 @@ fn push_change(inner: &mut GraphInner, mut ev: ChangeEvent, ring_cap: usize) {
     }
 }
 
-/// Every relation touching a vertex, in either direction.
-fn incident_relations(g: &GraphInner, node: u64) -> Vec<(u64, u32)> {
-    let mut out = Vec::new();
-    for (k, v) in g.out_adj.iter() {
-        if k.0 == node {
-            out.extend(v.iter().map(|r| (r.0, k.1)));
+/// Adds `rel_type` to a node→relation-type secondary index.
+///
+/// The per-node type list is kept sorted and duplicate-free; calling this for
+/// every relation of the same bucket (snapshot rebuild) therefore never grows
+/// duplicate entries.
+pub(crate) fn index_adj_type(index: &mut HashMap<u64, Vec<u32>>, node: u64, rel_type: u32) {
+    let types = index.entry(node).or_default();
+    if let Err(pos) = types.binary_search(&rel_type) {
+        types.insert(pos, rel_type);
+    }
+}
+
+/// Removes `rel_type` from a node→relation-type secondary index after its
+/// adjacency bucket became empty, dropping the node entry when no types remain.
+pub(crate) fn unindex_adj_type(index: &mut HashMap<u64, Vec<u32>>, node: u64, rel_type: u32) {
+    if let Some(types) = index.get_mut(&node) {
+        if let Ok(pos) = types.binary_search(&rel_type) {
+            types.remove(pos);
+        }
+        if types.is_empty() {
+            index.remove(&node);
         }
     }
-    for (k, v) in g.in_adj.iter() {
-        if k.0 == node {
-            out.extend(v.iter().map(|r| (r.0, k.1)));
+}
+
+/// Every relation touching a vertex, in either direction.
+///
+/// Walks only the node's indexed relation-type buckets. A self-loop stays
+/// listed twice (once per direction), matching the previous full-scan output.
+fn incident_relations(g: &GraphInner, node: u64) -> Vec<(u64, u32)> {
+    let mut out = Vec::new();
+    if let Some(types) = g.out_adj_by_node.get(&node) {
+        for rel_type in types {
+            if let Some(list) = g.out_adj.get(&(node, *rel_type)) {
+                out.extend(list.iter().map(|r| (r.0, *rel_type)));
+            }
+        }
+    }
+    if let Some(types) = g.in_adj_by_node.get(&node) {
+        for rel_type in types {
+            if let Some(list) = g.in_adj.get(&(node, *rel_type)) {
+                out.extend(list.iter().map(|r| (r.0, *rel_type)));
+            }
         }
     }
     out
@@ -862,9 +951,17 @@ impl CommitUndo {
                 None => {
                     g.entities.remove(&eid);
                     if let Some((kind, key)) = self.new_entities.get(id) {
-                        let lookup_key = (*kind, key.clone());
-                        if g.entity_lookup.get(&lookup_key) == Some(&eid) {
-                            g.entity_lookup.remove(&lookup_key);
+                        let remove = g
+                            .entity_lookup
+                            .get(kind)
+                            .is_some_and(|by_key| by_key.get(key) == Some(&eid));
+                        if remove {
+                            if let Some(by_key) = g.entity_lookup.get_mut(kind) {
+                                by_key.remove(key);
+                                if by_key.is_empty() {
+                                    g.entity_lookup.remove(kind);
+                                }
+                            }
                         }
                     }
                 }
@@ -883,26 +980,7 @@ impl CommitUndo {
                         if g.relation_lookup.get(&lookup_key) == Some(&rid) {
                             g.relation_lookup.remove(&lookup_key);
                         }
-                        let mut remove_out = None;
-                        if let Some(list) = g.out_adj.get_mut(&(*src, *rel_type)) {
-                            list.retain(|r| *r != rid);
-                            if list.is_empty() {
-                                remove_out = Some((*src, *rel_type));
-                            }
-                        }
-                        if let Some(key) = remove_out {
-                            g.out_adj.remove(&key);
-                        }
-                        let mut remove_in = None;
-                        if let Some(list) = g.in_adj.get_mut(&(*dst, *rel_type)) {
-                            list.retain(|r| *r != rid);
-                            if list.is_empty() {
-                                remove_in = Some((*dst, *rel_type));
-                            }
-                        }
-                        if let Some(key) = remove_in {
-                            g.in_adj.remove(&key);
-                        }
+                        g.remove_relation_adjacency(*src, *dst, *rel_type, rid);
                     }
                 }
             }
@@ -917,9 +995,8 @@ struct CommitPlan {
 
 fn entity_exists(g: &GraphInner, r: &EntityRef) -> bool {
     g.interner
-        .iter()
-        .find(|(_, name)| *name == r.kind.as_str())
-        .and_then(|(id, _)| g.find_entity(id, &r.key))
+        .id_of(&r.kind)
+        .and_then(|id| g.find_entity(id, &r.key))
         .is_some()
 }
 
@@ -1153,41 +1230,29 @@ impl GraphStore {
     /// Resolves an external identity to a dense id.
     pub fn entity_id(&self, r: &EntityRef) -> Option<EntityId> {
         let g = self.inner.read();
-        let kind = g
-            .interner
-            .iter()
-            .find(|(_, n)| *n == r.kind.as_str())
-            .map(|(i, _)| i);
-        match kind {
-            Some(k) => g.find_entity(k, &r.key),
-            None => None,
-        }
+        let kind = g.interner.id_of(&r.kind)?;
+        g.find_entity(kind, &r.key)
     }
 
     /// Resolves an edge identity to a dense id.
     pub fn relation_id(&self, src: EntityId, dst: EntityId, rel_type: &str) -> Option<RelationId> {
         let g = self.inner.read();
-        let t = g
-            .interner
-            .iter()
-            .find(|(_, n)| *n == rel_type)
-            .map(|(i, _)| i)?;
+        let t = g.interner.id_of(rel_type)?;
         g.find_relation(src.0, dst.0, t)
     }
 
     /// Resolves many external identities under one read lock.
     ///
     /// Ingest resolves thousands of endpoints per batch; taking the lock once
-    /// and building a name index turns that from O(n) lock acquisitions into
-    /// one.
+    /// turns that from O(n) lock acquisitions into one. Name lookup itself is
+    /// O(1) per reference through the interner's own name→id map.
     pub fn resolve_entities(&self, refs: &[EntityRef]) -> Vec<Option<EntityId>> {
         let g = self.inner.read();
-        let names: HashMap<&str, u32> = g.interner.iter().map(|(i, n)| (n, i)).collect();
         refs.iter()
             .map(|r| {
-                names
-                    .get(r.kind.as_str())
-                    .and_then(|k| g.find_entity(*k, &r.key))
+                g.interner
+                    .id_of(&r.kind)
+                    .and_then(|k| g.find_entity(k, &r.key))
             })
             .collect()
     }
@@ -1198,15 +1263,14 @@ impl GraphStore {
         refs: &[(EntityRef, EntityRef, String)],
     ) -> Vec<Option<RelationId>> {
         let g = self.inner.read();
-        let names: HashMap<&str, u32> = g.interner.iter().map(|(i, n)| (n, i)).collect();
         refs.iter()
             .map(|(src, dst, ty)| {
-                let sk = names.get(src.kind.as_str())?;
-                let sid = g.find_entity(*sk, &src.key)?;
-                let dk = names.get(dst.kind.as_str())?;
-                let did = g.find_entity(*dk, &dst.key)?;
-                let t = names.get(ty.as_str())?;
-                g.find_relation(sid.0, did.0, *t)
+                let sk = g.interner.id_of(&src.kind)?;
+                let sid = g.find_entity(sk, &src.key)?;
+                let dk = g.interner.id_of(&dst.kind)?;
+                let did = g.find_entity(dk, &dst.key)?;
+                let t = g.interner.id_of(ty)?;
+                g.find_relation(sid.0, did.0, t)
             })
             .collect()
     }
@@ -1256,6 +1320,11 @@ impl GraphStore {
     }
 
     /// Adjacency lookup, filtered by relation type when one is supplied.
+    ///
+    /// Visits only the buckets indexed for `id` (never all adjacency keys) and
+    /// returns deterministic `(relation_id, rel_type)` pairs, ordered by
+    /// relation id then relation type. `Direction::Both` emits a self-loop
+    /// twice, once for each direction, exactly as the previous full scan did.
     pub fn adjacency(
         &self,
         id: EntityId,
@@ -1264,47 +1333,38 @@ impl GraphStore {
     ) -> Vec<(RelationId, u32)> {
         let g = self.inner.read();
         let mut out = Vec::new();
-        for (k, v) in g.out_adj.iter() {
-            if k.0 != id.0 {
-                continue;
-            }
-            if let Some(types) = rel_types {
-                if !types.contains(&k.1) {
-                    continue;
+        if matches!(dir, Direction::Out | Direction::Both) {
+            if let Some(types) = g.out_adj_by_node.get(&id.0) {
+                for rel_type in types {
+                    if rel_types.is_some_and(|allowed| !allowed.contains(rel_type)) {
+                        continue;
+                    }
+                    if let Some(list) = g.out_adj.get(&(id.0, *rel_type)) {
+                        out.extend(list.iter().map(|r| (*r, *rel_type)));
+                    }
                 }
             }
-            if matches!(dir, Direction::Out | Direction::Both) {
-                out.extend(v.iter().map(|r| (*r, k.1)));
-            }
         }
-        for (k, v) in g.in_adj.iter() {
-            if k.0 != id.0 {
-                continue;
-            }
-            if let Some(types) = rel_types {
-                if !types.contains(&k.1) {
-                    continue;
+        if matches!(dir, Direction::In | Direction::Both) {
+            if let Some(types) = g.in_adj_by_node.get(&id.0) {
+                for rel_type in types {
+                    if rel_types.is_some_and(|allowed| !allowed.contains(rel_type)) {
+                        continue;
+                    }
+                    if let Some(list) = g.in_adj.get(&(id.0, *rel_type)) {
+                        out.extend(list.iter().map(|r| (*r, *rel_type)));
+                    }
                 }
             }
-            if matches!(dir, Direction::In | Direction::Both) {
-                out.extend(v.iter().map(|r| (*r, k.1)));
-            }
         }
+        out.sort_unstable_by_key(|(relation_id, rel_type)| (*relation_id, *rel_type));
         out
     }
 
     /// Interns relation type names into ids for adjacency filtering.
     pub fn rel_type_ids(&self, names: &[String]) -> Vec<u32> {
         let g = self.inner.read();
-        names
-            .iter()
-            .filter_map(|n| {
-                g.interner
-                    .iter()
-                    .find(|(_, s)| *s == n.as_str())
-                    .map(|(i, _)| i)
-            })
-            .collect()
+        names.iter().filter_map(|n| g.interner.id_of(n)).collect()
     }
 
     /// Current stats snapshot.
@@ -1810,6 +1870,8 @@ mod tests {
         assert!(inner.relation_lookup.is_empty());
         assert!(inner.out_adj.is_empty());
         assert!(inner.in_adj.is_empty());
+        assert!(inner.out_adj_by_node.is_empty());
+        assert!(inner.in_adj_by_node.is_empty());
 
         let unknown_endpoint = GraphOp::RelationVersion {
             id: 1,
@@ -1827,6 +1889,399 @@ mod tests {
         assert!(inner.relation_lookup.is_empty());
         assert!(inner.out_adj.is_empty());
         assert!(inner.in_adj.is_empty());
+        assert!(inner.out_adj_by_node.is_empty());
+        assert!(inner.in_adj_by_node.is_empty());
+    }
+
+    /// Reconstructs the adjacency a full scan of `out_adj`/`in_adj` would yield.
+    fn scan_adjacency(
+        g: &GraphInner,
+        node: u64,
+        dir: Direction,
+        rel_types: Option<&[u32]>,
+    ) -> Vec<(u64, u32)> {
+        let mut out = Vec::new();
+        if matches!(dir, Direction::Out | Direction::Both) {
+            for (k, v) in g.out_adj.iter() {
+                if k.0 == node && rel_types.is_none_or(|t| t.contains(&k.1)) {
+                    out.extend(v.iter().map(|r| (r.0, k.1)));
+                }
+            }
+        }
+        if matches!(dir, Direction::In | Direction::Both) {
+            for (k, v) in g.in_adj.iter() {
+                if k.0 == node && rel_types.is_none_or(|t| t.contains(&k.1)) {
+                    out.extend(v.iter().map(|r| (r.0, k.1)));
+                }
+            }
+        }
+        out.sort_unstable_by_key(|(relation_id, rel_type)| (*relation_id, *rel_type));
+        out
+    }
+
+    /// Asserts the node→type index is exactly the non-empty bucket set of
+    /// `out_adj`/`in_adj`, with sorted unique per-node type lists.
+    fn assert_adjacency_index_consistent(g: &GraphInner) {
+        fn derive(adj: &HashMap<(u64, u32), Vec<RelationId>>) -> HashMap<u64, Vec<u32>> {
+            let mut index: HashMap<u64, Vec<u32>> = HashMap::new();
+            for ((node, rel_type), list) in adj {
+                if !list.is_empty() {
+                    index.entry(*node).or_default().push(*rel_type);
+                }
+            }
+            for types in index.values_mut() {
+                types.sort_unstable();
+                types.dedup();
+            }
+            index
+        }
+        assert_eq!(
+            g.out_adj_by_node,
+            derive(&g.out_adj),
+            "out_adj_by_node drifted from out_adj"
+        );
+        assert_eq!(
+            g.in_adj_by_node,
+            derive(&g.in_adj),
+            "in_adj_by_node drifted from in_adj"
+        );
+        for (node, types) in g.out_adj_by_node.iter().chain(g.in_adj_by_node.iter()) {
+            assert!(
+                types.windows(2).all(|w| w[0] < w[1]),
+                "index types for node {node} must be sorted and unique: {types:?}"
+            );
+        }
+    }
+
+    fn adjacency_test_entity(key: &str, vt: Tick) -> EntityEvent {
+        EntityEvent {
+            entity: EntityRef::new("pod", key),
+            vt_from: vt,
+            vt_to: None,
+            props: Some(Props::new()),
+            ingest_ts: vt,
+        }
+    }
+
+    fn adjacency_test_relation(src: &str, dst: &str, ty: &str, vt: Tick) -> RelationEvent {
+        RelationEvent {
+            src: EntityRef::new("pod", src),
+            dst: EntityRef::new("pod", dst),
+            rel_type: ty.to_string(),
+            vt_from: vt,
+            vt_to: None,
+            props: Some(Props::new()),
+            ingest_ts: vt,
+            auto_create_entities: true,
+        }
+    }
+
+    #[test]
+    fn adjacency_index_matches_full_scan_for_all_directions_and_filters() {
+        let store = GraphStore::new(4, 16);
+        store
+            .commit(
+                &[
+                    adjacency_test_entity("a", 100),
+                    adjacency_test_entity("b", 100),
+                    adjacency_test_entity("c", 100),
+                ],
+                &[
+                    adjacency_test_relation("a", "b", "calls", 100),
+                    adjacency_test_relation("a", "c", "replies", 100),
+                    adjacency_test_relation("c", "a", "calls", 100),
+                    adjacency_test_relation("a", "a", "calls", 100),
+                    adjacency_test_relation("a", "b", "replies", 100),
+                    adjacency_test_relation("a", "b", "owns", 100),
+                ],
+            )
+            .unwrap();
+        let a = store.entity_id(&EntityRef::new("pod", "a")).unwrap();
+        let b = store.entity_id(&EntityRef::new("pod", "b")).unwrap();
+        let c = store.entity_id(&EntityRef::new("pod", "c")).unwrap();
+        let calls = store.rel_type_ids(&["calls".to_string()]);
+        let replies = store.rel_type_ids(&["replies".to_string()]);
+        let owns = store.rel_type_ids(&["owns".to_string()]);
+        assert_eq!((calls.len(), replies.len(), owns.len()), (1, 1, 1));
+
+        let filters: Vec<Option<Vec<u32>>> = vec![
+            None,
+            Some(calls.clone()),
+            Some(replies.clone()),
+            Some(vec![calls[0], owns[0]]),
+            Some(vec![999_999]),
+            Some(Vec::new()),
+        ];
+        for node in [a.0, b.0, c.0, 99] {
+            for dir in [Direction::Out, Direction::In, Direction::Both] {
+                for filter in &filters {
+                    let want = store.read(|g| scan_adjacency(g, node, dir, filter.as_deref()));
+                    let got = store.adjacency(EntityId(node), dir, filter.as_deref());
+                    let want: Vec<(RelationId, u32)> = want
+                        .into_iter()
+                        .map(|(relation_id, rel_type)| (RelationId(relation_id), rel_type))
+                        .collect();
+                    assert_eq!(got, want, "node={node} dir={dir:?} filter={filter:?}");
+                    assert!(
+                        got.windows(2).all(|w| w[0] <= w[1]),
+                        "adjacency must be deterministic and sorted: {got:?}"
+                    );
+                }
+            }
+        }
+        store.read(assert_adjacency_index_consistent);
+
+        // A self-loop is one entry per direction and two entries for Both.
+        let loop_id = store.relation_id(a, a, "calls").unwrap();
+        let ab_calls = store.relation_id(a, b, "calls").unwrap();
+        let out_calls = store.adjacency(a, Direction::Out, Some(&calls));
+        let in_calls = store.adjacency(a, Direction::In, Some(&calls));
+        let both_calls = store.adjacency(a, Direction::Both, Some(&calls));
+        assert_eq!(out_calls.iter().filter(|(r, _)| *r == loop_id).count(), 1);
+        assert_eq!(in_calls.iter().filter(|(r, _)| *r == loop_id).count(), 1);
+        assert_eq!(both_calls.iter().filter(|(r, _)| *r == loop_id).count(), 2);
+        assert_eq!(out_calls, vec![(ab_calls, calls[0]), (loop_id, calls[0])]);
+        assert_eq!(store.adjacency(b, Direction::Out, Some(&calls)), Vec::new());
+        assert!(store
+            .adjacency(a, Direction::Both, Some(&[999_999]))
+            .is_empty());
+        assert!(store.adjacency(a, Direction::Both, Some(&[])).is_empty());
+    }
+
+    #[test]
+    fn commit_rollback_removes_new_relations_from_adjacency_and_index() {
+        struct FailingLog;
+        impl CommitLog for FailingLog {
+            fn append(&self, _ops: &[GraphOp]) -> NcResult<()> {
+                Err(NcError::Unavailable("injected append failure".into()))
+            }
+        }
+
+        let store = GraphStore::new(4, 16);
+        store
+            .commit(
+                &[
+                    adjacency_test_entity("a", 100),
+                    adjacency_test_entity("b", 100),
+                    adjacency_test_entity("c", 100),
+                ],
+                &[adjacency_test_relation("a", "b", "calls", 100)],
+            )
+            .unwrap();
+        let a = store.entity_id(&EntityRef::new("pod", "a")).unwrap();
+        let b = store.entity_id(&EntityRef::new("pod", "b")).unwrap();
+        let c = store.entity_id(&EntityRef::new("pod", "c")).unwrap();
+        let calls = store.rel_type_ids(&["calls".to_string()])[0];
+        let ab = store.relation_id(a, b, "calls").unwrap();
+
+        store.attach_log(std::sync::Arc::new(FailingLog));
+        let failed = store.commit(
+            &[],
+            &[
+                // Existing relation version: rollback must keep its adjacency.
+                adjacency_test_relation("a", "b", "calls", 150),
+                // New relation that shares `out_adj[(a, calls)]` with `ab`.
+                adjacency_test_relation("a", "c", "calls", 150),
+                // New relation whose outgoing bucket is later shared with the
+                // next new relation.
+                adjacency_test_relation("c", "b", "calls", 150),
+                adjacency_test_relation("c", "b", "replies", 150),
+            ],
+        );
+        assert!(failed.is_err(), "failing append must abort the commit");
+
+        store.read(|g| {
+            assert_adjacency_index_consistent(g);
+            assert_eq!(
+                g.relations.len(),
+                1,
+                "only the pre-existing relation remains"
+            );
+            assert!(g.relations.contains_key(&ab));
+            assert_eq!(g.out_adj_by_node.get(&a.0), Some(&vec![calls]));
+            assert_eq!(g.in_adj_by_node.get(&b.0), Some(&vec![calls]));
+            assert_eq!(g.out_adj_by_node.get(&c.0), None);
+            assert_eq!(g.in_adj_by_node.get(&c.0), None);
+        });
+        assert_eq!(store.stats().adjacency_entries, 1);
+        assert_eq!(store.adjacency(a, Direction::Out, None), vec![(ab, calls)]);
+        assert!(store.adjacency(c, Direction::Both, None).is_empty());
+
+        // Retrying after rollback must not duplicate bucket entries or types.
+        store.detach_log();
+        store
+            .commit(
+                &[],
+                &[
+                    adjacency_test_relation("a", "c", "calls", 160),
+                    adjacency_test_relation("c", "b", "calls", 160),
+                    adjacency_test_relation("c", "b", "replies", 160),
+                ],
+            )
+            .unwrap();
+        store.read(assert_adjacency_index_consistent);
+        assert_eq!(store.stats().adjacency_entries, 4);
+        let ac = store.relation_id(a, c, "calls").unwrap();
+        let cb_calls = store.relation_id(c, b, "calls").unwrap();
+        let cb_replies = store.relation_id(c, b, "replies").unwrap();
+        assert_eq!(
+            store.adjacency(a, Direction::Out, None),
+            vec![(ab, calls), (ac, calls)]
+        );
+        assert_eq!(
+            store.adjacency(c, Direction::Out, None),
+            vec![(cb_calls, calls), (cb_replies, calls + 1)]
+        );
+
+        // Deleting c cascades through incident_relations (which now reads the
+        // secondary index); adjacency stays historical and the index intact.
+        let mut gone = adjacency_test_entity("c", 200);
+        gone.props = None;
+        store.commit(&[gone], &[]).unwrap();
+        store.read(|g| {
+            assert_adjacency_index_consistent(g);
+            assert!(g
+                .relations
+                .get(&ac)
+                .and_then(|r| r.chain.as_of(250, None))
+                .is_none());
+            assert!(g
+                .relations
+                .get(&cb_calls)
+                .and_then(|r| r.chain.as_of(250, None))
+                .is_none());
+            assert!(g
+                .relations
+                .get(&cb_replies)
+                .and_then(|r| r.chain.as_of(250, None))
+                .is_none());
+            assert!(g
+                .relations
+                .get(&ab)
+                .and_then(|r| r.chain.as_of(250, None))
+                .is_some());
+        });
+        assert_eq!(store.stats().adjacency_entries, 4);
+        assert_eq!(store.adjacency(c, Direction::Out, None).len(), 2);
+
+        // Recreate c and add a brand-new relation: new buckets and types must
+        // appear in the index without losing the historical ones.
+        store
+            .commit(
+                &[adjacency_test_entity("c", 300)],
+                &[adjacency_test_relation("c", "a", "owns", 300)],
+            )
+            .unwrap();
+        store.read(assert_adjacency_index_consistent);
+        let owns = store.rel_type_ids(&["owns".to_string()])[0];
+        let ca = store.relation_id(c, a, "owns").unwrap();
+        assert_eq!(
+            store.adjacency(c, Direction::Out, None),
+            vec![(cb_calls, calls), (cb_replies, calls + 1), (ca, owns)]
+        );
+        assert_eq!(
+            store.adjacency(c, Direction::Out, Some(&[owns])),
+            vec![(ca, owns)]
+        );
+        assert_eq!(
+            store.adjacency(a, Direction::In, Some(&[owns])),
+            vec![(ca, owns)]
+        );
+        assert_eq!(store.stats().adjacency_entries, 5);
+    }
+
+    #[test]
+    fn identity_lookups_use_interner_map_and_ignore_unknown_names() {
+        let store = GraphStore::new(4, 16);
+        store
+            .commit(
+                &[
+                    adjacency_test_entity("a", 100),
+                    adjacency_test_entity("b", 100),
+                ],
+                &[
+                    adjacency_test_relation("a", "b", "calls", 100),
+                    adjacency_test_relation("b", "a", "replies", 100),
+                ],
+            )
+            .unwrap();
+        let a = store.entity_id(&EntityRef::new("pod", "a")).unwrap();
+        let b = store.entity_id(&EntityRef::new("pod", "b")).unwrap();
+        let ab = store.relation_id(a, b, "calls").unwrap();
+        let ba = store.relation_id(b, a, "replies").unwrap();
+        let symbols = store.stats().interned_symbols;
+
+        assert_eq!(store.entity_id(&EntityRef::new("pod", "a")), Some(a));
+        assert_eq!(store.entity_id(&EntityRef::new("service", "a")), None);
+        assert_eq!(store.entity_id(&EntityRef::new("pod", "zzz")), None);
+        assert_eq!(store.relation_id(a, b, "calls"), Some(ab));
+        assert_eq!(store.relation_id(a, b, "unknown-type"), None);
+        assert_eq!(store.relation_id(a, a, "calls"), None);
+
+        let calls = store.rel_type_ids(&["calls".to_string()])[0];
+        let replies = store.rel_type_ids(&["replies".to_string()])[0];
+        assert_eq!(
+            store.rel_type_ids(&[
+                "replies".to_string(),
+                "nope".to_string(),
+                "calls".to_string(),
+                "replies".to_string(),
+            ]),
+            vec![replies, calls, replies]
+        );
+
+        let refs = [
+            EntityRef::new("pod", "a"),
+            EntityRef::new("nope", "a"),
+            EntityRef::new("pod", "zzz"),
+            EntityRef::new("pod", "b"),
+        ];
+        assert_eq!(
+            store.resolve_entities(&refs),
+            vec![Some(a), None, None, Some(b)]
+        );
+        let rrefs = [
+            (
+                EntityRef::new("pod", "a"),
+                EntityRef::new("pod", "b"),
+                "calls".to_string(),
+            ),
+            (
+                EntityRef::new("pod", "a"),
+                EntityRef::new("pod", "b"),
+                "nope".to_string(),
+            ),
+            (
+                EntityRef::new("nope", "a"),
+                EntityRef::new("pod", "b"),
+                "calls".to_string(),
+            ),
+            (
+                EntityRef::new("pod", "b"),
+                EntityRef::new("pod", "a"),
+                "replies".to_string(),
+            ),
+        ];
+        assert_eq!(
+            store.resolve_relations(&rrefs),
+            vec![Some(ab), None, None, Some(ba)]
+        );
+        assert_eq!(
+            store.stats().interned_symbols,
+            symbols,
+            "unknown-name lookups must not intern symbols"
+        );
+
+        // A symbol interned by a later commit is immediately visible to the
+        // name→id map used by every lookup above.
+        store
+            .commit(&[], &[adjacency_test_relation("a", "b", "owns", 200)])
+            .unwrap();
+        assert!(
+            store.relation_id(a, b, "owns").is_some(),
+            "newly interned type must resolve without a rescan"
+        );
+        assert_eq!(store.rel_type_ids(&["owns".to_string()]).len(), 1);
     }
 
     fn entity_event(key: &str, vt: Tick) -> EntityEvent {

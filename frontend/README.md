@@ -341,7 +341,7 @@ real stack. Specs:
   clipboard copy; direct backend assertions that malformed JSON / wrong shape / missing content type
   / missing query / bad path / wrong method / window validation all share one JSON error envelope.
 
-Latest run: **47/47 tests passed** (31.3 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
+Latest run: **47/47 tests passed** (30.6 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
 
 ### Screenshots
 
@@ -397,6 +397,11 @@ frontend/
   rows by id for stable rendering and follows the backend's deterministic pager (nodes then edges);
   changing a form value intentionally resets to page 0. PATH is one deterministic route and has no
   pager.
+* No automated page-load performance gate exists in the frontend workspace yet (CI wiring is NC-019). The NC-015/NC-016
+  full-fixture scale check ([docs/performance.md](../docs/performance.md)) reports the metric
+  overlay page at 0.39 s after NC-016 (was 9.3 s); traverse/path pages are ~0.72 s because the BFF
+  resolves a full snapshot for labels, and `/metrics` picker is 1.76 s / 54 MB. All key pages
+  return HTTP 200 without timeout.
 * Relation id lookup does not exist in the API; `/metrics` gets relation context from query
   parameters when navigated from the graph, otherwise it shows `Relation #id` and offers a picker.
 * Metric names are discovered from AS OF `metrics=true` keys or the `names` query parameter; there is

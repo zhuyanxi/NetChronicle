@@ -22,7 +22,7 @@
 //! is a k-way merge of already-sorted runs, and duplicates (a backfilled point
 //! that later reached a segment) are resolved by preferring the newest source.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -217,12 +217,121 @@ struct MetricInner {
     interner: Interner,
     lookup: HashMap<(Owner, u32), u64>,
     series: HashMap<u64, SeriesMeta>,
+    /// Reverse index: owner -> every series attached to it.
+    ///
+    /// Kept exactly in sync with `series` (including restores) so
+    /// `series_of` is O(series of owner) instead of O(all series). Series are
+    /// never deleted, so entries only ever get appended (or rebuilt).
+    by_owner: HashMap<Owner, Vec<u64>>,
     buffers: HashMap<u64, Vec<Point>>,
     segments: HashMap<u64, SegmentMeta>,
     next_series: u64,
     series_ceiling: u64,
     total_points: u64,
     next_segment: u64,
+}
+
+/// Maximum number of decoded segments kept in [`DecodedCache`].
+///
+/// The full benchmark fixture has 10 segments / 90k points, so the default
+/// budget holds a complete window set while bounding retained memory.
+const DECODED_CACHE_MAX_SEGMENTS: usize = 32;
+
+/// Maximum total number of decoded points kept in [`DecodedCache`].
+///
+/// Decoded `Point`s are 16 bytes, so the point vectors are capped at about
+/// 16 MiB (plus per-series map/vector overhead). A single segment larger than
+/// this budget is served from a one-off decode and not retained.
+const DECODED_CACHE_MAX_POINTS: usize = 1_000_000;
+
+/// Bounded cache of fully decoded segment bodies, keyed by segment id.
+///
+/// A segment is one zstd frame: `segment::read_series` used to read and
+/// decompress the whole frame once per requested series. Decoding all blocks
+/// once (`segment::read_all`) and sharing the resulting map amortises that
+/// work across every series and every query until the segment is evicted.
+///
+/// Eviction is FIFO by insertion order and bounded both by segment count and
+/// by retained point count. Entries are only valid while their segment is
+/// registered: every path that adds, removes or replaces a segment drops the
+/// affected entry (or all entries on catalog restore) while holding the
+/// `MetricInner` write lock. The lock order is always `inner` -> `decoded`.
+#[derive(Default)]
+struct DecodedCache {
+    entries: HashMap<u64, Arc<HashMap<u64, Vec<Point>>>>,
+    order: VecDeque<u64>,
+    points: usize,
+}
+
+impl DecodedCache {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&self, id: u64) -> Option<Arc<HashMap<u64, Vec<Point>>>> {
+        self.entries.get(&id).cloned()
+    }
+
+    fn point_count(map: &HashMap<u64, Vec<Point>>) -> usize {
+        map.values().map(Vec::len).sum()
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(old) = self.entries.remove(&id) {
+            self.points -= Self::point_count(&old);
+            self.order.retain(|queued| *queued != id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.points = 0;
+    }
+
+    fn insert(
+        &mut self,
+        id: u64,
+        decoded: Arc<HashMap<u64, Vec<Point>>>,
+    ) -> Arc<HashMap<u64, Vec<Point>>> {
+        self.insert_with_limits(
+            id,
+            decoded,
+            DECODED_CACHE_MAX_SEGMENTS,
+            DECODED_CACHE_MAX_POINTS,
+        )
+    }
+
+    /// Inserts `decoded` under `id`, evicting oldest entries to stay within the
+    /// budgets. A map that alone exceeds `max_points` (or a zero segment
+    /// budget) is returned to the caller but not retained.
+    fn insert_with_limits(
+        &mut self,
+        id: u64,
+        decoded: Arc<HashMap<u64, Vec<Point>>>,
+        max_segments: usize,
+        max_points: usize,
+    ) -> Arc<HashMap<u64, Vec<Point>>> {
+        let count = Self::point_count(&decoded);
+        self.remove(id);
+        if max_segments == 0 || count > max_points {
+            return decoded;
+        }
+        self.entries.insert(id, Arc::clone(&decoded));
+        self.order.push_back(id);
+        self.points += count;
+        while self.entries.len() > max_segments || self.points > max_points {
+            // With `max_segments >= 1` and `count <= max_points`, the entry
+            // just inserted can never be the one selected here.
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.points -= Self::point_count(&old);
+            }
+        }
+        decoded
+    }
 }
 
 /// A buffer snapshot prepared for a flush.
@@ -302,10 +411,31 @@ fn alloc_series_id(g: &mut MetricInner, authority: Option<&Arc<dyn IdHighWater>>
     Ok(id)
 }
 
+/// Rebuilds the owner -> series index from the series catalog.
+///
+/// Used by catalog restore, which may merge restored rows with series already
+/// in memory. Rebuilding (rather than appending) guarantees every series is
+/// indexed exactly once and that the index mirrors `series` exactly.
+fn rebuild_owner_index(g: &mut MetricInner) {
+    let mut by_owner: HashMap<Owner, Vec<u64>> = HashMap::new();
+    for meta in g.series.values() {
+        by_owner.entry(meta.key.owner).or_default().push(meta.id);
+    }
+    for ids in by_owner.values_mut() {
+        ids.sort_unstable();
+    }
+    g.by_owner = by_owner;
+}
+
 /// Columnar metric store.
 pub struct MetricStore {
     dir: PathBuf,
     inner: RwLock<MetricInner>,
+    /// Decoded segment bodies, shared by every `range` call.
+    ///
+    /// Lock order is always `inner` -> `decoded`; see [`MetricStore::range`]
+    /// and [`MetricStore::decoded_segment`].
+    decoded: RwLock<DecodedCache>,
     high_water: Option<Arc<dyn IdHighWater>>,
     compress: bool,
     /// Serialises flush/GC operations, including direct `MetricStore::flush`
@@ -322,6 +452,7 @@ impl std::fmt::Debug for MetricStore {
             .field("segments", &g.segments.len())
             .field("buffered_series", &g.buffers.len())
             .field("total_points", &g.total_points)
+            .field("decoded_segments", &self.decoded.read().len())
             .finish()
     }
 }
@@ -339,6 +470,7 @@ impl MetricStore {
                 interner: Interner::new(),
                 lookup: HashMap::new(),
                 series: HashMap::new(),
+                by_owner: HashMap::new(),
                 buffers: HashMap::new(),
                 segments: HashMap::new(),
                 next_series: 1,
@@ -346,6 +478,7 @@ impl MetricStore {
                 total_points: 0,
                 next_segment: 1,
             }),
+            decoded: RwLock::new(DecodedCache::default()),
             high_water,
             compress,
             flush_lock: Mutex::new(()),
@@ -372,11 +505,7 @@ impl MetricStore {
     /// Looks up an existing series without creating one.
     pub fn find_series(&self, owner: Owner, metric: &str) -> Option<u64> {
         let g = self.inner.read();
-        let mid = g
-            .interner
-            .iter()
-            .find(|(_, n)| *n == metric)
-            .map(|(i, _)| i)?;
+        let mid = g.interner.id_of(metric)?;
         g.lookup.get(&(owner, mid)).copied()
     }
 
@@ -403,6 +532,7 @@ impl MetricStore {
                 blocks: Vec::new(),
             },
         );
+        g.by_owner.entry(owner).or_default().push(id);
         Ok(id)
     }
 
@@ -414,16 +544,22 @@ impl MetricStore {
     /// All series attached to an owner.
     pub fn series_of(&self, owner: Owner) -> Vec<(String, u64)> {
         let g = self.inner.read();
-        g.series
-            .values()
-            .filter(|m| m.key.owner == owner)
-            .map(|m| {
-                (
-                    g.interner.resolve(m.key.metric.0).unwrap_or("").to_string(),
-                    m.id,
-                )
-            })
-            .collect()
+        let Some(ids) = g.by_owner.get(&owner) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(meta) = g.series.get(id) {
+                out.push((
+                    g.interner
+                        .resolve(meta.key.metric.0)
+                        .unwrap_or("")
+                        .to_string(),
+                    *id,
+                ));
+            }
+        }
+        out
     }
 
     /// Appends samples. Unknown owners are accepted; the graph layer decides
@@ -456,6 +592,7 @@ impl MetricStore {
                             blocks: Vec::new(),
                         },
                     );
+                    g.by_owner.entry(s.owner).or_default().push(id);
                     result.series_created += 1;
                     id
                 }
@@ -628,6 +765,9 @@ impl MetricStore {
         }
         g.segments.insert(meta.id, meta.clone());
         g.next_segment = g.next_segment.max(meta.id.saturating_add(1));
+        // Segment ids are not reused, but drop any decoded copy in case a
+        // previous attempt ever cached this id; the new file must be decoded.
+        self.decoded.write().remove(meta.id);
         Ok(())
     }
 
@@ -737,6 +877,7 @@ impl MetricStore {
             }
             g.next_series = g.next_series.max(sid.saturating_add(1));
         }
+        self.decoded.write().remove(meta.id);
         g.segments.insert(meta.id, meta);
         Ok(())
     }
@@ -835,6 +976,9 @@ impl MetricStore {
         }
 
         let mut g = self.inner.write();
+        // A restore can bring in new segment files or replace catalog rows;
+        // no decoded body from before the restore may be served afterwards.
+        self.decoded.write().clear();
         g.interner = interner;
         for (id, (owner, metric)) in series_rows {
             g.lookup.insert((owner, metric), id);
@@ -856,6 +1000,7 @@ impl MetricStore {
         // mark, even when its series row never reached SQLite.
         g.next_series = g.next_series.max(series_high_water).max(1);
         g.series_ceiling = g.series_ceiling.max(series_high_water);
+        rebuild_owner_index(&mut g);
         for (meta, info) in segments {
             g.next_segment = g.next_segment.max(meta.id.saturating_add(1));
             for block in &info.series {
@@ -902,29 +1047,32 @@ impl MetricStore {
         // Hold the read lock across segment file reads. GC must acquire the
         // write lock before unlinking a segment and removing its blocks, so a
         // reader can never observe a block whose file was unlinked underneath
-        // it; it either sees the file or no block at all.
+        // it; it either sees the file or no block at all. The decoded cache is
+        // only read/invalidated while this lock is held (order: inner ->
+        // decoded), so a cached body can never outlive its segment.
         let g = self.inner.read();
-        let meta = match g.series.get(&series) {
-            Some(m) => m.clone(),
-            None => return Ok(Vec::new()),
+        let Some(meta) = g.series.get(&series) else {
+            return Ok(Vec::new());
         };
-        let buffered = g.buffers.get(&series).cloned().unwrap_or_default();
-        let segs: Vec<SegmentMeta> = meta
+        let buffered: &[Point] = g.buffers.get(&series).map(Vec::as_slice).unwrap_or(&[]);
+        let segs: Vec<&SegmentMeta> = meta
             .blocks
             .iter()
             .filter(|b| b.start < to && b.end >= from)
-            .filter_map(|b| g.segments.get(&b.segment).cloned())
+            .filter_map(|b| g.segments.get(&b.segment))
             .collect();
 
         // (ts, value, priority). Higher priority wins a duplicate timestamp.
         let mut merged: Vec<(Tick, f64, u32)> = Vec::new();
-        for seg in &segs {
-            if let Some(points) = segment::read_series(seg, series)? {
-                let prio = (seg.id.min(u32::MAX as u64)) as u32;
-                for p in points {
-                    if p.ts >= from && p.ts < to {
-                        merged.push((p.ts, p.value, prio));
-                    }
+        for seg in segs {
+            let decoded = self.decoded_segment(seg)?;
+            let Some(points) = decoded.get(&series) else {
+                continue;
+            };
+            let prio = (seg.id.min(u32::MAX as u64)) as u32;
+            for p in points {
+                if p.ts >= from && p.ts < to {
+                    merged.push((p.ts, p.value, prio));
                 }
             }
         }
@@ -942,6 +1090,31 @@ impl MetricStore {
             }
         }
         Ok(out)
+    }
+
+    /// Returns the decoded body of `seg`, cached by segment id.
+    ///
+    /// Callers must hold `self.inner` (read is enough) for the whole call.
+    /// That is what keeps `gc`, `commit_flush`, `register_segment` and
+    /// `restore_validated` — which take the `inner` write lock before touching
+    /// the cache — from invalidating an entry between lookup and decode.
+    /// Lock order is always `inner` -> `decoded`; no code takes `inner` while
+    /// holding `decoded`, so the two locks cannot deadlock.
+    fn decoded_segment(&self, seg: &SegmentMeta) -> NcResult<Arc<HashMap<u64, Vec<Point>>>> {
+        let cached = self.decoded.read().get(seg.id);
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        // Decode outside the cache lock. A concurrent reader may decode the
+        // same segment too; the redundant map is simply replaced on insert.
+        // Read/decode errors are never cached: the next call retries the file
+        // and reports the error again.
+        let decoded = Arc::new(segment::read_all(seg)?);
+        let mut cache = self.decoded.write();
+        if let Some(hit) = cache.get(seg.id) {
+            return Ok(hit);
+        }
+        Ok(cache.insert(seg.id, decoded))
     }
 
     /// Aggregate over a window.
@@ -1030,6 +1203,10 @@ impl MetricStore {
                 for m in g.series.values_mut() {
                     m.blocks.retain(|b| b.segment != meta.id);
                 }
+                // Drop the decoded body together with the segment while the
+                // write lock still excludes readers, so post-GC reads never
+                // observe data from the removed file.
+                self.decoded.write().remove(meta.id);
             }
             #[cfg(feature = "test-failpoints")]
             crate::failpoints::hit(crate::failpoints::names::METRICS_GC_REMOVE_AFTER)
@@ -1063,6 +1240,58 @@ mod tests {
             ts,
             value: v,
         }
+    }
+
+    fn point_list(points: &[(Tick, f64)]) -> Vec<Point> {
+        points
+            .iter()
+            .map(|(ts, value)| Point {
+                ts: *ts,
+                value: *value,
+            })
+            .collect()
+    }
+
+    /// The pre-cache read path (`segment::read_series` per series), kept in
+    /// tests as the reference the cached path must match exactly.
+    fn uncached_range(s: &MetricStore, series: u64, from: Tick, to: Tick) -> NcResult<Vec<Point>> {
+        let g = s.inner.read();
+        let meta = match g.series.get(&series) {
+            Some(m) => m.clone(),
+            None => return Ok(Vec::new()),
+        };
+        let buffered = g.buffers.get(&series).cloned().unwrap_or_default();
+        let segs: Vec<SegmentMeta> = meta
+            .blocks
+            .iter()
+            .filter(|b| b.start < to && b.end >= from)
+            .filter_map(|b| g.segments.get(&b.segment).cloned())
+            .collect();
+        let mut merged: Vec<(Tick, f64, u32)> = Vec::new();
+        for seg in &segs {
+            if let Some(points) = segment::read_series(seg, series)? {
+                let prio = (seg.id.min(u32::MAX as u64)) as u32;
+                for p in points {
+                    if p.ts >= from && p.ts < to {
+                        merged.push((p.ts, p.value, prio));
+                    }
+                }
+            }
+        }
+        for p in buffered {
+            if p.ts >= from && p.ts < to {
+                merged.push((p.ts, p.value, u32::MAX));
+            }
+        }
+        merged.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+        let mut out: Vec<Point> = Vec::with_capacity(merged.len());
+        for (ts, value, _) in merged {
+            match out.last_mut() {
+                Some(last) if last.ts == ts => *last = Point { ts, value },
+                _ => out.push(Point { ts, value }),
+            }
+        }
+        Ok(out)
     }
 
     #[test]
@@ -1256,5 +1485,373 @@ mod tests {
         assert_eq!(store.segments().len(), 1);
         assert_eq!(store.series_count(), 1);
         assert_eq!(store.range(7, 0, 1_000).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn owner_index_tracks_series_creation() {
+        let (_d, s) = store();
+        let rel = Owner::Relation(RelationId(10));
+        let ent = Owner::Entity(EntityId(20));
+        s.ingest(&[
+            sample(rel, "rps", 100, 1.0),
+            sample(rel, "latency", 100, 2.0),
+            sample(ent, "rps", 100, 3.0),
+        ])
+        .unwrap();
+        let extra = s.series_id(rel, "error_count").unwrap();
+
+        let mut rows = s.series_of(rel);
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            rows.iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["error_count", "latency", "rps"]
+        );
+        assert!(rows.iter().any(|(_, id)| *id == extra));
+        let ids: std::collections::HashSet<u64> = rows.iter().map(|(_, id)| *id).collect();
+        assert_eq!(ids.len(), 3, "owner index must not contain duplicates");
+        let ent_rows = s.series_of(ent);
+        assert_eq!(ent_rows.len(), 1);
+        assert_eq!(ent_rows[0].0, "rps");
+        assert!(s.series_of(Owner::Entity(EntityId(999))).is_empty());
+        // The index must not change what a series id lookup returns.
+        for (name, id) in &rows {
+            assert_eq!(s.find_series(rel, name), Some(*id));
+        }
+
+        // `find_series` must not intern unknown names (the old scan did not).
+        let before = s.symbols();
+        assert_eq!(s.find_series(rel, "never_interned"), None);
+        assert_eq!(s.symbols(), before);
+    }
+
+    #[test]
+    fn owner_index_rebuilt_from_restored_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let metrics_dir = dir.path().join("metrics");
+        let a = Owner::Relation(RelationId(31));
+        let b = Owner::Entity(EntityId(32));
+        let writer = MetricStore::new(&metrics_dir, None, false);
+        writer
+            .ingest(&[
+                sample(a, "rps", 100, 1.0),
+                sample(a, "latency", 100, 2.0),
+                sample(a, "rps", 200, 3.0),
+                sample(b, "rps", 100, 4.0),
+            ])
+            .unwrap();
+        let meta = writer.flush().unwrap().expect("segment");
+        let symbols = writer.symbols();
+        let series = writer.series_catalog();
+
+        let restored = MetricStore::new(&metrics_dir, None, false);
+        restored
+            .restore_catalog(symbols.clone(), series.clone(), vec![meta.clone()], 0)
+            .unwrap();
+        assert_eq!(restored.series_of(a).len(), 2);
+        assert_eq!(restored.series_of(b).len(), 1);
+        let unique: std::collections::HashSet<u64> =
+            restored.series_of(a).iter().map(|(_, id)| *id).collect();
+        assert_eq!(unique.len(), 2);
+        let sid_a = restored.find_series(a, "rps").unwrap();
+        assert_eq!(restored.range(sid_a, 0, 1_000).unwrap().len(), 2);
+        assert_eq!(
+            restored
+                .range(restored.find_series(b, "rps").unwrap(), 0, 1_000)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Restoring the same catalog again must rebuild the index without
+        // duplicating owner rows, and must drop any warm decoded cache.
+        assert_eq!(restored.decoded.read().len(), 1);
+        restored
+            .restore_catalog(symbols.clone(), series.clone(), vec![meta.clone()], 0)
+            .unwrap();
+        assert_eq!(
+            restored.decoded.read().len(),
+            0,
+            "restore must clear decoded cache"
+        );
+        assert_eq!(restored.series_of(a).len(), 2);
+        assert_eq!(restored.series_of(b).len(), 1);
+        let unique: std::collections::HashSet<u64> =
+            restored.series_of(a).iter().map(|(_, id)| *id).collect();
+        assert_eq!(unique.len(), 2);
+        assert_eq!(restored.range(sid_a, 0, 1_000).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn decoded_cache_matches_uncached_merge_semantics() {
+        let (_d, s) = store();
+        let o = Owner::Relation(RelationId(41));
+        // Segment 1: duplicate buffer timestamp resolves to the last point;
+        // two series share one decoded segment body.
+        s.ingest(&[
+            sample(o, "rps", 100, 1.0),
+            sample(o, "rps", 200, 2.0),
+            sample(o, "rps", 200, 2.5),
+            sample(o, "rps", 300, 3.0),
+            sample(o, "latency", 150, 10.0),
+            sample(o, "latency", 350, 20.0),
+        ])
+        .unwrap();
+        s.flush().unwrap().expect("segment 1");
+        // Segment 2 overlaps ts=100/150 and adds later points.
+        s.ingest(&[
+            sample(o, "rps", 100, 1.5),
+            sample(o, "rps", 250, 4.0),
+            sample(o, "rps", 400, 5.0),
+            sample(o, "latency", 150, 11.0),
+            sample(o, "latency", 500, 40.0),
+        ])
+        .unwrap();
+        s.flush().unwrap().expect("segment 2");
+        // Live buffer: wins over every segment for the same timestamp.
+        s.ingest(&[
+            sample(o, "rps", 200, 9.0),
+            sample(o, "rps", 400, 6.0),
+            sample(o, "rps", 500, 7.0),
+            sample(o, "latency", 500, 41.0),
+            sample(o, "latency", 600, 50.0),
+        ])
+        .unwrap();
+
+        let rps = s.find_series(o, "rps").unwrap();
+        let latency = s.find_series(o, "latency").unwrap();
+        let windows = [
+            (0, 1_000),
+            (100, 300),
+            (100, 250),
+            (200, 201),
+            (0, 101),
+            (250, 450),
+            (500, Tick::MAX),
+            (0, 0),
+        ];
+        for (from, to) in windows {
+            for sid in [rps, latency] {
+                let cached = s.range(sid, from, to).unwrap();
+                let reference = uncached_range(&s, sid, from, to).unwrap();
+                assert_eq!(
+                    cached, reference,
+                    "cached range differs from read_series path for series {sid} [{from}, {to})"
+                );
+                assert_eq!(
+                    s.aggregate(sid, from, to).unwrap(),
+                    Aggregate::of(&reference),
+                    "cached aggregate differs for series {sid} [{from}, {to})"
+                );
+            }
+        }
+
+        assert_eq!(
+            s.range(rps, 0, 1_000).unwrap(),
+            point_list(&[
+                (100, 1.5),
+                (200, 9.0),
+                (250, 4.0),
+                (300, 3.0),
+                (400, 6.0),
+                (500, 7.0),
+            ])
+        );
+        assert_eq!(
+            s.range(latency, 0, 1_000).unwrap(),
+            point_list(&[(150, 11.0), (350, 20.0), (500, 41.0), (600, 50.0)])
+        );
+
+        // Downsampling consumes `range` and must match the uncached path too.
+        let cached_buckets = s.downsample(rps, 0, 1_000, 200).unwrap();
+        let reference_buckets =
+            downsample_reference(&uncached_range(&s, rps, 0, 1_000).unwrap(), 0, 200);
+        assert_eq!(cached_buckets.len(), reference_buckets.len());
+        for (a, b) in cached_buckets.iter().zip(reference_buckets.iter()) {
+            assert_eq!((a.ts, a.count), (b.ts, b.count));
+            assert_eq!(a.avg.to_bits(), b.avg.to_bits());
+            assert_eq!(a.max.to_bits(), b.max.to_bits());
+            assert_eq!(a.min.to_bits(), b.min.to_bits());
+        }
+        assert_eq!(
+            cached_buckets
+                .iter()
+                .map(|b| (b.ts, b.count))
+                .collect::<Vec<_>>(),
+            vec![(0, 1), (200, 3), (400, 2)]
+        );
+
+        // One shared decoded map per segment, reused by both series.
+        assert_eq!(s.decoded.read().len(), 2);
+    }
+
+    fn downsample_reference(points: &[Point], from: Tick, step: Tick) -> Vec<Bucket> {
+        let mut out: Vec<Bucket> = Vec::new();
+        for p in points {
+            let bucket_ts = from + ((p.ts - from) / step) * step;
+            match out.last_mut() {
+                Some(b) if b.ts == bucket_ts => {
+                    b.count += 1;
+                    b.avg = (b.avg * (b.count - 1) as f64 + p.value) / b.count as f64;
+                    b.max = b.max.max(p.value);
+                    b.min = b.min.min(p.value);
+                }
+                _ => out.push(Bucket {
+                    ts: bucket_ts,
+                    count: 1,
+                    avg: p.value,
+                    max: p.value,
+                    min: p.value,
+                }),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decoded_cache_is_bounded_and_evicts_oldest() {
+        fn points_map(entries: &[(u64, usize)]) -> Arc<HashMap<u64, Vec<Point>>> {
+            let mut map = HashMap::new();
+            for (sid, count) in entries {
+                map.insert(
+                    *sid,
+                    (0..*count as Tick)
+                        .map(|i| Point {
+                            ts: i,
+                            value: i as f64,
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Arc::new(map)
+        }
+
+        let mut cache = DecodedCache::default();
+        cache.insert_with_limits(1, points_map(&[(10, 2)]), 2, 10);
+        cache.insert_with_limits(2, points_map(&[(20, 3)]), 2, 10);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.points, 5);
+        // Hits do not reorder: eviction is FIFO by insertion.
+        assert!(cache.get(1).is_some());
+        cache.insert_with_limits(3, points_map(&[(30, 1)]), 2, 10);
+        assert!(cache.get(1).is_none());
+        assert!(cache.get(2).is_some());
+        assert!(cache.get(3).is_some());
+        assert_eq!(cache.points, 4);
+        // Replacing an existing id leaves one entry and counts its points once.
+        cache.insert_with_limits(2, points_map(&[(20, 1)]), 2, 10);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.points, 2);
+        cache.insert_with_limits(4, points_map(&[(40, 4)]), 2, 10);
+        assert_eq!(cache.points, 5);
+        assert!(cache.get(2).is_some());
+        assert!(cache.get(4).is_some());
+        // Point budget: 5 + 5 = 10 fits, then evict enough oldest entries to
+        // stay under the segment count.
+        cache.insert_with_limits(5, points_map(&[(50, 5)]), 2, 10);
+        assert_eq!(cache.points, 9);
+        assert!(cache.get(4).is_some());
+        assert!(cache.get(5).is_some());
+        // A single segment larger than the whole budget is served but not kept.
+        cache.insert_with_limits(6, points_map(&[(60, 11)]), 2, 10);
+        assert!(cache.get(6).is_none());
+        assert_eq!(cache.len(), 2);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.points, 0);
+    }
+
+    #[test]
+    fn decoded_cache_evicts_oldest_segment_under_production_limit() {
+        let (_d, s) = store();
+        let o = Owner::Relation(RelationId(55));
+        let total = DECODED_CACHE_MAX_SEGMENTS + 1;
+        for i in 0..total {
+            s.ingest(&[sample(o, "rps", (i as Tick + 1) * 100, i as f64)])
+                .unwrap();
+            s.flush().unwrap().expect("segment");
+        }
+        let sid = s.find_series(o, "rps").unwrap();
+        let all = s.range(sid, 0, Tick::MAX).unwrap();
+        assert_eq!(all.len(), total);
+        assert_eq!(s.decoded.read().len(), DECODED_CACHE_MAX_SEGMENTS);
+        let first_id = s.segments()[0].id;
+        assert!(
+            s.decoded.read().get(first_id).is_none(),
+            "oldest segment must be evicted"
+        );
+        // The evicted segment is re-decoded from disk on demand.
+        let first = s.range(sid, 0, 101).unwrap();
+        assert_eq!(first, point_list(&[(100, 0.0)]));
+        assert_eq!(s.decoded.read().len(), DECODED_CACHE_MAX_SEGMENTS);
+        assert_eq!(s.range(sid, 0, Tick::MAX).unwrap().len(), total);
+    }
+
+    #[test]
+    fn gc_invalidates_decoded_cache() {
+        let (_d, s) = store();
+        let o = Owner::Relation(RelationId(71));
+        s.ingest(&[sample(o, "rps", 100, 1.0)]).unwrap();
+        s.flush().unwrap().expect("old segment");
+        s.ingest(&[sample(o, "rps", 10_000, 2.0)]).unwrap();
+        s.flush().unwrap().expect("new segment");
+        let sid = s.find_series(o, "rps").unwrap();
+
+        let all = s.range(sid, 0, Tick::MAX).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(s.decoded.read().len(), 2);
+        let old_id = s.segments()[0].id;
+
+        let (removed, bytes) = s.gc(5_000).unwrap();
+        assert_eq!(removed, 1);
+        assert!(bytes > 0);
+        assert!(
+            s.decoded.read().get(old_id).is_none(),
+            "GC must drop the decoded body of the removed segment"
+        );
+        assert_eq!(s.decoded.read().len(), 1);
+        let after = s.range(sid, 0, Tick::MAX).unwrap();
+        assert_eq!(after, point_list(&[(10_000, 2.0)]));
+
+        // A flush committed after GC must be visible even though other bodies
+        // were already cached.
+        s.ingest(&[sample(o, "rps", 20_000, 3.0)]).unwrap();
+        s.flush().unwrap().expect("post-GC segment");
+        let newest = s.range(sid, 0, Tick::MAX).unwrap();
+        assert_eq!(
+            newest.iter().map(|p| (p.ts, p.value)).collect::<Vec<_>>(),
+            vec![(10_000, 2.0), (20_000, 3.0)]
+        );
+        assert_eq!(s.decoded.read().len(), 2);
+    }
+
+    #[test]
+    fn corrupt_segment_is_an_error_and_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let metrics_dir = dir.path().join("metrics");
+        let s = MetricStore::new(&metrics_dir, None, false);
+        let o = Owner::Relation(RelationId(81));
+        s.ingest(&[sample(o, "rps", 100, 1.0), sample(o, "rps", 200, 2.0)])
+            .unwrap();
+        let meta = s.flush().unwrap().expect("segment");
+        let sid = s.find_series(o, "rps").unwrap();
+        // Corrupt the checksum after the segment is registered but before any
+        // read has populated the decoded cache.
+        let mut bytes = std::fs::read(&meta.path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&meta.path, &bytes).unwrap();
+
+        for _ in 0..2 {
+            assert!(s.range(sid, 0, 1_000).is_err());
+            assert!(s.aggregate(sid, 0, 1_000).is_err());
+            assert!(s.downsample(sid, 0, 1_000, 500).is_err());
+            assert_eq!(
+                s.decoded.read().len(),
+                0,
+                "a segment read error must not be cached"
+            );
+        }
     }
 }

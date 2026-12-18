@@ -1,0 +1,1190 @@
+{
+  "command": "scripts/bench.sh --profile full --out target/bench/nc016-final2-2.json",
+  "environment": {
+    "arch": "aarch64",
+    "build_profile": "release",
+    "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+    "cpu": "Apple M4",
+    "git_dirty_tracked": "yes",
+    "git_revision": "d0589572698d",
+    "host": "Darwin 27.2.0 arm64",
+    "logical_cpus": 10,
+    "os": "macos",
+    "os_version": "macOS 27.2.1 (26B131)",
+    "profile_codegen_units": 4,
+    "profile_lto": "thin",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)"
+  },
+  "fixture": {
+    "aggregate_series": 100,
+    "anchor_stride": 8,
+    "base_entities": 10000,
+    "base_valid_time_us": 1700000000000000,
+    "calls_edges_initial": 96950,
+    "calls_out_degree": 9,
+    "change_ring": 65536,
+    "checkpoint_bytes": 8515790,
+    "checkpoint_commit_seq": 31,
+    "churned_relation_chain_len": 10,
+    "churned_relations": 2000,
+    "compress_metrics": true,
+    "downsample_series": 10,
+    "entity_chain_len": 10,
+    "extra_calls": 6950,
+    "gc_cutoff_us": 1700000120000000,
+    "gc_reclaimed_bytes": 91082,
+    "gc_removed_segments": 4,
+    "graph_anchors": 122050,
+    "graph_commits": 31,
+    "graph_versions": 218050,
+    "identity_adjacency_calls": 500,
+    "identity_entity_lookups": 10000,
+    "identity_relation_lookups": 5000,
+    "identity_series_lookups": 5000,
+    "identity_series_of_calls": 200,
+    "initial_relations": 99950,
+    "kept_data_dir": null,
+    "late_entities": 50,
+    "late_entity_window": 4,
+    "metric_names": [
+      "rps",
+      "latency_p99",
+      "error_count"
+    ],
+    "metric_points": 90000,
+    "metric_window_step_us": 30000000,
+    "metric_windows": 10,
+    "metrics_per_route_edge": 3,
+    "overlay_edges": 200,
+    "overlay_limit": 10250,
+    "path_hops_dst": 36,
+    "path_hops_max_depth": 16,
+    "path_hops_src": 1,
+    "path_metric_dst": 11,
+    "path_metric_max_depth": 8,
+    "path_metric_src": 1,
+    "range_series": 100,
+    "recovery_sidecars": 0,
+    "relation_batch_size": 10000,
+    "relation_batches": 10,
+    "route_edges": 3000,
+    "route_metric_series": 9000,
+    "route_nodes": 1000,
+    "route_offsets": [
+      1,
+      2,
+      5
+    ],
+    "segment_bytes_after_flush": 227786,
+    "segments_after_flush": 10,
+    "segments_after_gc": 6,
+    "snapshot_encoded_bytes": 8515770,
+    "snapshot_file_bytes": 8515790,
+    "total_entities": 10050,
+    "total_relations": 100000,
+    "traverse_metric_depth": 2,
+    "traverse_metric_threshold": 165.0,
+    "traverse_plain_depth": 3,
+    "traverse_plain_max_nodes": 100000,
+    "traverse_start": 10,
+    "wal_bytes_before_checkpoint": 11076050,
+    "wal_sync": "deferred"
+  },
+  "generated_at_utc": "2026-12-18T15:25:54Z",
+  "measurements": [
+    {
+      "detail": "10050 nodes; hash-seeded calls graph + routes ring + late additions; reference model input",
+      "group": "build",
+      "id": "build.plan_topology",
+      "ms": 1.207,
+      "ops": 100000,
+      "unit": "edges (generated)"
+    },
+    {
+      "detail": "one commit (seq 1)",
+      "group": "build",
+      "id": "build.ingest_entities",
+      "ms": 8.998,
+      "ops": 10000,
+      "unit": "entity events"
+    },
+    {
+      "detail": "10 commits of <= 10000 relations each",
+      "group": "build",
+      "id": "build.ingest_relations",
+      "ms": 103.713,
+      "ops": 99950,
+      "unit": "relation events"
+    },
+    {
+      "detail": "9 windows x 10000 entities, 1 commit/window; chain length 10",
+      "group": "build",
+      "id": "build.version_churn_entities",
+      "ms": 200.922,
+      "ops": 90000,
+      "unit": "entity versions"
+    },
+    {
+      "detail": "9 windows x 2000 calls edges, 1 commit/window; chain length 10",
+      "group": "build",
+      "id": "build.version_churn_relations",
+      "ms": 44.909,
+      "ops": 18000,
+      "unit": "relation versions"
+    },
+    {
+      "detail": "added at window 4; target of DIFF nodes_added",
+      "group": "build",
+      "id": "build.add_late_entities",
+      "ms": 1.688,
+      "ops": 50,
+      "unit": "entity events"
+    },
+    {
+      "detail": "one calls edge per late entity at window 4",
+      "group": "build",
+      "id": "build.add_late_edges",
+      "ms": 1.445,
+      "ops": 50,
+      "unit": "relation events"
+    },
+    {
+      "detail": "WAL 10.56 MiB, 31 commits; reopen before checkpoint (no snapshot yet)",
+      "group": "reopen",
+      "id": "reopen.wal_replay",
+      "ms": 114.073,
+      "ops": 218050,
+      "unit": "graph versions replayed"
+    },
+    {
+      "detail": "10 windows x 3000 route edges x 3 metrics = 90000 samples",
+      "group": "build",
+      "id": "build.metrics_ingest",
+      "ms": 14.821,
+      "ops": 90000,
+      "unit": "samples"
+    },
+    {
+      "detail": "one zstd-compressed segment per window; 227786 bytes on disk",
+      "group": "build",
+      "id": "build.metrics_flush",
+      "ms": 184.295,
+      "ops": 10,
+      "unit": "flushes"
+    },
+    {
+      "detail": "10000 nodes + 99950 edges at window 2 (all kinds, no metrics)",
+      "group": "query",
+      "id": "query.as_of_plain_early",
+      "ms": 45.284,
+      "ops": 109950,
+      "unit": "rows"
+    },
+    {
+      "detail": "10050 nodes + 100000 edges at window 9 (all kinds, no metrics)",
+      "group": "query",
+      "id": "query.as_of_plain_late",
+      "ms": 42.707,
+      "ops": 110050,
+      "unit": "rows"
+    },
+    {
+      "detail": "all 10050 nodes + first 200 routes_to edges (limit 10250); 9 aggregate entries/edge over windows 0..10",
+      "group": "query",
+      "id": "query.as_of_metrics_overlay",
+      "ms": 11.833,
+      "ops": 200,
+      "unit": "overlay edges"
+    },
+    {
+      "detail": "window [t4, t10): 10050 nodes + 100000 edges (includes late additions)",
+      "group": "query",
+      "id": "query.during",
+      "ms": 107.209,
+      "ops": 110050,
+      "unit": "rows"
+    },
+    {
+      "detail": "t1 -> t9: nodes +50/-0/~10000; edges +50/-0/~2000",
+      "group": "query",
+      "id": "query.diff",
+      "ms": 44.787,
+      "ops": 12100,
+      "unit": "deltas"
+    },
+    {
+      "detail": "start 10, depth 3, out, all rel types: 1433 nodes, 1557 adjacency entries examined",
+      "group": "query",
+      "id": "query.traverse_plain",
+      "ms": 1.433,
+      "ops": 1433,
+      "unit": "nodes visited"
+    },
+    {
+      "detail": "start 10, depth 2, routes_to, avg(rps) >= 165.0 over windows 0..10: 9 nodes, 12 examined",
+      "group": "query",
+      "id": "query.traverse_metric",
+      "ms": 0.057,
+      "ops": 9,
+      "unit": "nodes visited"
+    },
+    {
+      "detail": "1 -> 36 on calls graph: found, 4 hops, 4 edges; max_depth 16",
+      "group": "query",
+      "id": "query.path_hops",
+      "ms": 5.421,
+      "ops": 4,
+      "unit": "hops"
+    },
+    {
+      "detail": "1 -> 11 on routes_to, weight=avg(rps): found, 2 hops, cost 309.0; window 0..10",
+      "group": "query",
+      "id": "query.path_metric",
+      "ms": 0.144,
+      "ops": 2,
+      "unit": "hops"
+    },
+    {
+      "detail": "entity_id(kind,key) reverse lookup via Interner::id_of + nested kind→key map; key descending",
+      "group": "identity",
+      "id": "identity.entity_id",
+      "ms": 0.974,
+      "ops": 10000,
+      "unit": "lookups"
+    },
+    {
+      "detail": "relation_id(src,dst,type) over calls edges via Interner::id_of + relation_lookup",
+      "group": "identity",
+      "id": "identity.relation_id",
+      "ms": 0.283,
+      "ops": 5000,
+      "unit": "lookups"
+    },
+    {
+      "detail": "owner+metric -> series id via Interner::id_of + lookup map (no interner scan; 3 metric names)",
+      "group": "identity",
+      "id": "identity.find_series",
+      "ms": 0.138,
+      "ops": 5000,
+      "unit": "lookups"
+    },
+    {
+      "detail": "series_of(owner) via owner→series index (200 calls; average degree 3)",
+      "group": "identity",
+      "id": "identity.series_of",
+      "ms": 0.098,
+      "ops": 200,
+      "unit": "calls"
+    },
+    {
+      "detail": "adjacency(node, Out, all types) via node→rel_type index (500 calls; 6500 entries returned)",
+      "group": "identity",
+      "id": "identity.adjacency",
+      "ms": 0.129,
+      "ops": 500,
+      "unit": "calls"
+    },
+    {
+      "detail": "100 rps series x 10 windows (decoded segment cache; merges 10 segments/series)",
+      "group": "metrics",
+      "id": "metrics.range",
+      "ms": 0.169,
+      "ops": 1000,
+      "unit": "points"
+    },
+    {
+      "detail": "100 rps series, window 0..10: every aggregate (count=10) verified (decoded segment cache)",
+      "group": "metrics",
+      "id": "metrics.aggregate",
+      "ms": 0.068,
+      "ops": 100,
+      "unit": "aggregates"
+    },
+    {
+      "detail": "10 rps series, window 0..10, step 60000000 us -> 5 buckets each",
+      "group": "metrics",
+      "id": "metrics.downsample",
+      "ms": 0.009,
+      "ops": 50,
+      "unit": "buckets"
+    },
+    {
+      "detail": "cutoff=t4 removed 4 segments (91082 bytes); 6 left; series 1 now returns 6 points",
+      "group": "metrics",
+      "id": "metrics.gc",
+      "ms": 1.913,
+      "ops": 4,
+      "unit": "segments removed"
+    },
+    {
+      "detail": "in-memory capture of 10050 entity + 100000 relation chains",
+      "group": "snapshot",
+      "id": "snapshot.capture",
+      "ms": 27.858,
+      "ops": 110050,
+      "unit": "chains"
+    },
+    {
+      "detail": "binary snapshot payload (8.121271133422852 MiB)",
+      "group": "snapshot",
+      "id": "snapshot.encode",
+      "ms": 5.916,
+      "ops": 8515770,
+      "unit": "bytes"
+    },
+    {
+      "detail": "decode encoded payload back into GraphSnapshot (.ncs body without header/CRC)",
+      "group": "snapshot",
+      "id": "snapshot.decode",
+      "ms": 16.732,
+      "ops": 8515770,
+      "unit": "bytes"
+    },
+    {
+      "detail": "encode + magic/len/CRC + fsync + atomic rename: 8515790 bytes",
+      "group": "snapshot",
+      "id": "snapshot.save",
+      "ms": 18.328,
+      "ops": 8515790,
+      "unit": "bytes"
+    },
+    {
+      "detail": "read + CRC check + decode: 8515790 bytes",
+      "group": "snapshot",
+      "id": "snapshot.load",
+      "ms": 18.24,
+      "ops": 8515790,
+      "unit": "bytes"
+    },
+    {
+      "detail": "capture + atomic save + WAL truncate at commit 31; WAL now 8 bytes",
+      "group": "checkpoint",
+      "id": "checkpoint.write",
+      "ms": 59.276,
+      "ops": 8515790,
+      "unit": "bytes"
+    },
+    {
+      "detail": "snapshot load (checkpoint 8.12 MiB) + empty WAL; no catalog, so the metric store is not rehydrated",
+      "group": "reopen",
+      "id": "reopen.after_checkpoint",
+      "ms": 44.043,
+      "ops": 218050,
+      "unit": "graph versions loaded"
+    }
+  ],
+  "memory": {
+    "rss_sampled_peak_kib": 547216,
+    "rss_sampled_peak_mib": 534.391,
+    "rss_samples": [
+      {
+        "phase": "start",
+        "rss_kib": 4528
+      },
+      {
+        "phase": "after_open",
+        "rss_kib": 4880
+      },
+      {
+        "phase": "after_initial_entities",
+        "rss_kib": 39680
+      },
+      {
+        "phase": "after_initial_relations",
+        "rss_kib": 110896
+      },
+      {
+        "phase": "after_graph_build",
+        "rss_kib": 212608
+      },
+      {
+        "phase": "after_wal_replay_reopen",
+        "rss_kib": 302976
+      },
+      {
+        "phase": "after_metrics_ingest",
+        "rss_kib": 309328
+      },
+      {
+        "phase": "after_queries",
+        "rss_kib": 362208
+      },
+      {
+        "phase": "after_identity",
+        "rss_kib": 362208
+      },
+      {
+        "phase": "after_metric_queries",
+        "rss_kib": 362240
+      },
+      {
+        "phase": "after_snapshot",
+        "rss_kib": 478656
+      },
+      {
+        "phase": "before_checkpoint_reopen",
+        "rss_kib": 534928
+      },
+      {
+        "phase": "after_checkpoint_reopen",
+        "rss_kib": 547216
+      }
+    ],
+    "unit": "KiB"
+  },
+  "notes": [
+    "Single-run wall-clock measurement with std::time::Instant: one timed call per query routine (micro loops repeat their operation count), no warmup and no statistical sampling. Treat differences below ~10-20% as noise.",
+    "RSS is sampled at phase boundaries via `ps -o rss= -p <pid>` (fallback: /proc/self/status); rss_sampled_peak_kib is the maximum of those samples, not a high-water mark. It includes benchmark-harness copies (reference adjacency, the captured snapshot) and allocator retention, so treat it as a process-level upper bound rather than the engine's steady-state footprint.",
+    "Metric series are attached to the monitored routes_to subgraph (3,000 edges in full, 3 per edge); the other calls edges carry no series. Giving all 100,000 relations series would multiply the O(edges x series x windows) overlay path beyond a practical single-run baseline. The overlay measurement materialises 200 of the 3,000 monitored edges; the decoded segment cache and per-page HTTP overlay keep the full-fixture overlay ~12 ms in the engine (see docs/performance.md NC-016).",
+    "The database is opened with no SQLite catalog (Database::open(..., None)): nc-core alone. After the WAL-replay reopen the metric segment files are left untouched on disk but the in-memory metric store is empty; see reopen_metrics. Metric timings run on the handle that ingested the metrics.",
+    "WAL replay is measured by closing and reopening the database before any checkpoint (the WAL still holds all graph commits). reopen.after_checkpoint measures loading the snapshot with an empty WAL.",
+    "With --keep-dir, recovery-style metric sidecars are written after all timings so a catalog-backed `netchronicle serve --data-dir PATH` can import the remaining metric segments on first open.",
+    "Checksums are FNV-1a 64-bit over deterministic fixture/result data. Counts and checksums must match across runs of the same profile; only timings and RSS vary.",
+    "snapshot.logical is a checksum of sorted snapshot content. The raw encoded .ncs bytes are NOT byte-stable across processes (chains serialise in HashMap iteration order), so no checksum is taken over the encoded buffer."
+  ],
+  "phases": {
+    "benchmark_wall_ms": 1487.106,
+    "build_fixture_ms": 561.997,
+    "build_fixture_note": "sum of the `build` measurements only: topology plan, graph ingest, version churn, late additions, metric ingest and metric flushes; excludes event construction and all queries",
+    "checkpoint_ms": 59.276,
+    "identity_ms": 1.622,
+    "metrics_query_ms": 2.159,
+    "query_ms": 258.876,
+    "reopen_ms": 158.116,
+    "snapshot_ms": 87.074,
+    "total_measured_ms": 1129.119
+  },
+  "profile": "full",
+  "profile_summary": "scale baseline: 10k entities, 100k relations, 10 metric windows",
+  "reopen_metrics": {
+    "catalog": "none (nc-core only; Database::open(..., None))",
+    "note": "Without a catalog the metric segment files are left untouched on disk; the graph is fully restored. A catalog-backed server (or --keep-dir + recovery sidecars) imports them on first open.",
+    "recovery_healthy": false,
+    "recovery_issues": 6,
+    "recovery_scanned_files": 6,
+    "recovery_valid_segments": 0,
+    "segments_in_memory": 0,
+    "series_in_memory": 0
+  },
+  "sanity": {
+    "checks": [
+      {
+        "actual": "0",
+        "expected": "0",
+        "name": "startup.empty_entities",
+        "ok": true
+      },
+      {
+        "actual": "10000",
+        "expected": "10000",
+        "name": "build.ingest_entities.new",
+        "ok": true
+      },
+      {
+        "actual": "10000",
+        "expected": "10000",
+        "name": "build.ingest_entities.ops",
+        "ok": true
+      },
+      {
+        "actual": "10000",
+        "expected": "10000",
+        "name": "build.ingest_entities.entities_after",
+        "ok": true
+      },
+      {
+        "actual": "10",
+        "expected": "10",
+        "name": "build.ingest_relations.batches",
+        "ok": true
+      },
+      {
+        "actual": "99950",
+        "expected": "99950",
+        "name": "build.ingest_relations.relations_after",
+        "ok": true
+      },
+      {
+        "actual": "10050",
+        "expected": "10050",
+        "name": "graph.entities",
+        "ok": true
+      },
+      {
+        "actual": "100000",
+        "expected": "100000",
+        "name": "graph.relations",
+        "ok": true
+      },
+      {
+        "actual": "218050",
+        "expected": "218050",
+        "name": "graph.versions",
+        "ok": true
+      },
+      {
+        "actual": "31",
+        "expected": "31",
+        "name": "graph.commits",
+        "ok": true
+      },
+      {
+        "actual": "122050",
+        "expected": "122050",
+        "name": "graph.anchors",
+        "ok": true
+      },
+      {
+        "actual": "100000",
+        "expected": "100000",
+        "name": "graph.adjacency_entries",
+        "ok": true
+      },
+      {
+        "actual": "11076050",
+        "expected": "> 0",
+        "name": "graph.wal_bytes",
+        "ok": true
+      },
+      {
+        "actual": "10050",
+        "expected": "10050",
+        "name": "wal_replay.entities",
+        "ok": true
+      },
+      {
+        "actual": "100000",
+        "expected": "100000",
+        "name": "wal_replay.relations",
+        "ok": true
+      },
+      {
+        "actual": "218050",
+        "expected": "218050",
+        "name": "wal_replay.versions",
+        "ok": true
+      },
+      {
+        "actual": "31",
+        "expected": "31",
+        "name": "wal_replay.commit_seq",
+        "ok": true
+      },
+      {
+        "actual": "122050",
+        "expected": "122050",
+        "name": "wal_replay.anchors",
+        "ok": true
+      },
+      {
+        "actual": "90000",
+        "expected": "90000",
+        "name": "metrics.accepted_total",
+        "ok": true
+      },
+      {
+        "actual": "9000",
+        "expected": "9000",
+        "name": "metrics.series",
+        "ok": true
+      },
+      {
+        "actual": "90000",
+        "expected": "90000",
+        "name": "metrics.total_points",
+        "ok": true
+      },
+      {
+        "actual": "10",
+        "expected": "10",
+        "name": "metrics.segments_after_flush",
+        "ok": true
+      },
+      {
+        "actual": "0",
+        "expected": "0",
+        "name": "metrics.buffered_points",
+        "ok": true
+      },
+      {
+        "actual": "227786",
+        "expected": "> 0",
+        "name": "metrics.segment_bytes",
+        "ok": true
+      },
+      {
+        "actual": "9000",
+        "expected": "9000",
+        "name": "metrics.series_created_total",
+        "ok": true
+      },
+      {
+        "actual": "Some(1)",
+        "expected": "Some(1)",
+        "name": "metrics.series_id.edge0_rps",
+        "ok": true
+      },
+      {
+        "actual": "Some(4)",
+        "expected": "Some(4)",
+        "name": "metrics.series_id.edge1_rps",
+        "ok": true
+      },
+      {
+        "actual": "3",
+        "expected": "3",
+        "name": "metrics.series_of.edge0_len",
+        "ok": true
+      },
+      {
+        "actual": "10000",
+        "expected": "10000",
+        "name": "as_of.early.nodes",
+        "ok": true
+      },
+      {
+        "actual": "99950",
+        "expected": "99950",
+        "name": "as_of.early.edges",
+        "ok": true
+      },
+      {
+        "actual": "false",
+        "expected": "false",
+        "name": "as_of.early.not_truncated",
+        "ok": true
+      },
+      {
+        "actual": "Some(\"svc-00001\")",
+        "expected": "Some(\"svc-00001\")",
+        "name": "as_of.early.node0_key",
+        "ok": true
+      },
+      {
+        "actual": "Some(Int(2))",
+        "expected": "Some(Int(2))",
+        "name": "as_of.early.node0_restarts",
+        "ok": true
+      },
+      {
+        "actual": "10050",
+        "expected": "10050",
+        "name": "as_of.late.nodes",
+        "ok": true
+      },
+      {
+        "actual": "100000",
+        "expected": "100000",
+        "name": "as_of.late.edges",
+        "ok": true
+      },
+      {
+        "actual": "false",
+        "expected": "false",
+        "name": "as_of.late.not_truncated",
+        "ok": true
+      },
+      {
+        "actual": "50",
+        "expected": "50",
+        "name": "as_of.late.late_nodes",
+        "ok": true
+      },
+      {
+        "actual": "Some(Int(9))",
+        "expected": "Some(Int(9))",
+        "name": "as_of.late.node0_restarts",
+        "ok": true
+      },
+      {
+        "actual": "10050",
+        "expected": "10050",
+        "name": "as_of.metrics_overlay.nodes",
+        "ok": true
+      },
+      {
+        "actual": "200",
+        "expected": "200",
+        "name": "as_of.metrics_overlay.edges",
+        "ok": true
+      },
+      {
+        "actual": "true",
+        "expected": "true",
+        "name": "as_of.metrics_overlay.truncated",
+        "ok": true
+      },
+      {
+        "actual": "Some(1)",
+        "expected": "Some(1)",
+        "name": "as_of.metrics_overlay.first_edge_id",
+        "ok": true
+      },
+      {
+        "actual": "first edge metrics: Some(9)",
+        "expected": "9 entries (avg/max/p99 x 3 metrics) on every returned edge",
+        "name": "as_of.metrics_overlay.per_edge_metric_map",
+        "ok": true
+      },
+      {
+        "actual": "145.000000",
+        "expected": "145.000000",
+        "name": "as_of.metrics_overlay.edge0_rps_avg",
+        "ok": true
+      },
+      {
+        "actual": "190.000000",
+        "expected": "190.000000",
+        "name": "as_of.metrics_overlay.edge0_rps_max",
+        "ok": true
+      },
+      {
+        "actual": "7.250000",
+        "expected": "7.250000",
+        "name": "as_of.metrics_overlay.edge0_latency_avg",
+        "ok": true
+      },
+      {
+        "actual": "10050",
+        "expected": "10050",
+        "name": "during.nodes",
+        "ok": true
+      },
+      {
+        "actual": "100000",
+        "expected": "100000",
+        "name": "during.edges",
+        "ok": true
+      },
+      {
+        "actual": "false",
+        "expected": "false",
+        "name": "during.not_truncated",
+        "ok": true
+      },
+      {
+        "actual": "50",
+        "expected": "50",
+        "name": "diff.nodes_added",
+        "ok": true
+      },
+      {
+        "actual": "0",
+        "expected": "0",
+        "name": "diff.nodes_removed",
+        "ok": true
+      },
+      {
+        "actual": "10000",
+        "expected": "10000",
+        "name": "diff.nodes_changed",
+        "ok": true
+      },
+      {
+        "actual": "50",
+        "expected": "50",
+        "name": "diff.edges_added",
+        "ok": true
+      },
+      {
+        "actual": "0",
+        "expected": "0",
+        "name": "diff.edges_removed",
+        "ok": true
+      },
+      {
+        "actual": "2000",
+        "expected": "2000",
+        "name": "diff.edges_changed",
+        "ok": true
+      },
+      {
+        "actual": "10050",
+        "expected": "10050",
+        "name": "diff.node_deltas_len",
+        "ok": true
+      },
+      {
+        "actual": "2050",
+        "expected": "2050",
+        "name": "diff.edge_deltas_len",
+        "ok": true
+      },
+      {
+        "actual": "1433",
+        "expected": "1433",
+        "name": "traverse.plain.nodes",
+        "ok": true
+      },
+      {
+        "actual": "1557",
+        "expected": "1557",
+        "name": "traverse.plain.examined",
+        "ok": true
+      },
+      {
+        "actual": "false",
+        "expected": "false",
+        "name": "traverse.plain.not_truncated",
+        "ok": true
+      },
+      {
+        "actual": "Some((10, 0))",
+        "expected": "Some((10, 0))",
+        "name": "traverse.plain.start",
+        "ok": true
+      },
+      {
+        "actual": "max depth Some(3)",
+        "expected": "all depths <= 3",
+        "name": "traverse.plain.depth_bound",
+        "ok": true
+      },
+      {
+        "actual": "9",
+        "expected": "9",
+        "name": "traverse.metric.nodes",
+        "ok": true
+      },
+      {
+        "actual": "12",
+        "expected": "12",
+        "name": "traverse.metric.examined",
+        "ok": true
+      },
+      {
+        "actual": "9 nodes in engine order",
+        "expected": "reference BFS order",
+        "name": "traverse.metric.order",
+        "ok": true
+      },
+      {
+        "actual": "false",
+        "expected": "false",
+        "name": "traverse.metric.not_truncated",
+        "ok": true
+      },
+      {
+        "actual": "true",
+        "expected": "true",
+        "name": "path.hops.found",
+        "ok": true
+      },
+      {
+        "actual": "4",
+        "expected": "4",
+        "name": "path.hops.hops",
+        "ok": true
+      },
+      {
+        "actual": "[1, 3445, 9007, 4809, 36]",
+        "expected": "[1, 3445, 9007, 4809, 36]",
+        "name": "path.hops.nodes",
+        "ok": true
+      },
+      {
+        "actual": "[3006, 37441, 91005, 51081]",
+        "expected": "[3006, 37441, 91005, 51081]",
+        "name": "path.hops.edges",
+        "ok": true
+      },
+      {
+        "actual": "4.000000",
+        "expected": "4.000000",
+        "name": "path.hops.cost",
+        "ok": true
+      },
+      {
+        "actual": "true",
+        "expected": "true",
+        "name": "path.metric.found",
+        "ok": true
+      },
+      {
+        "actual": "2",
+        "expected": "2",
+        "name": "path.metric.hops",
+        "ok": true
+      },
+      {
+        "actual": "[1, 6, 11]",
+        "expected": "[1, 6, 11]",
+        "name": "path.metric.nodes",
+        "ok": true
+      },
+      {
+        "actual": "[3, 18]",
+        "expected": "[3, 18]",
+        "name": "path.metric.edges",
+        "ok": true
+      },
+      {
+        "actual": "309.000000",
+        "expected": "309.000000",
+        "name": "path.metric.cost",
+        "ok": true
+      },
+      {
+        "actual": "10000",
+        "expected": "10000",
+        "name": "identity.entity_id.hits",
+        "ok": true
+      },
+      {
+        "actual": "5000",
+        "expected": "5000",
+        "name": "identity.relation_id.hits",
+        "ok": true
+      },
+      {
+        "actual": "5000",
+        "expected": "5000",
+        "name": "identity.find_series.hits",
+        "ok": true
+      },
+      {
+        "actual": "200",
+        "expected": "200",
+        "name": "identity.series_of.ok",
+        "ok": true
+      },
+      {
+        "actual": "600",
+        "expected": "600",
+        "name": "identity.series_of.returned",
+        "ok": true
+      },
+      {
+        "actual": "500",
+        "expected": "500",
+        "name": "identity.adjacency.ok",
+        "ok": true
+      },
+      {
+        "actual": "1000 points",
+        "expected": "[100] series x 10 points, ts/value match fixture formula",
+        "name": "metrics.range.points",
+        "ok": true
+      },
+      {
+        "actual": "1000",
+        "expected": "1000",
+        "name": "metrics.range.total_points",
+        "ok": true
+      },
+      {
+        "actual": "100 aggregates",
+        "expected": "[100] aggregates: count=10, avg/max/min/p99 match fixture formula",
+        "name": "metrics.aggregate.values",
+        "ok": true
+      },
+      {
+        "actual": "50 buckets",
+        "expected": "[10] series -> 5 buckets of 2 points (step 60s), ts/min/max/avg verified",
+        "name": "metrics.downsample.values",
+        "ok": true
+      },
+      {
+        "actual": "4",
+        "expected": "4",
+        "name": "metrics.gc.removed_segments",
+        "ok": true
+      },
+      {
+        "actual": "91082",
+        "expected": "> 0",
+        "name": "metrics.gc.reclaimed_bytes",
+        "ok": true
+      },
+      {
+        "actual": "6",
+        "expected": "6",
+        "name": "metrics.gc.segments_after",
+        "ok": true
+      },
+      {
+        "actual": "9000",
+        "expected": "9000",
+        "name": "metrics.gc.series_after",
+        "ok": true
+      },
+      {
+        "actual": "6",
+        "expected": "6",
+        "name": "metrics.gc.remaining_points_series0",
+        "ok": true
+      },
+      {
+        "actual": "Some(1700000120000000)",
+        "expected": "Some(1700000120000000)",
+        "name": "metrics.gc.remaining_first_ts",
+        "ok": true
+      },
+      {
+        "actual": "31",
+        "expected": "31",
+        "name": "snapshot.capture.commit_seq",
+        "ok": true
+      },
+      {
+        "actual": "10050",
+        "expected": "10050",
+        "name": "snapshot.capture.entities",
+        "ok": true
+      },
+      {
+        "actual": "100000",
+        "expected": "100000",
+        "name": "snapshot.capture.relations",
+        "ok": true
+      },
+      {
+        "actual": "218050",
+        "expected": "218050",
+        "name": "snapshot.capture.total_versions",
+        "ok": true
+      },
+      {
+        "actual": "8515770",
+        "expected": "> 0",
+        "name": "snapshot.encode.bytes",
+        "ok": true
+      },
+      {
+        "actual": "31",
+        "expected": "31",
+        "name": "snapshot.decode.commit_seq",
+        "ok": true
+      },
+      {
+        "actual": "10050",
+        "expected": "10050",
+        "name": "snapshot.decode.entities",
+        "ok": true
+      },
+      {
+        "actual": "100000",
+        "expected": "100000",
+        "name": "snapshot.decode.relations",
+        "ok": true
+      },
+      {
+        "actual": "compare snapshot.logical",
+        "expected": "same sorted logical content as captured snapshot",
+        "name": "snapshot.decode.logical_checksum",
+        "ok": true
+      },
+      {
+        "actual": "8515790",
+        "expected": "8515790",
+        "name": "snapshot.save.file_bytes",
+        "ok": true
+      },
+      {
+        "actual": "31",
+        "expected": "31",
+        "name": "snapshot.load.commit_seq",
+        "ok": true
+      },
+      {
+        "actual": "10050",
+        "expected": "10050",
+        "name": "snapshot.load.entities",
+        "ok": true
+      },
+      {
+        "actual": "100000",
+        "expected": "100000",
+        "name": "snapshot.load.relations",
+        "ok": true
+      },
+      {
+        "actual": "compare snapshot.logical",
+        "expected": "same sorted logical content as captured snapshot",
+        "name": "snapshot.load.logical_checksum",
+        "ok": true
+      },
+      {
+        "actual": "true",
+        "expected": "true",
+        "name": "checkpoint.wal_truncated",
+        "ok": true
+      },
+      {
+        "actual": "31",
+        "expected": "31",
+        "name": "checkpoint.commit_seq",
+        "ok": true
+      },
+      {
+        "actual": "8",
+        "expected": "<= 1024",
+        "name": "checkpoint.wal_bytes_after",
+        "ok": true
+      },
+      {
+        "actual": "10050",
+        "expected": "10050",
+        "name": "checkpoint.entities_after",
+        "ok": true
+      },
+      {
+        "actual": "10050",
+        "expected": "10050",
+        "name": "reopen_after_checkpoint.entities",
+        "ok": true
+      },
+      {
+        "actual": "100000",
+        "expected": "100000",
+        "name": "reopen_after_checkpoint.relations",
+        "ok": true
+      },
+      {
+        "actual": "218050",
+        "expected": "218050",
+        "name": "reopen_after_checkpoint.versions",
+        "ok": true
+      },
+      {
+        "actual": "31",
+        "expected": "31",
+        "name": "reopen_after_checkpoint.commit_seq",
+        "ok": true
+      },
+      {
+        "actual": "8",
+        "expected": "<= 1024",
+        "name": "reopen_after_checkpoint.wal_empty",
+        "ok": true
+      },
+      {
+        "actual": "13 samples, 0 failures",
+        "expected": "ps -o rss= or /proc/self/status available",
+        "name": "memory.rss_sampled",
+        "ok": true
+      }
+    ],
+    "checks_passed": 116,
+    "checks_total": 116,
+    "checksums": {
+      "fixture.metrics": "74a22aaae87c390c",
+      "fixture.topology": "3384e2a459ef3119",
+      "metrics.aggregate": "3fa061838529ea45",
+      "metrics.downsample": "220958ea571181c6",
+      "metrics.range": "29c8aaea08b2106d",
+      "query.as_of_metrics_overlay": "0f6173bc137e75d5",
+      "query.as_of_plain_early": "2f127330c42a74a0",
+      "query.as_of_plain_late": "cb9763350a6df4c0",
+      "query.diff": "629194ab57e71180",
+      "query.during": "3aa0aadda6262761",
+      "query.path_hops": "848f9070de1b379a",
+      "query.path_metric": "0ac23f410c418dd9",
+      "query.traverse_metric": "df7d01c2986c89fe",
+      "query.traverse_plain": "6047744d5067d7d4",
+      "snapshot.logical": "8359dd67b388526a"
+    },
+    "passed": true
+  },
+  "schema": "netchronicle.performance.v1"
+}

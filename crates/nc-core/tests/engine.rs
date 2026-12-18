@@ -1432,3 +1432,364 @@ fn during_and_as_of_agree_on_same_vt_from_corrections() {
     assert_eq!(old[0].props["v"], PropValue::Str("old".into()));
     assert!(old[0].vt_to.is_none());
 }
+
+#[test]
+fn adjacency_index_survives_snapshot_restart_and_wal_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cat = Arc::new(MemCatalog::default());
+    let dir = tmp.path().to_path_buf();
+
+    // Exercises the public adjacency entry point against the node→type index
+    // for Out/In/Both filters, self-loop duplication and unknown type names.
+    let check_initial = |db: &Database| {
+        let a = db
+            .graph()
+            .entity_id(&EntityRef::new("container", "a"))
+            .unwrap();
+        let b = db
+            .graph()
+            .entity_id(&EntityRef::new("container", "b"))
+            .unwrap();
+        let c = db
+            .graph()
+            .entity_id(&EntityRef::new("container", "c"))
+            .unwrap();
+        let calls = db.graph().rel_type_ids(&["calls".to_string()]);
+        let replies = db.graph().rel_type_ids(&["replies".to_string()]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(replies.len(), 1);
+        let ab = db.graph().relation_id(a, b, "calls").unwrap();
+        let ac = db.graph().relation_id(a, c, "replies").unwrap();
+        let ba = db.graph().relation_id(b, a, "calls").unwrap();
+        let aa = db.graph().relation_id(a, a, "calls").unwrap();
+
+        assert_eq!(
+            db.graph().adjacency(a, Direction::Out, None),
+            vec![(ab, calls[0]), (ac, replies[0]), (aa, calls[0])]
+        );
+        assert_eq!(
+            db.graph().adjacency(a, Direction::Out, Some(&calls)),
+            vec![(ab, calls[0]), (aa, calls[0])]
+        );
+        assert_eq!(
+            db.graph().adjacency(a, Direction::In, None),
+            vec![(ba, calls[0]), (aa, calls[0])]
+        );
+        assert_eq!(
+            db.graph().adjacency(a, Direction::Both, None),
+            vec![
+                (ab, calls[0]),
+                (ac, replies[0]),
+                (ba, calls[0]),
+                (aa, calls[0]),
+                (aa, calls[0])
+            ],
+            "Both lists a self-loop once per direction"
+        );
+        assert_eq!(
+            db.graph().adjacency(c, Direction::In, Some(&replies)),
+            vec![(ac, replies[0])]
+        );
+        let unknown = db.graph().rel_type_ids(&["ghost".to_string()]);
+        assert!(unknown.is_empty());
+        assert!(db
+            .graph()
+            .adjacency(a, Direction::Both, Some(&unknown))
+            .is_empty());
+        (a, b, c)
+    };
+
+    {
+        let db = Database::open(&dir, cfg(), Some(cat.clone() as Arc<dyn Catalog>)).unwrap();
+        db.ingest_graph(
+            &[
+                ent("container", "a", 1_000, &[]),
+                ent("container", "b", 1_000, &[]),
+                ent("container", "c", 1_000, &[]),
+            ],
+            &[
+                rel("a", "b", "calls", 1_000, &[]),
+                rel("a", "c", "replies", 1_000, &[]),
+                rel("b", "a", "calls", 1_000, &[]),
+                rel("a", "a", "calls", 1_000, &[]),
+            ],
+        )
+        .unwrap();
+        let (_, _, c) = check_initial(&db);
+        assert!(db.graph().adjacency(c, Direction::Out, None).is_empty());
+        db.checkpoint_graph().unwrap();
+    }
+
+    // Snapshot reopen: the index is rebuilt from the restored relation records.
+    let (a, b, c) = {
+        let db = Database::open(&dir, cfg(), Some(cat.clone() as Arc<dyn Catalog>)).unwrap();
+        let (a, b, c) = check_initial(&db);
+        assert!(db.graph().adjacency(c, Direction::Out, None).is_empty());
+        assert_eq!(db.graph().stats().adjacency_entries, 4);
+
+        // A new relation type after snapshot restore must enter the rebuilt
+        // index and then be recovered through WAL replay.
+        db.ingest_graph(&[], &[rel("c", "b", "owns", 2_000, &[])])
+            .unwrap();
+        let owns = db.graph().rel_type_ids(&["owns".to_string()]);
+        assert_eq!(owns.len(), 1);
+        let cb = db.graph().relation_id(c, b, "owns").unwrap();
+        assert_eq!(
+            db.graph().adjacency(c, Direction::Out, None),
+            vec![(cb, owns[0])]
+        );
+        assert_eq!(
+            db.graph().adjacency(b, Direction::In, Some(&owns)),
+            vec![(cb, owns[0])]
+        );
+        assert_eq!(
+            db.graph().adjacency(a, Direction::Out, None).len(),
+            3,
+            "adding a new bucket must not disturb existing node buckets"
+        );
+        (a, b, c)
+    };
+
+    // No snapshot after the new relation: recovery replays it from the WAL and
+    // rebuilds both adjacency maps and their secondary index exactly.
+    let db = Database::open(&dir, cfg(), Some(cat as Arc<dyn Catalog>)).unwrap();
+    let (a2, b2, c2) = check_initial(&db);
+    assert_eq!((a, b, c), (a2, b2, c2));
+    assert_eq!(db.graph().stats().adjacency_entries, 5);
+    let owns = db.graph().rel_type_ids(&["owns".to_string()])[0];
+    let cb = db.graph().relation_id(c, b, "owns").unwrap();
+    assert_eq!(
+        db.graph().adjacency(c, Direction::Out, None),
+        vec![(cb, owns)]
+    );
+    assert_eq!(
+        db.graph().adjacency(c, Direction::Out, Some(&[owns])),
+        vec![(cb, owns)]
+    );
+
+    // Traversal/path filters built through `Interner::id_of` after recovery:
+    // unknown names are ignored, and "all unknown" filters nothing in.
+    let at = TimeContext::at(1_500);
+    let engine = db.query();
+    let walked = engine
+        .traverse(
+            &[a2.0],
+            at,
+            3,
+            Direction::Out,
+            &["calls".to_string(), "ghost".to_string()],
+            None,
+            100,
+        )
+        .unwrap();
+    let reached: Vec<u64> = walked.nodes.iter().map(|node| node.id).collect();
+    assert_eq!(reached, vec![a2.0, b2.0]);
+    assert_eq!(walked.edges.len(), 1);
+
+    let path = engine
+        .path(
+            c2.0,
+            b2.0,
+            TimeContext::at(2_500),
+            2,
+            Direction::Out,
+            &["owns".to_string(), "ghost".to_string()],
+            &PathWeight::Hops,
+        )
+        .unwrap();
+    assert!(path.found);
+    assert_eq!(path.edges, vec![cb.0]);
+
+    let blocked = engine
+        .path(
+            a2.0,
+            c2.0,
+            at,
+            2,
+            Direction::Out,
+            &["calls".to_string(), "ghost".to_string()],
+            &PathWeight::Hops,
+        )
+        .unwrap();
+    assert!(
+        !blocked.found,
+        "replies is excluded by the calls+ghost filter"
+    );
+}
+
+#[test]
+fn kind_and_rel_type_filters_ignore_unknown_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cat) = open(tmp.path());
+    db.ingest_graph(
+        &[
+            ent("container", "a", 1_000, &[]),
+            ent("container", "b", 1_000, &[]),
+            ent("container", "c", 1_000, &[]),
+            ent("service", "s", 1_000, &[]),
+        ],
+        &[
+            rel("a", "b", "calls", 1_000, &[]),
+            rel("b", "c", "replies", 1_000, &[]),
+            rel("a", "c", "owns", 1_000, &[]),
+        ],
+    )
+    .unwrap();
+    let a = db
+        .graph()
+        .entity_id(&EntityRef::new("container", "a"))
+        .unwrap();
+    let c = db
+        .graph()
+        .entity_id(&EntityRef::new("container", "c"))
+        .unwrap();
+    let ab = db
+        .graph()
+        .relation_id(
+            a,
+            db.graph()
+                .entity_id(&EntityRef::new("container", "b"))
+                .unwrap(),
+            "calls",
+        )
+        .unwrap();
+    let ac = db.graph().relation_id(a, c, "owns").unwrap();
+
+    let engine = db.query();
+    let at = TimeContext::at(1_500);
+
+    // Requested names are resolved with id_of; unknown ones are ignored the
+    // same way the former interner scan ignored them.
+    let filtered = engine
+        .as_of(
+            at,
+            &["container".to_string(), "ghost".to_string()],
+            &["calls".to_string(), "ghost".to_string()],
+            100,
+            false,
+        )
+        .unwrap();
+    assert_eq!(filtered.nodes.len(), 3);
+    assert_eq!(filtered.edges.len(), 1);
+    assert_eq!(filtered.edges[0].id, ab.0);
+
+    // An all-unknown kind filter is an empty set (matches no node), not "no
+    // filter"; edges are unaffected by the kind filter, as before.
+    let no_kinds = engine
+        .as_of(at, &["ghost".to_string()], &[], 100, false)
+        .unwrap();
+    assert!(no_kinds.nodes.is_empty());
+    assert_eq!(no_kinds.edges.len(), 3);
+    // An all-unknown relation-type filter matches no edge.
+    let no_types = engine
+        .as_of(at, &[], &["ghost".to_string()], 100, false)
+        .unwrap();
+    assert_eq!(no_types.nodes.len(), 4);
+    assert!(no_types.edges.is_empty());
+
+    let walked = engine
+        .traverse(
+            &[a.0],
+            at,
+            2,
+            Direction::Out,
+            &["calls".to_string(), "ghost".to_string()],
+            None,
+            100,
+        )
+        .unwrap();
+    let reached: Vec<u64> = walked.nodes.iter().map(|node| node.id).collect();
+    assert_eq!(reached.len(), 2);
+    assert!(reached.contains(&a.0));
+    let none = engine
+        .traverse(
+            &[a.0],
+            at,
+            2,
+            Direction::Out,
+            &["ghost".to_string()],
+            None,
+            100,
+        )
+        .unwrap();
+    assert_eq!(none.nodes.len(), 1, "only the start node survives");
+    assert!(none.edges.is_empty());
+
+    let blocked = engine
+        .path(
+            a.0,
+            c.0,
+            at,
+            2,
+            Direction::Out,
+            &["calls".to_string(), "ghost".to_string()],
+            &PathWeight::Hops,
+        )
+        .unwrap();
+    assert!(!blocked.found);
+    let allowed = engine
+        .path(
+            a.0,
+            c.0,
+            at,
+            2,
+            Direction::Out,
+            &["owns".to_string(), "ghost".to_string()],
+            &PathWeight::Hops,
+        )
+        .unwrap();
+    assert!(allowed.found);
+    assert_eq!(allowed.edges, vec![ac.0]);
+    let unknown_only = engine
+        .path(
+            a.0,
+            c.0,
+            at,
+            2,
+            Direction::Out,
+            &["ghost".to_string()],
+            &PathWeight::Hops,
+        )
+        .unwrap();
+    assert!(!unknown_only.found);
+
+    // `metric_snapshot` is public and returns the same overlay that
+    // `as_of(..., with_metrics = true)` embeds for the edge.
+    let samples = vec![
+        MetricSample {
+            owner: Owner::Relation(ab),
+            metric: "rps".into(),
+            ts: 1_000,
+            value: 10.0,
+        },
+        MetricSample {
+            owner: Owner::Relation(ab),
+            metric: "rps".into(),
+            ts: 1_030,
+            value: 20.0,
+        },
+    ];
+    db.ingest_metrics(&samples).unwrap();
+    let snap = engine.metric_snapshot(ab.0, 1_000, 1_100);
+    assert_eq!(snap.len(), 3);
+    assert!((snap["rps.avg"] - 15.0).abs() < 1e-9);
+    assert!((snap["rps.max"] - 20.0).abs() < 1e-9);
+    assert!(snap.contains_key("rps.p99"));
+    assert!(engine.metric_snapshot(ac.0, 1_000, 1_100).is_empty());
+
+    let overlay = engine
+        .as_of(
+            TimeContext {
+                at: Some(1_500),
+                window: Some((1_000, 1_100)),
+                tx: None,
+            },
+            &[],
+            &[],
+            100,
+            true,
+        )
+        .unwrap();
+    let edge = overlay.edges.iter().find(|e| e.id == ab.0).unwrap();
+    assert_eq!(edge.metrics.as_ref(), Some(&snap));
+}

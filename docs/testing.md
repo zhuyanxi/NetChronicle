@@ -6,9 +6,9 @@
 
 | 层 | 位置 | 运行方式 | 说明 |
 |---|---|---|---|
-| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs`、`regressions.rs`、`cli.rs` | `cargo test --workspace` | 当前默认 187 passed + 0 ignored；`--all-features` 260 passed + 0 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录/调度租约/PATH/DURING/tx/changes/分页/错误信封/CLI 配置/统计/OpenAPI 回归已计入） |
+| 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs`、`regressions.rs`、`cli.rs` | `cargo test --workspace` | 当前默认 203 passed + 0 ignored；`--all-features` 276 passed + 0 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录/调度租约/PATH/DURING/tx/changes/分页/错误信封/CLI 配置/统计/OpenAPI/NC-016 索引与缓存回归已计入） |
 | 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 80 Rust tests + 214 smoke checks + 47 Playwright tests；详见 `frontend/docs/testing.md`，CI 接入见 NC-019 |
-| 性能基准 | `crates/nc-core/examples/bench.rs`、`scripts/bench.sh` | `./scripts/bench.sh --profile smoke`（短门禁）；`--profile full`（手动基线） | NC-015：35 项测量、116 条断言、15 个校验和；smoke 约 0.4 s，full 约 2.4 s（10,050 实体/100,000 关系/218,050 版本）；基线见 `docs/performance.md`、`docs/performance-baseline.json` |
+| 性能基准 | `crates/nc-core/examples/bench.rs`、`scripts/bench.sh` | `./scripts/bench.sh --profile smoke`（短门禁）；`--profile full`（手动基线） | NC-015：35 项测量、116 条断言、15 个校验和；smoke 约 0.2 s，full 从约 2.3 s 降至 NC-016 后约 1.1 s（10,050 实体/100,000 关系/218,050 版本）；基线 `docs/performance-baseline.json`、NC-016 结果 `docs/performance-nc016.json` 与 `docs/performance.md` |
 | 查询/API 缺陷复现 | `crates/nc-server/tests/regressions.rs` | `cargo test -p nc-server --test regressions` | 原 9 个 P1 复现已全部修复并取消 `#[ignore]`（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；随默认套件运行 |
 | 崩溃/恢复复现 | `crates/nc-core/tests/durability.rs`、`crates/nc-server/tests/crash_recovery.rs` | 需要 `test-failpoints` feature，见下 | 写 WAL、快照、提交、目录与子进程崩溃 |
 | 并发/可见性复现 | `crates/nc-core/tests/concurrency.rs` | 需要 `test-failpoints` feature | checkpoint/flush/GC 并发与失败注入 |
@@ -39,11 +39,11 @@ cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 
 ## 3. 已知缺陷复现矩阵
 
-截至 2026-12-18，NC-002–NC-015 与 NC-017–NC-018 已修复（NC-016、NC-019–NC-022 仍待办），原有 9 个 P1 复现全部取消 `#[ignore]` 并转为回归（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；NC-012 新增 DURING/DIFF `tx`、指标时间边界，NC-013/014 新增查询结果分页/确定性/存在性契约、统一 JSON 错误信封与校验，NC-015 建立性能基准，NC-017 修正 CLI/配置一致性，NC-018 修正 anchors 统计、OpenAPI schema、history 默认窗口与 capabilities。当前 **0 个** `#[ignore]` 复现。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **260 passed / 0 ignored / 0 failed**，默认套件为 **187 passed / 0 ignored / 0 failed**；前端见 `frontend/docs/testing.md`（80 Rust tests + 214 smoke checks + 47 e2e）。
+截至 2026-12-18，NC-002–NC-018 已修复（NC-019–NC-022 仍待办），原有 9 个 P1 复现全部取消 `#[ignore]` 并转为回归（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；NC-012 新增 DURING/DIFF `tx`、指标时间边界，NC-013/014 新增查询结果分页/确定性/存在性契约、统一 JSON 错误信封与校验，NC-015 建立性能基准，NC-016 完成索引/缓存/按页 overlay 优化，NC-017 修正 CLI/配置一致性，NC-018 修正 anchors 统计、OpenAPI schema、history 默认窗口与 capabilities。当前 **0 个** `#[ignore]` 复现。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **276 passed / 0 ignored / 0 failed**，默认套件为 **203 passed / 0 ignored / 0 failed**；前端见 `frontend/docs/testing.md`（80 Rust tests + 214 smoke checks + 47 e2e / 30.6 s）。
 
 当前已知缺陷复现矩阵为空；后续任务（NC-012–NC-022）新增复现时再按同样格式登记。
 
-### 3.1 已修复回归（NC-002–NC-015、NC-017–NC-018）
+### 3.1 已修复回归（NC-002–NC-018）
 
 以下用例已取消 `#[ignore]` 并进入常规 feature-gated 套件，验证 WAL 重开追加、torn-tail 截断与损坏策略：
 
@@ -213,6 +213,17 @@ NC-018 回归（统计、OpenAPI schema 与 API 文档细节）：
 - **history/capabilities**：history 默认 `to` 从 `now+1` 改为 `now`，默认窗口 `[now-1h, now)`；capabilities 的 `read_endpoints` 追加 jobs（共 12），新增 `job_endpoints`(3) 与 `docs_endpoints`(3) 并加覆盖全部 17 JSON 操作的 note（write+read+job 覆盖 16，capabilities 自身在 docs list）；测试断言列表与并集。
 - **前端**：`GraphStats` 增加 full_snapshots/delta_versions/absent_markers，概览改为 `14 anchors · 70.0% full snapshots · 4 absent markers`；`Capabilities` 增加 job_endpoints/docs_endpoints，`/api` 渲染四组 endpoint 并删除 “read list omits jobs”“lacks component schemas” 旧 caveat，更新 OpenAPI/ErrorEnvelope 说明；fixtures（stats/capabilities）与 pages/routes 断言同步，smoke 214/214、e2e 47/47（31.3 s）；截图已重新生成并人工审阅（home、api 等）。
 - **文档**：`docs/api.md` 增加 OpenAPI 文档节、改正 anchors/stats 示例与守恒说明、capabilities 完整示例/覆盖关系、history 默认窗口、relation metrics `{id}`；architecture 不变式 17–19；inventory 顶部 post-audit 注记与旧数字标注；README/zh、frontend README/testing 同步。
+
+NC-016 回归（邻接/identity/series 索引、decoded cache 与按页 metric overlay）：
+
+- **图索引**：`GraphInner` 保留 `out_adj`/`in_adj`，新增 `out_adj_by_node`/`in_adj_by_node: HashMap<u64, Vec<u32>>`（node→sorted rel_type）；`add_relation_adjacency`/`remove_relation_adjacency` 在关系插入、commit rollback 与 snapshot `into_inner` 重建时维护。engine `adjacency()`（TRAVERSE/PATH）、`GraphStore::adjacency`、`incident_relations` 只遍历该 node 的 bucket；公开 `adjacency` 现按 `(relation_id, rel_type)` 确定排序并保留 Both self-loop 重复；Out 不再触碰 in 索引。
+- **identity**：`Interner::id_of` 用 name→id map（≤8 symbols 走有界线性快路径，其余 hash O(1)）替代 `iter().find`；`entity_id`/`relation_id`/`rel_type_ids`/`entity_exists`/`resolve_entities`/`resolve_relations` 及 as_of/traverse/path 的 kind/rel 过滤全部使用；`entity_lookup` 改为嵌套 `kind→key→id`，查询借用 `&str` 不再每次分配 key。未知名称不 intern、结果同旧逻辑。
+- **liveness**：新增 `chain_exists_at`（与 `as_of(...).is_some()` 同版本/commit/effective-end/absence 语义，但不 clone/replay props；网格测试对比），TRAVERSE/PATH 与 `endpoints_present` 使用；`QueryEngine::metric_snapshot` 改为 pub 供 HTTP 分页后调用。
+- **指标索引/缓存**：`MetricInner.by_owner` 使 `series_of` O(owner degree)；`find_series` 用 `Interner::id_of`。`MetricStore.decoded` 缓存 `segment::read_all`（`Arc<HashMap<series, Vec<Point>>>`），上限 32 segments / 1,000,000 decoded points，FIFO 淘汰，超大单 segment 不保留；`range` 走缓存并保持窗口/优先级/重复 ts latest-wins/错误行为；GC、`commit_flush`、`register_segment`、`restore_validated` 在 inner→decoded 锁序下失效/清缓存；decode/IO 错误不缓存。`SegmentMeta`/文件格式与 catalog 未变。
+- **HTTP 按页 overlay**：`GET /v1/graph/as-of?metrics=true` 仍取完整排序结果以给出精确 `total/has_more`，但只在 `page_rows` 后对当前页 edges 调 `metric_snapshot`（不再对全图 100,000 边算 overlay）；响应字段/排序/分页不变。新增 HTTP 测试覆盖 limit=3 节点截断、limit=4 跨节点/边、cursor 页、exact-fit 与逐页 metrics 与全页一致。
+- **实测（full，3-run 中位数；回报见 `docs/performance.md` §NC-016 与 `docs/performance-nc016.json`，116/116 校验、15 checksums 与基线一致）**：adjacency 4.19→0.13 ms（32×）；traverse_plain 3.23→0.87 ms、traverse_metric 12.23→0.06；path_hops 17.74→4.84、path_metric 23.52→0.14；engine overlay 613→11.8 ms、series_of 1.82→0.11、range 97.6→0.17、aggregate 97.2→0.07、downsample 9.7→0.01；as_of_plain 102→40 ms、diff198→45、during102.7→107.2（≤115）；HTTP as_of metrics limit10250 9.064→0.066 s；console overlay 9.31→0.394 s；RSS 采样峰值 582→535 MiB，server RSS 138.7 MiB。未达/边界：`reopen.after_checkpoint` 37.4→44.3 ms（目标≤44，差0.3ms，索引重建约+7ms，仍在1.2×内）；identity 微查（entity_id 0.92→1.03ms/10k，因计时循环构造 key；relation/find_series 略增几 ns）；`metrics.gc` 0.82→1.64ms（缓存失效，绝对值小）。
+- **测试**：16 个新回归（graph store 3、snapshot 1、engine unit 2、engine integration 2、metrics store 7、HTTP 1）；默认 **203 passed / 0 ignored**，`--all-features` **276 passed / 0 ignored**；clippy/fmt 通过。前端无代码改动，回归 `cargo test` 80、smoke 214/214、e2e 47/47（30.6 s）；截图未变（e2e 生成后回退）。
+- **文档**：`docs/performance.md` 新增 NC-016 结果/阈值对照/console 复验/边界记录；`docs/architecture.md` §2.3/§3.4/不变式 20–22；`docs/remediation-tasks.md` NC-016 完成记录；README/zh、frontend docs、inventory post-audit 同步；`docs/performance-baseline.json` 保留为 NC-015 对比基线。
 
 ### 3.2 通过的基线用例
 

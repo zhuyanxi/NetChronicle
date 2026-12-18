@@ -3,7 +3,7 @@
 - **生成日期**：2026-12-14（2026-12-15 纳入前端应用联动复核）
 - **依据**：2026-12-14 项目状态分析（只读审计 + 实测复现）；2026-12-15 前端应用（`frontend/`）审计
 - **范围**：`crates/nc-core`、`crates/nc-meta`、`crates/nc-server`、`frontend/`、`docs/`（含 `docs/frontend-api-inventory.md`）、`examples/`、`website/` 及工程化基建
-- **状态**：P0（NC-001–NC-005）已完成；P1 的 NC-006–NC-015 已完成；P2 的 NC-017、NC-018 已完成（2026-12-15/16/17/18）；其余 P2 待办；前端 app 已落地（2026-12-15，基于提交 `2827049` 复核）；完成时更新任务状态并附提交/PR 链接
+- **状态**：P0（NC-001–NC-005）已完成；P1 的 NC-006–NC-015 已完成；P2 的 NC-016–NC-018 已完成（2026-12-15/16/17/18）；其余 P2 待办；前端 app 已落地（2026-12-15，基于提交 `2827049` 复核）；完成时更新任务状态并附提交/PR 链接
 - **规模估算**：S（≤0.5 天）、M（1–2 天）、L（3–5 天），单人估算，仅用于排序参考
 
 ## 0. 优先级与执行约定
@@ -25,13 +25,16 @@ console 服务端调用全部 17 个 `/v1` JSON 端点（后端无 CORS）；页
 `frontend/e2e/tests/`；测试基线见 [frontend/docs/testing.md](../frontend/docs/testing.md)，后端 API 审计快照见
 [frontend-api-inventory.md](frontend-api-inventory.md)。
 
-当前基线（2026-12-18，NC-008–NC-015、NC-017–NC-018 完成后）：
+当前基线（2026-12-18，NC-008–NC-018 完成后）：
 
-- 后端：默认 `cargo test --workspace` **187 passed / 0 ignored**；`--all-features` **260 passed / 0 ignored**。
+- 后端：默认 `cargo test --workspace` **203 passed / 0 ignored**；`--all-features` **276 passed / 0 ignored**。
 - 前端：80 个 Rust tests（29 unit + 17 routes + 34 pages）、`scripts/smoke.sh` **214** 项 HTTP 检查、
-  Playwright E2E 47 个用例（31.3 s，`frontend/docs/testing.md`）。
-- 性能：`./scripts/bench.sh --profile smoke` 116/116（约 0.4 s）；`--profile full` 实测基线
-  10,050 实体 / 100,000 关系 / 218,050 版本（见 `docs/performance.md`、`docs/performance-baseline.json`）。
+  Playwright E2E 47 个用例（30.6 s，`frontend/docs/testing.md`）。
+- 性能（NC-016 后，full 3-run 中位数）：`./scripts/bench.sh --profile smoke` 116/116；
+  10,050 实体 / 100,000 关系 / 218,050 版本上 AS OF ~40 ms、DURING ~107 ms、DIFF ~45 ms、
+  TRAVERSE 0.87/0.06 ms、PATH 4.84/0.14 ms、200 边 overlay 11.8 ms；console overlay 0.394 s。
+  NC-015 对比基线见 `docs/performance-baseline.json`，NC-016 结果见 `docs/performance-nc016.json`
+  与 `docs/performance.md`。
 - 工程缺口：前端 `cargo clippy --all-targets -- -D warnings` 在 Rust 1.99 下仍有 25 个 lib lint；
   前端 Rust tests/smoke/e2e 尚未接入 CI（NC-019）；`frontend/tests/fixtures` 需手工刷新。
 - 前端现有说明：`/api` 页与 README 将单写者、metric 窗口、DURING/history、拓扑 tx 与指标时间边界、查询分页/排序/存在性、统一错误信封与校验、anchor 统计、typed OpenAPI schema/capabilities、change-feed cursor/gap 作为契约说明；
@@ -86,7 +89,7 @@ console 服务端调用全部 17 个 `/v1` JSON 端点（后端无 CORS）；页
 | 13 | NC-013 | P1 | 查询结果契约：存在性、limit/truncated、确定性排序与分页 | NC-001, NC-009, NC-010, NC-012 | M | 已完成 | 已完成适配 |
 | 14 | NC-014 | P1 | HTTP 错误信封与请求校验统一 | NC-001, NC-012 | M | 已完成 | 已完成适配 |
 | 15 | NC-015 | P1 | 性能基准与规模测试基座 | NC-001, NC-005, NC-007, NC-009, NC-010, NC-013 | M | 已完成 | 已完成回归（console 规模验收） |
-| 16 | NC-016 | P2 | 邻接/identity/series 索引与查询路径优化 | NC-015 | L | 待办 | 仅回归 |
+| 16 | NC-016 | P2 | 邻接/identity/series 索引与查询路径优化 | NC-015 | L | 已完成 | 已完成回归（无代码改动） |
 | 17 | NC-017 | P2 | CLI/配置一致性：`NC_ANCHOR_STRIDE`、`info`/`demo`、配置表 | NC-008 | S | 已完成 | 已完成适配（脚本核对/文档） |
 | 18 | NC-018 | P2 | 统计、OpenAPI schema 与 API 文档细节修正 | NC-001, NC-009, NC-010, NC-012, NC-013, NC-014 | M | 已完成 | 已完成适配 |
 | 19 | NC-019 | P2 | 工程化基建：Git、LICENSE、CI、MSRV、rustdoc、`.gitignore` | — | S/M | 待办 | 需改（CI/工具链） |
@@ -222,11 +225,11 @@ flowchart TD
 
 **前端联动批次（与后端任务同批交付，不单独排到末尾）**：
 
-- **已完成适配，复核即可**：NC-004、NC-006、NC-007、NC-008、NC-009、NC-010、NC-011、NC-012、NC-013、NC-014、NC-017、NC-018。
-- **仅回归**：NC-002、NC-003、NC-005、NC-015、NC-016；NC-001 的前端测试基座由 NC-019 接入门禁。
+- **已完成适配/回归，复核即可**：NC-004、NC-006、NC-007、NC-008、NC-009、NC-010、NC-011、NC-012、NC-013、NC-014、NC-015、NC-016、NC-017、NC-018。
+- **仅回归（待后续任务复核时执行）**：NC-002、NC-003、NC-005；NC-001 的前端测试基座由 NC-019 接入门禁。
 - **需改前端**：NC-021（BFF 鉴权/超时/健康）。
 - **轻量联动**：NC-019（双工作区 CI/工具链/夹具门禁）、NC-020（website/examples 链接到现有 console）、NC-022（文档/截图/发布收口）。
-- **同步节奏**：NC-009/010/011/012/013/014/017/018 已完成并清理对应前端告警/缺口说明与刷新 fixtures；NC-021 完成后统一更新 `/api` 页与 README，再由 NC-022 生成截图与发布说明。
+- **同步节奏**：NC-009/010/011/012/013/014/016/017/018 已完成（NC-016 为仅回归）；NC-021 完成后统一更新 `/api` 页与 README，再由 NC-022 生成截图与发布说明。
 
 ## 3. P0 — 发布阻断（NC-001–NC-005）
 
@@ -777,10 +780,10 @@ flowchart TD
 
 ### NC-016 — 邻接/identity/series 索引与查询路径优化 `P2`
 
-- **规模**：L ｜ **状态**：待办
+- **规模**：L ｜ **状态**：已完成（2026-12-18）
 - **依赖**：NC-015
 - **主要文件**：`crates/nc-core/src/graph/store.rs`、`crates/nc-core/src/query/engine.rs`、`crates/nc-core/src/metrics/store.rs`、相关测试/benchmark、`frontend/tests/`（回归）
-- **前端联动（2026-12-15 复核）**：**仅回归，无代码改动**。索引/查询优化不应改变 API 契约；验证优化前后 console 关键页结果/顺序/限制（由 NC-013 定义）一致，运行 `frontend/scripts/test.sh` 与相关 smoke/e2e；若页面耗时瓶颈在 BFF 而非后端，另行列入 Backlog。
+- **前端联动（已完成回归，2026-12-18；原结论：仅回归，无代码改动）**。未改前端代码/契约：前端 Rust tests 80、smoke 214/214、e2e 47/47（30.6 s）全部通过；console 规模复验全页 HTTP 200：overlay 页 9.308 s→**0.394 s**（后端 9.064→0.066 s），overview 0.060、graph default 0.082、diff 0.088、traverse 0.714/0.752、path 0.712/0.723、metrics picker 1.762 s（54 MB）。traverse/path 页 ~0.72 s 仍为 BFF 解析全量 snapshot 标签的既有瓶颈（后端查询已 <0.01 s），按任务约定列入 backlog/后续（非 NC-016 后端契约变更）。
 
 **问题**：基于代码审计与 NC-015 量化的查询热点；当前 `out_adj`/`in_adj` 为 `HashMap<(node, rel_type), Vec<RelationId>>`，`adjacency()` 每次遍历全部 key 过滤 `k.0 == node`；owner→series、kind/key→entity 也存在线性扫描。
 
@@ -798,6 +801,15 @@ flowchart TD
 - NC-015 基线中的目标场景达到明确提升（在基准文档中定义阈值），如 TRAVERSE/PATH 在 10k 边上显著下降。
 - 现有语义测试（含历史边、删除边）全部通过；无新增竞态/内存泄漏；文档说明取舍。
 - 前端关键页在优化后结果与限制语义一致，测试/smoke 回归通过。
+
+**实施记录（2026-12-18）**：
+
+- **图索引**：`GraphInner` 保留 `out_adj`/`in_adj`，新增 `out_adj_by_node`/`in_adj_by_node`（node→sorted rel_type）；`add_relation_adjacency`/`remove_relation_adjacency` 在 apply_op、commit rollback、snapshot `into_inner` 中一致维护（rollback 只在 bucket 空时移除 type）；engine `adjacency`、`GraphStore::adjacency`（改为 `(rel_id, rel_type)` 确定排序）、`incident_relations` 仅遍历索引 bucket；snapshot/WAL 格式未变。`entity_lookup` 改嵌套 `kind→key→id`；`Interner::id_of`（当前 map + ≤8 symbols 有界快路径）替代全部图/查询 interner 线性扫描。
+- **liveness/指标**：`chain_exists_at` 与 `as_of(...).is_some()` 语义一致但不物化 props（网格测试），用于 TRAVERSE/PATH/`endpoints_present`；`QueryEngine::metric_snapshot` 改为 pub。Metric `by_owner` 索引 + `Interner::id_of`；`MetricStore.decoded` 缓存 `segment::read_all`，上限 32 segments / 1,000,000 points，FIFO；range 保留窗口/优先级/latest-wins；GC、flush、register_segment、restore 在 inner→decoded 锁序下失效；错误不缓存。`docs/performance.md` 记录缓存边界/锁序/风险（含 corrupt non-target block 也会 Err）。
+- **HTTP**：`get_as_of` 仍读完整结果保证精确 totals，但仅对 `page_rows` 后当前页 edges 调 `metric_snapshot`；新增 HTTP 测试（limit 3 节点页、limit 4 节点+首边、cursor 页、exact-fit、逐页与全页 metrics 一致）。`GET /v1/graph/as-of?metrics=true&limit=10250`：9.064 s→0.066 s，响应仍是 200 edges。
+- **对照（full 3-run 中位数；116/116 与 15 checksums 与基线一致）**：adjacency 4.19→0.13 ms（32×）、traverse_plain 3.23→0.87、traverse_metric 12.23→0.06、path_hops 17.74→4.84、path_metric 23.52→0.14、overlay 613→11.8 ms、series_of 1.82→0.11、range 97.6→0.17、aggregate 97.2→0.07、downsample 9.7→0.01、as_of_late 102→40、diff198→45、during102.7→107.2（≤115）、wal replay113→114.5、build fixture553→568（≤880）、RSS 582→535 MiB、serving RSS 138.7 MiB；console overlay 9.31→0.394 s。未达/边界：`reopen.after_checkpoint` 37.4→44.3 ms（目标≤44，差0.3 ms，索引重建约 +7 ms，仍≤1.2×）；identity 微查略增（entity_id 0.92→1.03 ms/10k，计时循环含 key 构造）；`metrics.gc` 0.82→1.64 ms。均写入 `docs/performance.md`，未放宽目标。
+- **测试**：16 个新回归（graph store 3、snapshot 1、engine unit 2、integration 2、metrics store 7、HTTP 1）；默认 **203 passed / 0 ignored**、all-features **276 passed / 0 ignored**；clippy/fmt 通过；frontend 80/214/47（30.6 s）回归通过、截图无变化（e2e 后回退）。交付：`docs/performance-nc016.json`（3-run 候选报告之一）与 `docs/performance-baseline.json` 并存。
+- **文档**：`docs/performance.md` 新增 NC-016 结果/阈值对照/console 复验/边界与复现；`docs/architecture.md` §2.3/§3.4/不变式 20–22；README/zh、docs/testing、frontend README/testing、inventory 同步。
 
 ---
 
@@ -994,7 +1006,7 @@ flowchart TD
 
 - **Gate P0**：NC-001–NC-005 完成，P0 回归用例全绿，单机崩溃/并发/重启恢复测试通过，文档明确 ACK 与恢复语义 → 可考虑内部试点。
 - **Gate P1**：NC-006–NC-015 完成，指标持久性/对账、单写者/worker、查询正确性、API 契约与性能基线就绪（NC-015：smoke 116/116、full 10k 实体/100k 关系基线与 NC-016 阈值、console 规模页验收）；NC-008–NC-014 的前端契约/页面切片同步，NC-009/010/011 的旧 workaround、NC-012 的 tx 缺口、NC-013/014 的旧截断/双错误格式缺口已全部清除（topology tx / metric valid-time、query pagination/order/existence、unified JSON errors 边界已明确），`frontend/scripts/test.sh` + `smoke.sh` 通过 → 可进入小规模试点。
-- **Gate P2**：NC-016–NC-022 完成，性能优化、工程化（含前端 CI/双工具链）、安全运维、文档与示例收口；NC-017/018 已完成（CLI/config、anchors/OpenAPI/capabilities + 前端切片），NC-021 的前端切片随后同步；截图/测试计数/发布说明包含前端，发布 gate 记录 `frontend/scripts/test.sh`+`smoke.sh`（及约定的 e2e）→ 可评估 v0.2 发布。
+- **Gate P2**：NC-016–NC-022 完成，性能优化、工程化（含前端 CI/双工具链）、安全运维、文档与示例收口；NC-016 已完成（索引/decoded cache/按页 overlay，full 3-run 对照与 console 复验见 `docs/performance.md`、`docs/performance-nc016.json`），NC-017/018 已完成（CLI/config、anchors/OpenAPI/capabilities + 前端切片）；NC-019–NC-022 待办，NC-021 的前端切片随后同步；截图/测试计数/发布说明包含前端，发布 gate 记录 `frontend/scripts/test.sh`+`smoke.sh`（及约定的 e2e）→ 可评估 v0.2 发布。
 
 ## 7. 验证命令（建议纳入本地与 CI）
 

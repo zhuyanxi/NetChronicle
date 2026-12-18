@@ -359,8 +359,8 @@ frontend/      NetChronicle Console: Topcoat v0.12.1 SSR frontend (see frontend/
 ```
 
 ```bash
-cargo test          # 187 tests: unit, engine integration, scheduler, HTTP, CLI
-cargo test --workspace --all-features   # 260 tests incl. durability/crash recovery/concurrency
+cargo test          # 203 tests: unit, engine integration, scheduler, HTTP, CLI
+cargo test --workspace --all-features   # 276 tests incl. durability/crash recovery/concurrency
 cargo clippy --all-targets -- -D warnings
 ./scripts/bench.sh --profile smoke     # short NC-015 performance gate (full: --profile full)
 ```
@@ -397,14 +397,15 @@ Research behind the console: [docs/research/topcoat-core.md](docs/research/topco
 
 This is an MVP that is honest about its edges:
 
-* The measured baseline in [docs/performance.md](docs/performance.md) (release, Apple M4, 10,050
-  entities / 100,000 relations / 218,050 versions) puts AS OF at ~106–134 ms, DURING ~104 ms,
-  DIFF ~205 ms, TRAVERSE at 3.4 ms plain / 12.4 ms with a metric predicate, and PATH at 18.5 ms
-  hops / 23.4 ms metric. The known hotspot is the metric overlay (O(edges × series × windows)):
-  a 200-edge engine overlay took ~0.6 s, and the HTTP handler's need to materialise the whole
-  result before slicing a 10k-row page pushed a console overlay page to ~9.3 s. This is the
-  quantified target for NC-016 indexing/batch aggregation (and an API-level overlay budget);
-  see docs/performance.md for worst paths and thresholds.
+* [docs/performance.md](docs/performance.md) records the measured baseline and the NC-016
+  results (release, Apple M4, 10,050 entities / 100,000 relations / 218,050 versions, 3-run
+  medians): AS OF ~40 ms, DURING ~107 ms, DIFF ~45 ms, TRAVERSE 0.87 ms plain / 0.06 ms metric,
+  PATH 4.84 ms hops / 0.14 ms metric, a 200-edge engine overlay 11.8 ms (was 613 ms) and metric
+  range 0.17 ms (was 98 ms). Node→type adjacency indexes, O(1) symbol lookup, the decoded
+  segment cache and page-level HTTP overlays cut the 10k-row console overlay page from 9.3 s to
+  0.39 s (backend 9.06 s → 0.066 s). Remaining trade-offs (a few borderline targets, ~0.7 s
+  BFF-bound traverse/path pages and the 54 MB `/metrics` picker) and reproduction commands are
+  in docs/performance.md.
 * No compaction yet; retention operates at segment granularity.
 * p99 is exact and therefore decoded from raw points; no sketches.
 * No authentication. Bind to loopback or put it behind a gateway.

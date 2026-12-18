@@ -18,7 +18,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use crate::error::{NcError, NcResult};
 use crate::graph::store::{Direction, GraphInner, RelationRecord};
-use crate::graph::GraphStore;
+use crate::graph::{GraphStore, VersionChain};
 use crate::metrics::store::{AggKind, MetricStore, Owner};
 use crate::model::{EntityId, PropValue, Props, Tick};
 
@@ -318,22 +318,15 @@ impl<'a> QueryEngine<'a> {
             let kind_set: Option<HashSet<u32>> = if kinds.is_empty() {
                 None
             } else {
-                Some(
-                    g.interner
-                        .iter()
-                        .filter(|(_, n)| kinds.iter().any(|k| k == n))
-                        .map(|(i, _)| i)
-                        .collect(),
-                )
+                Some(kinds.iter().filter_map(|k| g.interner.id_of(k)).collect())
             };
             let rel_set: Option<HashSet<u32>> = if rel_types.is_empty() {
                 None
             } else {
                 Some(
-                    g.interner
+                    rel_types
                         .iter()
-                        .filter(|(_, n)| rel_types.iter().any(|k| k == n))
-                        .map(|(i, _)| i)
+                        .filter_map(|k| g.interner.id_of(k))
                         .collect(),
                 )
             };
@@ -403,7 +396,14 @@ impl<'a> QueryEngine<'a> {
         Ok(out)
     }
 
-    fn metric_snapshot(&self, relation: u64, from: Tick, to: Tick) -> HashMap<String, f64> {
+    /// Aggregated metric overlay for one relation over the window `[from, to)`.
+    ///
+    /// Returns `<name>.avg`, `<name>.max` and `<name>.p99` for every series
+    /// owned by `relation` that has samples in the window; an empty map means
+    /// the relation has no series or no samples there. This is the same map
+    /// embedded in `as_of(..., with_metrics = true)` edge rows, exposed so HTTP
+    /// handlers can resolve metrics only for the edges on the returned page.
+    pub fn metric_snapshot(&self, relation: u64, from: Tick, to: Tick) -> HashMap<String, f64> {
         let mut out = HashMap::new();
         let owner = Owner::Relation(crate::model::RelationId(relation));
         for (name, sid) in self.metrics.series_of(owner) {
@@ -714,10 +714,9 @@ impl<'a> QueryEngine<'a> {
                 None
             } else {
                 Some(
-                    g.interner
+                    rel_types
                         .iter()
-                        .filter(|(_, n)| rel_types.iter().any(|k| k == n))
-                        .map(|(i, _)| i)
+                        .filter_map(|t| g.interner.id_of(t))
                         .collect(),
                 )
             };
@@ -753,7 +752,7 @@ impl<'a> QueryEngine<'a> {
                         Some(r) => r,
                         None => continue,
                     };
-                    if rec.chain.as_of(at, ctx.tx).is_none()
+                    if !chain_exists_at(&rec.chain, at, ctx.tx)
                         || !endpoints_present(g, rec, at, ctx.tx)
                     {
                         continue;
@@ -883,10 +882,9 @@ impl<'a> QueryEngine<'a> {
                 None
             } else {
                 Some(
-                    g.interner
+                    rel_types
                         .iter()
-                        .filter(|(_, n)| rel_types.iter().any(|k| k == n))
-                        .map(|(i, _)| i)
+                        .filter_map(|t| g.interner.id_of(t))
                         .collect(),
                 )
             };
@@ -979,7 +977,7 @@ impl<'a> QueryEngine<'a> {
                         Some(r) => r,
                         None => continue,
                     };
-                    if rec.chain.as_of(at, ctx.tx).is_none()
+                    if !chain_exists_at(&rec.chain, at, ctx.tx)
                         || !endpoints_present(g, rec, at, ctx.tx)
                     {
                         continue;
@@ -1135,6 +1133,32 @@ fn edge_effective_intervals(
     merge_intervals(out)
 }
 
+/// True when the chain has a visible, present version at `(vt, tx)`.
+///
+/// This is the liveness-only equivalent of `chain.as_of(vt, tx).is_some()`:
+/// the same version/commit selection and effective-end boundary check, but
+/// without materialising the version's properties (anchor clone + patch
+/// replay). Traverse and path only ask whether a relation and its endpoints
+/// exist, so avoiding that reconstruction is most of their edge-expansion
+/// cost.
+fn chain_exists_at(chain: &VersionChain, vt: Tick, tx: Option<u64>) -> bool {
+    let tx = tx.unwrap_or(u64::MAX);
+    let versions = chain.versions();
+    let upper = versions.partition_point(|v| v.vt_from <= vt);
+    if upper == 0 {
+        return false;
+    }
+    let Some(idx) = (0..upper).rev().find(|&i| versions[i].commit_seq <= tx) else {
+        return false;
+    };
+    if let Some(end) = chain.effective_end(idx, tx) {
+        if end <= vt {
+            return false;
+        }
+    }
+    !versions[idx].body.is_absent()
+}
+
 /// True when both endpoints of an edge exist at the queried instant.
 ///
 /// An edge is a channel between two live things. The write path closes incident
@@ -1151,13 +1175,11 @@ pub(crate) fn endpoints_present(
     let src_ok = g
         .entities
         .get(&rec.src)
-        .and_then(|e| e.chain.as_of(at, tx))
-        .is_some();
+        .is_some_and(|e| chain_exists_at(&e.chain, at, tx));
     let dst_ok = g
         .entities
         .get(&rec.dst)
-        .and_then(|e| e.chain.as_of(at, tx))
-        .is_some();
+        .is_some_and(|e| chain_exists_at(&e.chain, at, tx));
     src_ok && dst_ok
 }
 
@@ -1170,16 +1192,26 @@ fn adjacency(
 ) -> Vec<(u64, u32)> {
     let mut out = Vec::new();
     if matches!(dir, Direction::Out | Direction::Both) {
-        for (k, v) in g.out_adj.iter() {
-            if k.0 == node && rel_ids.is_none_or(|s| s.contains(&k.1)) {
-                out.extend(v.iter().map(|r| (r.0, k.1)));
+        if let Some(types) = g.out_adj_by_node.get(&node) {
+            for rel_type in types {
+                if rel_ids.is_some_and(|s| !s.contains(rel_type)) {
+                    continue;
+                }
+                if let Some(list) = g.out_adj.get(&(node, *rel_type)) {
+                    out.extend(list.iter().map(|r| (r.0, *rel_type)));
+                }
             }
         }
     }
     if matches!(dir, Direction::In | Direction::Both) {
-        for (k, v) in g.in_adj.iter() {
-            if k.0 == node && rel_ids.is_none_or(|s| s.contains(&k.1)) {
-                out.extend(v.iter().map(|r| (r.0, k.1)));
+        if let Some(types) = g.in_adj_by_node.get(&node) {
+            for rel_type in types {
+                if rel_ids.is_some_and(|s| !s.contains(rel_type)) {
+                    continue;
+                }
+                if let Some(list) = g.in_adj.get(&(node, *rel_type)) {
+                    out.extend(list.iter().map(|r| (r.0, *rel_type)));
+                }
             }
         }
     }
@@ -1217,4 +1249,185 @@ pub fn diff_props(a: &Props, b: &Props) -> Vec<PropChange> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::store::{apply_op, GraphOp};
+    use crate::model::Props;
+
+    /// The previous full-scan adjacency implementation, kept as the reference
+    /// oracle for the indexed version.
+    fn reference_adjacency(
+        g: &GraphInner,
+        node: u64,
+        dir: Direction,
+        rel_ids: Option<&HashSet<u32>>,
+    ) -> Vec<(u64, u32)> {
+        let mut out = Vec::new();
+        if matches!(dir, Direction::Out | Direction::Both) {
+            for (k, v) in g.out_adj.iter() {
+                if k.0 == node && rel_ids.is_none_or(|s| s.contains(&k.1)) {
+                    out.extend(v.iter().map(|r| (r.0, k.1)));
+                }
+            }
+        }
+        if matches!(dir, Direction::In | Direction::Both) {
+            for (k, v) in g.in_adj.iter() {
+                if k.0 == node && rel_ids.is_none_or(|s| s.contains(&k.1)) {
+                    out.extend(v.iter().map(|r| (r.0, k.1)));
+                }
+            }
+        }
+        out.sort_unstable_by_key(|(relation_id, rel_type)| (*relation_id, *rel_type));
+        out
+    }
+
+    #[test]
+    fn indexed_adjacency_matches_full_scan_semantics() {
+        let mut g = GraphInner::new();
+        let kind = g.intern_kind("pod").0;
+        let calls = g.intern_rel("calls").0;
+        let replies = g.intern_rel("replies").0;
+        let owns = g.intern_rel("owns").0;
+        for id in 0..4u64 {
+            let op = GraphOp::EntityVersion {
+                id,
+                kind,
+                key: format!("e{id}"),
+                vt_from: 100,
+                vt_to: None,
+                commit_seq: 1,
+                ingest_ts: 100,
+                props: Some(Props::new()),
+            };
+            apply_op(&mut g, &op, 64, 4).unwrap();
+        }
+        let relations = [
+            (0u64, 0u64, 1u64, calls),
+            (1, 0, 2, replies),
+            (2, 2, 0, calls),
+            (3, 0, 0, calls),
+            (4, 0, 1, replies),
+            (5, 1, 2, owns),
+            (6, 2, 1, owns),
+        ];
+        for (id, src, dst, rel_type) in relations {
+            let op = GraphOp::RelationVersion {
+                id,
+                src,
+                dst,
+                rel_type,
+                vt_from: 100,
+                vt_to: None,
+                commit_seq: 1,
+                ingest_ts: 100,
+                props: Some(Props::new()),
+            };
+            apply_op(&mut g, &op, 64, 4).unwrap();
+        }
+
+        let filters: Vec<Option<HashSet<u32>>> = vec![
+            None,
+            Some([calls].into_iter().collect()),
+            Some([replies, owns].into_iter().collect()),
+            Some(HashSet::new()),
+            Some([999].into_iter().collect()),
+        ];
+        for node in 0..5u64 {
+            for dir in [Direction::Out, Direction::In, Direction::Both] {
+                for filter in &filters {
+                    let got = adjacency(&g, node, dir, filter.as_ref());
+                    let want = reference_adjacency(&g, node, dir, filter.as_ref());
+                    assert_eq!(got, want, "node={node} dir={dir:?} filter={filter:?}");
+                    assert!(got.windows(2).all(|w| w[0] <= w[1]));
+                }
+            }
+        }
+
+        // Both keeps a self-loop twice; Out and In each see it once.
+        let both = adjacency(&g, 0, Direction::Both, None);
+        assert_eq!(both.iter().filter(|(r, _)| *r == 3).count(), 2);
+        assert_eq!(
+            adjacency(&g, 0, Direction::Out, None)
+                .iter()
+                .filter(|(r, _)| *r == 3)
+                .count(),
+            1
+        );
+        assert_eq!(
+            adjacency(&g, 0, Direction::In, None)
+                .iter()
+                .filter(|(r, _)| *r == 3)
+                .count(),
+            1
+        );
+
+        // The id_of-built filter ignores unknown names; an all-unknown filter
+        // is an empty set (matches nothing), never "no filter".
+        let ids: HashSet<u32> = ["calls", "not-a-type"]
+            .iter()
+            .filter_map(|n| g.interner.id_of(n))
+            .collect();
+        assert_eq!(ids, [calls].into_iter().collect());
+        assert_eq!(
+            adjacency(&g, 0, Direction::Out, Some(&ids)),
+            reference_adjacency(&g, 0, Direction::Out, Some(&ids))
+        );
+        let unknown: HashSet<u32> = ["not-a-type"]
+            .iter()
+            .filter_map(|n| g.interner.id_of(n))
+            .collect();
+        assert!(unknown.is_empty());
+        assert!(adjacency(&g, 0, Direction::Both, Some(&unknown)).is_empty());
+    }
+
+    #[test]
+    fn chain_exists_at_matches_as_of_liveness() {
+        let empty = VersionChain::new(2);
+        assert!(!chain_exists_at(&empty, 100, None));
+
+        // Anchor, patch, absence marker, same-vt correction, explicit end and a
+        // zero-length explicit interval: every resolution corner the liveness
+        // helper must mirror from VersionChain::as_of.
+        let mut chain = VersionChain::new(2);
+        chain.insert(100, None, 1, 100, Some(Props::new())).unwrap();
+        chain.insert(150, None, 2, 150, Some(Props::new())).unwrap();
+        chain.insert(200, None, 3, 200, None).unwrap();
+        chain.insert(300, None, 4, 300, Some(Props::new())).unwrap();
+        chain.insert(300, None, 5, 300, Some(Props::new())).unwrap();
+        chain
+            .insert(400, Some(500), 6, 400, Some(Props::new()))
+            .unwrap();
+        chain
+            .insert(600, Some(600), 7, 600, Some(Props::new()))
+            .unwrap();
+
+        let vts = [
+            0, 50, 99, 100, 149, 150, 199, 200, 250, 299, 300, 350, 399, 400, 499, 500, 550, 599,
+            600, 601,
+        ];
+        let txs = [
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(7),
+            Some(8),
+        ];
+        for tx in txs {
+            for vt in vts {
+                assert_eq!(
+                    chain_exists_at(&chain, vt, tx),
+                    chain.as_of(vt, tx).is_some(),
+                    "liveness disagreed with as_of at vt={vt} tx={tx:?}"
+                );
+            }
+        }
+    }
 }

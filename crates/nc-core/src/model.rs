@@ -349,6 +349,21 @@ impl Interner {
         self.names.get(id as usize).map(|s| s.as_str())
     }
 
+    /// Looks up an existing symbol id without allocating or interning.
+    ///
+    /// The interner already owns a name→id map; exposing it turns the former
+    /// linear `iter().find(...)` scans in entity/relation/metric lookups into
+    /// O(1) lookups for real symbol tables. For a tiny table (≤ 8 symbols, the
+    /// common bootstrap shape) a bounded linear comparison is faster than the
+    /// hash lookup, so that fast path is used instead. Unknown names are never
+    /// interned by this method.
+    pub fn id_of(&self, name: &str) -> Option<u32> {
+        if self.names.len() <= 8 {
+            return self.names.iter().position(|n| n == name).map(|i| i as u32);
+        }
+        self.map.get(name).copied()
+    }
+
     /// Number of interned strings.
     pub fn len(&self) -> usize {
         self.names.len()

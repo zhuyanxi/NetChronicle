@@ -1,6 +1,6 @@
 # Performance baseline and scale benchmark (NC-015)
 
-Status: **baseline recorded** — 2026-12-18. Follow-up: NC-016 (index/query optimisation).
+Status: **NC-015 baseline recorded** (2026-12-18); **NC-016 optimisation completed** the same day — see [NC-016 optimisation results](#nc-016-optimisation-results-2026-12-18) for the post-change 3-run medians and console validation.
 
 This page is the reference for "how fast is NetChronicle, at what scale, measured how".
 The machine-readable report is [`docs/performance-baseline.json`](performance-baseline.json): it is
@@ -517,6 +517,10 @@ time.
 
 ## Worst paths grounded in code
 
+> These are the NC-015 baseline measurements and root-cause analysis that drove NC-016. The
+> fixes and post-change numbers are in [NC-016 optimisation results](#nc-016-optimisation-results-2026-12-18);
+> figures such as the 9.06 s overlay below are the pre-optimisation state.
+
 Line numbers are against revision `cd446b70b839`. The benchmark numbers are from the full profile
 above unless stated otherwise.
 
@@ -673,7 +677,119 @@ Notes on the targets:
 
 ---
 
+## NC-016 optimisation results (2026-12-18)
+
+Status: **completed**. Candidate report: [`docs/performance-nc016.json`](performance-nc016.json)
+(one of three full-profile candidate runs; the table below uses medians from those three runs and
+from three full runs captured immediately before the optimisation on the same machine). All runs
+passed 116/116 sanity checks and all 15 checksums are identical to the NC-015 baseline (semantics
+unchanged). The candidate working tree was on top of `d058957` with NC-016 changes uncommitted
+(`git_dirty_tracked: yes` in the report).
+
+### What changed
+
+- **Graph adjacency:** `GraphInner` keeps the existing `out_adj`/`in_adj` buckets and adds
+  `out_adj_by_node`/`in_adj_by_node` (`node → [rel_type]`). `adjacency()` (engine free function and
+  `GraphStore::adjacency`), `incident_relations()` and vertex-delete cascade now visit only the
+  node's type buckets. The index is maintained on insert, commit rollback and snapshot rebuild.
+- **Identity lookups:** `Interner::id_of` uses the existing name→id map (bounded small-table scan
+  for ≤8 symbols, hash lookup above) instead of `iter().find(...)`; `entity_id`, `relation_id`,
+  `rel_type_ids`, `entity_exists`, `resolve_entities`, `resolve_relations` and the as-of/traverse/
+  path kind/type filters use it. `entity_lookup` is now `kind_id → key → EntityId` so lookups
+  borrow `&str` rather than allocating a key per call. Unchanged: unknown names are not interned.
+- **Liveness-only chain reads:** `chain_exists_at` resolves the same version/commit/effective-end
+  rule as `VersionChain::as_of` without reconstructing properties; TRAVERSE/PATH and
+  `endpoints_present` use it (grid-tested against `as_of`). This also speeds up AS OF/DIFF's
+  endpoint-liveness checks.
+- **Metric indexes:** `MetricInner.by_owner: Owner → [series id]` makes `series_of` O(degree) and
+  `find_series` uses `Interner::id_of`. No series-delete path exists; restore rebuilds the index
+  from the catalog.
+- **Decoded segment cache:** `MetricStore` caches `segment::read_all` results per segment
+  (`Arc<HashMap<series, Vec<Point>>>`), bounded to 32 segments and 1,000,000 decoded points (FIFO;
+  one oversized segment is served but not retained). `range` reads cached points (buffer + segment
+  priority and duplicate-ts latest-wins unchanged); GC, `commit_flush`, `register_segment` and
+  `restore_validated` invalidate/clear as appropriate under the existing `inner` → `decoded` lock
+  order. Decode/IO errors are never cached. Memory is capped; a corrupt non-target block now
+  surfaces an error for the segment (quarantine semantics unchanged).
+- **HTTP page-level overlay:** `GET /v1/graph/as-of?metrics=true` still reads the complete sorted
+  result to report exact totals, but computes `QueryEngine::metric_snapshot` only for edges on the
+  requested page after slicing. `GET /v1/graph/as-of?metrics=true&limit=10250` returns the same
+  200-edge page; the other edges are no longer aggregated. No API shape or ordering changed.
+
+### Outcome (full profile; medians of 3 runs)
+
+| Scenario | NC-015 baseline (3-run median) | NC-016 target | NC-016 after (3-run median) | Verdict |
+|---|---:|---:|---:|---|
+| `identity.adjacency` / 500 calls | 4.19 ms (8.4 µs/call) | ≤1.0 µs/call | **0.13 ms (0.26 µs/call)** | met, 32× |
+| `query.traverse_plain` | 3.23 ms | ≤1.0 ms | **0.87 ms** | met, 3.7× |
+| `query.traverse_metric` | 12.23 ms | ≤3.0 ms | **0.06 ms** | met, >200× |
+| `query.path_hops` | 17.74 ms | ≤5.0 ms | **4.84 ms** | met, 3.7× |
+| `query.path_metric` | 23.52 ms | ≤5.0 ms | **0.14 ms** | met, >160× |
+| `query.as_of_metrics_overlay` (200 edges) | 613.05 ms | ≤100 ms | **11.83 ms** | met, 52× |
+| `identity.series_of` / 200 calls | 1.82 ms | ≤0.20 ms | **0.11 ms** | met, 17× |
+| `metrics.range` (100 series × 10 windows) | 97.61 ms | ≤20 ms | **0.17 ms** | met, >500× |
+| `metrics.aggregate` (100 series) | 97.21 ms | ≤20 ms | **0.07 ms** | met, >1000× |
+| `metrics.downsample` (10 series) | 9.73 ms | ≤3 ms | **0.01 ms** | met, >1000× |
+| `query.as_of_plain_late` | 102.25 ms | ≤117 ms (≤1.1×) | **40.09 ms** | met, 2.5× faster |
+| `query.during` | 102.72 ms | ≤115 ms (≤1.1×) | **107.21 ms** | met, ~flat |
+| `query.diff` | 197.96 ms | ≤225 ms (≤1.1×) | **45.14 ms** | met, 4.4× faster |
+| `reopen.wal_replay` | 113.05 ms | ≤135 ms | **114.51 ms** | met, flat |
+| `snapshot.capture` / `encode` / `decode` | 24.14 / 5.65 / 17.35 ms | ≤1.2× each | **25.15 / 5.55 / 16.84 ms** | met |
+| `snapshot.save` / `load` / `checkpoint.write` | 24.57 / 17.77 / 61.18 ms | ≤1.2× each | **19.95 / 18.24 / 59.28 ms** | met |
+| `reopen.after_checkpoint` | 37.41 ms | ≤44 ms | **44.30 ms** | borderline miss (0.3 ms over; index rebuild ≈ +7 ms) |
+| `phases.build_fixture_ms` | 552.9 ms | ≤880 ms | **568.0 ms** | met (+2.7%) |
+| RSS sampled peak | 582.0 MiB (baseline JSON 579.8) | ≤742,080 KiB | **534.6 MiB** | met (lower) |
+| Serving backend RSS (after validation requests) | 240.7 MiB | ≤300 MiB | **138.5 MiB** | met |
+| Correctness | 116/116, 15 checksums | same | **116/116, 15 checksums identical** | met |
+
+Also recorded (not explicit targets): `identity.entity_id` 0.92 → 1.03 ms / 10k calls (≈10 ns/op
+slower — the timed loop builds the `EntityRef`/key string each iteration, so this is within
+run-to-run noise and now O(1) in symbol count); `identity.relation_id` 0.28 → 0.33 ms / 5k;
+`identity.find_series` 0.13 → 0.14 ms / 5k. `metrics.gc` 0.82 → 1.64 ms (cache invalidation, tiny
+absolute cost). `snapshot.encode`/capture/etc. fluctuate within the documented ±10–20%.
+
+The three borderline items are recorded rather than hidden: `reopen.after_checkpoint` is 0.3 ms
+over its ≤44 ms target (the extra ~7 ms is adjacency/lookup index rebuild during snapshot load;
+it is still within the ≤1.2× comparison against the 3-run baseline median 37.41 ms, 44.30 =
+1.18×), and the identity micro-lookups show a few-ns/op overhead from the hash-based symbol
+lookup at the 3-symbol fixture (the asymptotic win is at realistic symbol counts). `query.during`
+107.21 ms is within the ≤115 ms cap but near the top of the noise band; no during-specific
+change was made apart from the liveness-only endpoint helper.
+
+### Console validation after NC-016 (same recipe, same full fixture)
+
+- Backend `GET /v1/graph/as-of?t=t9&limit=10250&metrics=true&from=t0&to=t10`: **0.066 s** median
+  (was 9.064 s) — 137×; response is still 200 edges (all nodes + 200 edges).
+- Console `/graph?mode=as-of&t=t9&limit=10250&metrics=true&mfrom=t0&mto=t10`: **0.394 s** median
+  (was 9.308 s) — 24×, far inside the 15 s client timeout and the ≤2 s target. Page is still
+  12.2 MB (all nodes + 200 edges rendered).
+- Other pages after: `/` 0.060 s, `/graph` default 0.082 s, `/graph` limit=1000 0.081 s,
+  `/graph` diff 0.088 s, `/traverse` metric 0.714 s, traverse plain 0.752 s, `/path` metric
+  0.712 s, path hops 0.723 s, `/metrics` picker 1.762 s (54 MB HTML), `/metrics?id=1` 0.006 s.
+  All HTTP 200, no error panel/timeout. Traverse/path pages remain ~0.7 s because the BFF still
+  resolves the full snapshot for labels/overview (their backend queries are now <0.01 s), which
+  is the same BFF-bound follow-up noted in the baseline; NC-016 did not change frontend code.
+- `/v1/health`: ok, commit 31, metrics healthy, 6 segments/9,000 series; `/v1/stats` graph
+  10,050/100,000/218,050, anchors 122,050, commit 31.
+- Backend process RSS after the validation requests: 142,016 KiB (138.7 MiB), down from 246,496
+  KiB baseline; below the 300 MiB target.
+
+### How to reproduce the comparison
+
+1. `git stash`-free baseline: check out `d058957` (the NC-015 commit) in a second worktree, run
+   `./scripts/bench.sh --profile full --out /tmp/before.json` three times (or use the
+   checked-in `docs/performance-baseline.json` single run for the published baseline).
+2. On the candidate: `./scripts/bench.sh --profile full --out target/bench/after-N.json` three
+   times; compare medians; require `sanity.passed == 116` and identical 15 checksums first.
+3. Console: follow the recipe above with `--keep-dir`; the after-state measurements in this
+   section were taken from a fresh full fixture with the catalogue-backed server.
+
+---
+
 ## Constraints, caveats and risks
+
+> Baseline-specific caveats below describe the NC-015 state before NC-016 unless noted; see the
+> NC-016 results section for post-change numbers.
 
 - **Single machine, single run.** Apple M4 (10 logical CPUs), 16 GiB RAM, macOS 27.2.1, rustc
   1.99.1, release build. Numbers are not portable to other hardware; re-baseline on the machine
@@ -747,3 +863,9 @@ The lead synced the follow-up documentation after the baseline run:
 - `docs/remediation-tasks.md` NC-015 is marked completed with the baseline, 116/116 sanity count,
   console verdict and NC-016 thresholds.
 - No README/API/frontend contract changed by NC-015.
+
+NC-016 follow-up sync: `README.md`/`README.zh-CN.md`, `docs/architecture.md`,
+`docs/testing.md`, `docs/remediation-tasks.md`, `frontend/README.md` and
+`frontend/docs/testing.md` now describe the post-NC-016 numbers and the index/cache changes;
+`docs/performance-nc016.json` holds the three-run candidate report. The NC-015 baseline JSON is
+kept unchanged as the comparison point.

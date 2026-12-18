@@ -213,35 +213,58 @@ pub async fn get_as_of(
     let tx = p.tx;
 
     let db = st.db.clone();
-    let g = tokio::task::spawn_blocking(move || {
-        let engine = db.query();
-        engine.as_of(
-            TimeContext {
-                at: Some(at),
-                window,
-                tx,
-            },
-            &kinds,
-            &rels,
-            // Read the complete deterministic result set; the handler slices
-            // the page and reports exact total/has_more metadata.
-            usize::MAX,
-            with_metrics,
-        )
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    let (resolved_at, page_nodes, page_edges, total_nodes, total_edges, total, count) =
+        tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+            let engine = db.query();
+            // Read the complete deterministic result set so total/has_more are
+            // exact, but compute the metric overlay only after slicing to the
+            // requested page. Overlaying all edges first made the cost
+            // proportional to the whole graph instead of the page (NC-016).
+            let g = engine.as_of(
+                TimeContext {
+                    at: Some(at),
+                    window,
+                    tx,
+                },
+                &kinds,
+                &rels,
+                usize::MAX,
+                false,
+            )?;
+            let total_nodes = g.nodes.len();
+            let total_edges = g.edges.len();
+            let total = total_nodes.saturating_add(total_edges);
+            let (page_nodes, page_edges) = page_rows(&g.nodes, &g.edges, offset, limit);
+            let page_nodes = page_nodes.to_vec();
+            let mut page_edges = page_edges.to_vec();
+            if with_metrics {
+                if let Some((from, to)) = window {
+                    for edge in &mut page_edges {
+                        edge.metrics = Some(engine.metric_snapshot(edge.id, from, to));
+                    }
+                }
+            }
+            let count = page_nodes.len().saturating_add(page_edges.len());
+            Ok((
+                g.resolved_at,
+                page_nodes,
+                page_edges,
+                total_nodes,
+                total_edges,
+                total,
+                count,
+            ))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    let (page_nodes, page_edges) = page_rows(&g.nodes, &g.edges, offset, limit);
-    let total = g.nodes.len().saturating_add(g.edges.len());
-    let count = page_nodes.len().saturating_add(page_edges.len());
     let body = json!({
-        "as_of": g.resolved_at,
+        "as_of": resolved_at,
         "tx": tx,
         "node_count": page_nodes.len(),
         "edge_count": page_edges.len(),
-        "total_nodes": g.nodes.len(),
-        "total_edges": g.edges.len(),
+        "total_nodes": total_nodes,
+        "total_edges": total_edges,
         "nodes": page_nodes.iter().map(render_node).collect::<Vec<_>>(),
         "edges": page_edges.iter().map(render_edge).collect::<Vec<_>>(),
     });

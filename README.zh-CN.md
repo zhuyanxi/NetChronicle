@@ -305,8 +305,8 @@ docs/
 ```
 
 ```bash
-cargo test          # 187 个测试：单元、引擎集成、调度器、HTTP、CLI
-cargo test --workspace --all-features   # 260 个测试，含 durability/crash recovery/concurrency
+cargo test          # 203 个测试：单元、引擎集成、调度器、HTTP、CLI
+cargo test --workspace --all-features   # 276 个测试，含 durability/crash recovery/concurrency
 cargo clippy --all-targets -- -D warnings
 ./scripts/bench.sh --profile smoke     # NC-015 短时性能门禁（full 用 --profile full）
 ```
@@ -317,7 +317,7 @@ cargo clippy --all-targets -- -D warnings
 
 这是一个明确说明自身边界的 MVP：
 
-* [docs/performance.md](docs/performance.md) 的实测基线（release、Apple M4、10,050 实体 / 100,000 关系 / 218,050 版本）显示：AS OF ~106–134 ms、DURING ~104 ms、DIFF ~205 ms、TRAVERSE 3.4 ms（无 metric）/12.4 ms（metric predicate）、PATH 18.5 ms（hops）/23.4 ms（metric）。已知热点是 metric overlay（O(edges × series × windows)）：200 条边的引擎 overlay 约 0.6 s，而 API 在分 10k 行页面前先物化完整结果，使 console overlay 页面约 9.3 s；这是 NC-016 索引/批量聚合与 API overlay 预算的量化目标，最差路径与阈值见 docs/performance.md。
+* [docs/performance.md](docs/performance.md) 记录了实测基线与 NC-016 结果（release、Apple M4、10,050 实体 / 100,000 关系 / 218,050 版本，3 次运行中位数）：AS OF ~40 ms、DURING ~107 ms、DIFF ~45 ms、TRAVERSE 0.87 ms（无 metric）/0.06 ms（metric predicate）、PATH 4.84 ms（hops）/0.14 ms（metric）、200 条边引擎 overlay 11.8 ms（原 613 ms）、metric range 0.17 ms（原 98 ms）。node→type 邻接索引、O(1) 符号查找、decoded segment cache 与 HTTP 按页 overlay 把 10k 行 console overlay 页面从 9.3 s 降到 0.39 s（后端 9.06 s → 0.066 s）。剩余取舍（少量 borderline 指标、约 0.7 s 的 BFF 主导 traverse/path 页面、54 MB 的 `/metrics` picker）与复现命令见 docs/performance.md。
 * 尚无压缩整理（compaction）；数据保留以数据段为粒度执行。
 * p99 是精确计算的，因此需要从原始数据点解码；目前没有使用近似草图。
 * 没有身份验证。请绑定到回环地址，或将服务置于网关之后。

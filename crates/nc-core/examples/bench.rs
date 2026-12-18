@@ -2060,7 +2060,7 @@ fn run(profile: &'static Profile, cli: &Cli, out: &Path) -> Result<bool, String>
         ms,
         Some(entity_lookups),
         "lookups",
-        "entity_id(kind,key) reverse lookup, key descending; kind name found by scanning interner",
+        "entity_id(kind,key) reverse lookup via Interner::id_of + nested kind→key map; key descending",
     );
 
     let relation_lookups = profile.identity_relation_lookups;
@@ -2085,7 +2085,7 @@ fn run(profile: &'static Profile, cli: &Cli, out: &Path) -> Result<bool, String>
         ms,
         Some(relation_lookups),
         "lookups",
-        "relation_id(src,dst,type) over calls edges; rel type found by scanning interner",
+        "relation_id(src,dst,type) over calls edges via Interner::id_of + relation_lookup",
     );
 
     let series_lookups = profile.identity_series_lookups;
@@ -2110,7 +2110,7 @@ fn run(profile: &'static Profile, cli: &Cli, out: &Path) -> Result<bool, String>
         Some(series_lookups),
         "lookups",
         format!(
-            "owner+metric -> series id; scans all {} metric names in the interner",
+            "owner+metric -> series id via Interner::id_of + lookup map (no interner scan; {} metric names)",
             METRICS.len()
         ),
     );
@@ -2144,7 +2144,8 @@ fn run(profile: &'static Profile, cli: &Cli, out: &Path) -> Result<bool, String>
         Some(series_of_calls),
         "calls",
         format!(
-            "series_of(owner) does a full scan of all {route_series} series per call ({series_of_calls} calls x {route_series})"
+            "series_of(owner) via owner→series index ({series_of_calls} calls; average degree {})",
+            METRICS.len()
         ),
     );
 
@@ -2174,7 +2175,7 @@ fn run(profile: &'static Profile, cli: &Cli, out: &Path) -> Result<bool, String>
         Some(adjacency_calls),
         "calls",
         format!(
-            "adjacency(node, Out, all types) scans every out_adj/in_adj key per call ({} calls; {adjacency_seen} entries returned)",
+            "adjacency(node, Out, all types) via node→rel_type index ({} calls; {adjacency_seen} entries returned)",
             adjacency_calls
         ),
     );
@@ -2232,7 +2233,7 @@ fn run(profile: &'static Profile, cli: &Cli, out: &Path) -> Result<bool, String>
         ms,
         Some(range_count),
         "points",
-        format!("{range_series} rps series x {windows} windows (merges {windows} segments/series)"),
+        format!("{range_series} rps series x {windows} windows (decoded segment cache; merges {windows} segments/series)"),
     );
 
     let aggregate_series = profile.aggregate_series.min(route_edges) as usize;
@@ -2285,7 +2286,7 @@ fn run(profile: &'static Profile, cli: &Cli, out: &Path) -> Result<bool, String>
         Some(aggregates.len() as u64),
         "aggregates",
         format!(
-            "{aggregate_series} rps series, window 0..{windows}: every aggregate (count={windows}) verified"
+            "{aggregate_series} rps series, window 0..{windows}: every aggregate (count={windows}) verified (decoded segment cache)"
         ),
     );
 
@@ -2796,7 +2797,7 @@ fn run(profile: &'static Profile, cli: &Cli, out: &Path) -> Result<bool, String>
     let notes = vec![
         "Single-run wall-clock measurement with std::time::Instant: one timed call per query routine (micro loops repeat their operation count), no warmup and no statistical sampling. Treat differences below ~10-20% as noise.",
         "RSS is sampled at phase boundaries via `ps -o rss= -p <pid>` (fallback: /proc/self/status); rss_sampled_peak_kib is the maximum of those samples, not a high-water mark. It includes benchmark-harness copies (reference adjacency, the captured snapshot) and allocator retention, so treat it as a process-level upper bound rather than the engine's steady-state footprint.",
-        "Metric series are attached to the monitored routes_to subgraph (3,000 edges in full, 3 per edge); the other calls edges carry no series. Giving all 100,000 relations series would multiply the known O(edges x series x windows) overlay path beyond a practical single-run baseline. The overlay measurement materialises 200 of the 3,000 monitored edges and is the dominant query cost in full.",
+        "Metric series are attached to the monitored routes_to subgraph (3,000 edges in full, 3 per edge); the other calls edges carry no series. Giving all 100,000 relations series would multiply the O(edges x series x windows) overlay path beyond a practical single-run baseline. The overlay measurement materialises 200 of the 3,000 monitored edges; the decoded segment cache and per-page HTTP overlay keep the full-fixture overlay ~12 ms in the engine (see docs/performance.md NC-016).",
         "The database is opened with no SQLite catalog (Database::open(..., None)): nc-core alone. After the WAL-replay reopen the metric segment files are left untouched on disk but the in-memory metric store is empty; see reopen_metrics. Metric timings run on the handle that ingested the metrics.",
         "WAL replay is measured by closing and reopening the database before any checkpoint (the WAL still holds all graph commits). reopen.after_checkpoint measures loading the snapshot with an empty WAL.",
         "With --keep-dir, recovery-style metric sidecars are written after all timings so a catalog-backed `netchronicle serve --data-dir PATH` can import the remaining metric segments on first open.",

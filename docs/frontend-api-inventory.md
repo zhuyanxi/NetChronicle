@@ -49,6 +49,9 @@ Sources read: [README.md](../README.md), [docs/api.md](api.md), [docs/architectu
 > history's default `to` is now the server clock, capabilities lists all 17 JSON operations in
 > write/read/job groups plus docs, and OpenAPI now carries typed request/response schemas and a
 > shared `ErrorEnvelope`. Numbers and caveats below that predate those changes are historical.
+> NC-016 (2026-12-18) added node→type adjacency indexes, O(1) symbol lookups, a bounded decoded
+> segment cache and page-local HTTP metric overlays. It changes performance only, not the API
+> contract or field shapes; the measured post-NC-016 results are in `docs/performance.md`.
 
 ---
 

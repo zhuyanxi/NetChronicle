@@ -3760,3 +3760,143 @@ async fn history_paginates_versions_and_keeps_valid_time_order() {
     assert_eq!(all_a["limit"], 1000, "{all_a}");
     assert_eq!(all_a["has_more"], false, "{all_a}");
 }
+
+#[tokio::test]
+async fn as_of_metric_overlay_is_attached_to_the_requested_page_only() {
+    let (_d, h) = harness();
+    let (s, entities) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "A", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "B", "valid_from": 1_000, "props": {} },
+            { "kind": "container", "key": "C", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{entities}");
+    let (s, relations) = post(
+        &h,
+        "/v1/relations",
+        relations_body(json!([
+            { "src": {"kind":"container","key":"B"}, "dst": {"kind":"container","key":"C"},
+              "type": "calls", "valid_from": 1_000, "props": {} },
+            { "src": {"kind":"container","key":"A"}, "dst": {"kind":"container","key":"B"},
+              "type": "calls", "valid_from": 1_000, "props": {} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{relations}");
+    assert_eq!(relations["relation_ids"], json!([1, 2]));
+    let (s, samples) = post(
+        &h,
+        "/v1/metrics",
+        json!({ "samples": [
+            { "src": {"kind":"container","key":"B"}, "dst": {"kind":"container","key":"C"},
+              "type": "calls", "ts": 1_000, "metrics": { "rps": 10.0 } },
+            { "src": {"kind":"container","key":"B"}, "dst": {"kind":"container","key":"C"},
+              "type": "calls", "ts": 2_000, "metrics": { "rps": 30.0 } },
+            { "src": {"kind":"container","key":"A"}, "dst": {"kind":"container","key":"B"},
+              "type": "calls", "ts": 1_000, "metrics": { "rps": 40.0 } },
+            { "src": {"kind":"container","key":"A"}, "dst": {"kind":"container","key":"B"},
+              "type": "calls", "ts": 2_000, "metrics": { "rps": 60.0 } }
+        ]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{samples}");
+
+    // Reference: the full page has both edges with their overlays.
+    let (s, full) = get(&h, "/v1/graph/as-of?t=1500&metrics=true&from=0&to=3000").await;
+    assert_eq!(s, StatusCode::OK, "{full}");
+    assert_eq!(ids_of(&full, "nodes"), vec![1, 2, 3]);
+    assert_eq!(ids_of(&full, "edges"), vec![1, 2]);
+    assert_eq!(full["edges"][0]["metrics"]["rps.avg"], 20.0, "{full}");
+    assert_eq!(full["edges"][1]["metrics"]["rps.avg"], 50.0, "{full}");
+
+    // 3 nodes + edge 1: the page is cut inside the node section, so there is
+    // no edge (and no overlay work) but the totals still describe the full
+    // deterministic stream.
+    let (s, nodes_only) = get(
+        &h,
+        "/v1/graph/as-of?t=1500&metrics=true&from=0&to=3000&limit=3",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{nodes_only}");
+    assert_eq!(ids_of(&nodes_only, "nodes"), vec![1, 2, 3]);
+    assert!(
+        nodes_only["edges"].as_array().unwrap().is_empty(),
+        "{nodes_only}"
+    );
+    assert_eq!(nodes_only["node_count"], 3, "{nodes_only}");
+    assert_eq!(nodes_only["edge_count"], 0, "{nodes_only}");
+    assert_eq!(nodes_only["total_nodes"], 3, "{nodes_only}");
+    assert_eq!(nodes_only["total_edges"], 2, "{nodes_only}");
+    assert_eq!(nodes_only["total"], 5, "{nodes_only}");
+    assert_eq!(nodes_only["count"], 3, "{nodes_only}");
+    assert_eq!(nodes_only["next_cursor"], "3", "{nodes_only}");
+    assert_eq!(nodes_only["has_more"], true, "{nodes_only}");
+
+    // limit=4 returns exactly node 1..3 + edge 1, and the overlay on edge 1 is
+    // identical to the full-page answer.
+    let (s, first) = get(
+        &h,
+        "/v1/graph/as-of?t=1500&metrics=true&from=0&to=3000&limit=4",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    assert_eq!(ids_of(&first, "edges"), vec![1]);
+    assert_eq!(
+        first["edges"][0]["metrics"], full["edges"][0]["metrics"],
+        "{first}"
+    );
+    assert_eq!(first["total_nodes"], 3, "{first}");
+    assert_eq!(first["total_edges"], 2, "{first}");
+    assert_eq!(first["total"], 5, "{first}");
+    assert_eq!(first["count"], 4, "{first}");
+    assert_eq!(first["next_cursor"], "4", "{first}");
+    assert_eq!(first["has_more"], true, "{first}");
+
+    // A page starting at offset 3 contains only edge 1; a page at offset 4
+    // contains only edge 2. Each page's single edge gets its own overlay.
+    let (s, edge1) = get(
+        &h,
+        "/v1/graph/as-of?t=1500&metrics=true&from=0&to=3000&limit=1&cursor=3",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{edge1}");
+    assert!(edge1["nodes"].as_array().unwrap().is_empty(), "{edge1}");
+    assert_eq!(ids_of(&edge1, "edges"), vec![1], "{edge1}");
+    assert_eq!(edge1["edges"][0]["metrics"]["rps.avg"], 20.0, "{edge1}");
+    assert_eq!(edge1["next_cursor"], "4", "{edge1}");
+    assert_eq!(edge1["has_more"], true, "{edge1}");
+
+    let (s, edge2) = get(
+        &h,
+        "/v1/graph/as-of?t=1500&metrics=true&from=0&to=3000&limit=4&cursor=4",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{edge2}");
+    assert!(edge2["nodes"].as_array().unwrap().is_empty(), "{edge2}");
+    assert_eq!(ids_of(&edge2, "edges"), vec![2], "{edge2}");
+    assert_eq!(
+        edge2["edges"][0]["metrics"], full["edges"][1]["metrics"],
+        "{edge2}"
+    );
+    assert_eq!(edge2["count"], 1, "{edge2}");
+    assert_eq!(edge2["total"], 5, "{edge2}");
+    assert_eq!(edge2["has_more"], false, "{edge2}");
+    assert!(edge2["next_cursor"].is_null(), "{edge2}");
+
+    // Exact fit returns both edges with overlays and is not marked truncated.
+    let (s, exact) = get(
+        &h,
+        "/v1/graph/as-of?t=1500&metrics=true&from=0&to=3000&limit=5",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{exact}");
+    assert_eq!(ids_of(&exact, "edges"), vec![1, 2]);
+    assert_eq!(exact["edges"][0]["metrics"]["rps.avg"], 20.0, "{exact}");
+    assert_eq!(exact["edges"][1]["metrics"]["rps.avg"], 50.0, "{exact}");
+    assert_eq!(exact["has_more"], false, "{exact}");
+    assert_eq!(exact["truncated"], false, "{exact}");
+}

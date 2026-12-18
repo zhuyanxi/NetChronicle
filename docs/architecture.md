@@ -106,6 +106,15 @@ happens on the chain, not in the index. This is what lets `TRAVERSE ... AS OF t`
 that no longer exist today — the capability AletheiaDB's builder path loses by reading current
 adjacency (research §2.2).
 
+The adjacency maps are indexed further by node: `out_adj_by_node` / `in_adj_by_node` map a dense
+node id to the sorted relation-type ids whose bucket is non-empty. They are derived indexes, never
+serialised; insert, commit-rollback and snapshot rebuild keep them exactly in sync with
+`out_adj`/`in_adj`. `adjacency()` (TRAVERSE/PATH), `GraphStore::adjacency` and vertex-delete
+`incident_relations()` therefore walk only the node's buckets instead of scanning the global map
+per hop. `entity_lookup` is nested `kind id → key → EntityId` so identity lookup borrows the key
+string instead of allocating one per call, and `Interner::id_of` resolves names through the
+existing name→id map (with a bounded fast comparison for tiny symbol tables).
+
 ### 2.4 Write path
 
 ```text
@@ -313,6 +322,16 @@ an in-flight read either finishes before the unlink or starts after no block ref
 file; it never sees a half-removed segment. During a flush the original buffer is retained
 until publication, so concurrent readers always see either the buffered points or the sealed
 segment (or both, deduplicated by timestamp with the buffer winning ties).
+
+Two caches make reads cheap without changing semantics: `MetricInner.by_owner` gives
+`series_of(owner)` in O(owner degree) and `MetricStore.decoded` caches `segment::read_all` per
+segment (bounded to 32 segments / 1,000,000 decoded points, FIFO; a segment over budget is served
+but not retained). `range` uses cached points and keeps the same window filter, `(ts, priority)`
+sort and duplicate-timestamp latest-wins rule (buffer > newer segment > older). GC, flush
+publication, `register_segment` and catalog restore invalidate or clear the cache under the
+`inner` → `decoded` lock order; decode/IO errors are never cached. HTTP `as_of?metrics=true`
+computes the overlay only for the page's edges after slicing (it still scans for exact totals), so
+the metric work is proportional to the returned page rather than the whole graph.
 
 ### 3.5 Flush lifecycle, visibility and failure recovery
 
@@ -607,6 +626,17 @@ terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding 
     `ToSchema` components (required fields, enums, pagination and diff/history shapes), all
     non-2xx responses reference the shared `ErrorEnvelope`, and `GET /v1/capabilities` lists
     the complete write/read/job/docs endpoint groups covering all 17 JSON operations.
+20. **Derived indexes are never authoritative.** Adjacency type lists, the nested entity lookup and
+    metric owner indexes can always be rebuilt from `out_adj`/`in_adj`, entity/relation records and
+    `series`; snapshot/WAL formats stay unchanged. Insert, rollback and snapshot restore keep them
+    consistent, and no query semantics depend on their iteration order.
+21. **The decoded metric cache is bounded and consistent.** Segment ids are immutable; cache entries
+    are populated only for a segment visible under the same read lock, are FIFO-bounded, and are
+    invalidated before/with GC, flush publication and restore. A cached range result is exactly the
+    old per-series decode path's result (window, priority and latest-wins dedupe).
+22. **HTTP metric overlays are page-local.** `as_of?metrics=true` computes aggregates only for the
+    edges on the returned page (after the deterministic slice); totals and pagination still
+    describe the complete run.
 
 ## 8. File formats at a glance
 
