@@ -75,7 +75,7 @@ cargo +1.99.1 clippy --workspace --all-targets --all-features --locked -- -D war
 RUSTDOCFLAGS="-D warnings" cargo +1.99.1 doc --workspace --no-deps --locked
 ```
 
-Expected at this revision: default suite **248 passed**, `--all-features` **321 passed**, both
+Expected at this revision: default suite **253 passed**, `--all-features` **326 passed**, both
 `0 ignored` / `0 failed`. `--all-features` enables `test-failpoints` and therefore also runs the
 durability, concurrency and crash-recovery suites. Tests use temporary directories and free local
 ports; they need no external services or network. Run a single target while iterating, e.g.
@@ -91,7 +91,7 @@ mechanics.
 cd frontend
 rustup override set 1.99.1        # or make 1.99.1 the default; the scripts call plain `cargo`
 ./scripts/dev.sh                  # build + seed + serve on free ports; Ctrl+C stops the stack
-./scripts/test.sh --locked        # 103 Rust tests (wraps `cargo test`)
+./scripts/test.sh --locked        # 106 Rust tests (wraps `cargo test`)
 cd e2e && npm ci && cd ..         # one-time, needed for Playwright
 ./scripts/e2e.sh                  # 49 Playwright tests (48 pass + one auth-only skip; Node 24 + Chrome)
 ```
@@ -101,7 +101,7 @@ Also from `frontend/`:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked               # 103 tests: 42 unit + 26 routes + 35 pages
+cargo test --locked               # 106 tests: 45 unit + 26 routes + 35 pages
 ./scripts/bundle.sh               # build console + Topcoat asset bundle
 ./scripts/smoke.sh                # real stack HTTP smoke: 253/253 checks
 NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/smoke.sh  # auth-enabled: 260/260 checks
@@ -134,6 +134,35 @@ NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/e2e.sh 01-shell.spec.mjs 02-gra
 
 Never commit a token or print one in logs/HTML. `docs/operations.md` is the source of truth for
 probe semantics, Prometheus metric names and backup/restore steps.
+
+### Multi-tenancy, OIDC and metric revisions
+
+Single-tenant mode is the default. Set `NC_TENANTS_FILE` to an operator-owned JSON policy to
+enable tenant mode; never combine it with `NC_API_TOKEN`. Each tenant gets a separate
+`data_dir/tenants/<name>` with its own engine, scheduler and catalog, mounted under
+`/tenants/<name>/v1/...`. Tenants share one process budget, worker concurrency and limiter,
+so size the deployment by the number of tenants. The policy format and token claims are
+documented in [docs/operations.md](docs/operations.md#oidc-and-tenants).
+
+Verify tenant isolation after touching routing, auth or `AppState`:
+
+```bash
+cargo build --bin netchronicle --locked
+node scripts/test-tenancy.mjs target/debug/netchronicle
+```
+
+The console can authenticate with OIDC instead of a shared token. Configure `NC_OIDC_ISSUER`,
+`NC_OIDC_CLIENT_ID`, `NC_OIDC_CLIENT_SECRET` and `NC_OIDC_REDIRECT_URL`; the issuer, redirect
+and discovered endpoints must be HTTPS and the redirect must be the console root. Sessions
+live in memory, expire within an hour and are not shared across replicas. Never log callback
+query strings or tokens.
+
+Catalog schema v2 stores metric revisions and rollups in SQLite alongside the raw segments.
+`POST /v1/metrics` acknowledges only after a durable flush and returns `metric_tx`; relation
+metric reads accept `metric_tx` independently of topology `tx`. `catalog.persist` also runs
+bounded same-hour compaction. Back up `meta.db` together with `engine/` because the revision
+history lives in SQLite. These paths are not yet in CI: run the tenancy script and the
+auth-enabled frontend smoke/e2e manually when you change auth, routing or metric contracts.
 
 ### Benchmarks
 
@@ -177,7 +206,10 @@ request and `workflow_dispatch`:
 | `CI summary` | — | Fails unless every required job above succeeded; require this single aggregate check (or all jobs) in branch protection |
 
 All workflows use `permissions: contents: read`, cancel superseded runs per ref and set job
-timeouts. Rust and npm caches are keyed off the lockfiles.
+timeouts. Rust and npm caches are keyed off the lockfiles. The tenancy script and the OIDC
+console path are not yet CI jobs; run them manually per
+[Multi-tenancy, OIDC and metric revisions](#multi-tenancy-oidc-and-metric-revisions) when those
+areas change.
 
 [`.github/workflows/e2e.yml`](.github/workflows/e2e.yml) is **not** a PR gate. It runs the
 Playwright suite weekly (Sunday 04:00 UTC) and on `workflow_dispatch`, on Ubuntu with Rust
@@ -204,7 +236,7 @@ automatically. When a backend response shape or query/API semantic changes:
    [frontend/docs/fixture-refresh.md](frontend/docs/fixture-refresh.md) has the fixture-to-endpoint
    mapping and capture procedure; [frontend/docs/testing.md](frontend/docs/testing.md) documents
    what each suite covers.
-3. Run `cd frontend && cargo test --locked` (103 tests, including
+3. Run `cd frontend && cargo test --locked` (106 tests, including
    `fixture_sanity_check_matches_the_canonical_scenario`), then `./scripts/bundle.sh` and
    `./scripts/smoke.sh` (253 checks; 260 with `NC_API_TOKEN`). These also run in the required `frontend` CI job.
 4. If the UI or stack-visible behaviour changed, run `./scripts/e2e.sh` (49 tests: 48 pass + one auth-only skip), review the
@@ -269,6 +301,7 @@ to workflows, logs or test fixtures, and don't print credentials or private data
 - [docs/architecture.md](docs/architecture.md) — storage, versioning, query and server design
 - [docs/api.md](docs/api.md) — HTTP contract, errors and OpenAPI
 - [docs/testing.md](docs/testing.md) — backend test layers and fault injection
+- [OIDC and tenants](docs/operations.md#oidc-and-tenants) — tenant policy format, token claims and session limits
 - [frontend/docs/testing.md](frontend/docs/testing.md) — console tests, smoke/e2e, fixtures, screenshots
 - [frontend/docs/fixture-refresh.md](frontend/docs/fixture-refresh.md) — fixture contract, refresh steps and gate
 - [frontend/README.md](frontend/README.md) — console pages, routes and configuration

@@ -121,17 +121,29 @@ pub struct Lease {
 /// Scheduler facade over [`MetaStore`].
 pub struct Scheduler {
     meta: Arc<MetaStore>,
+    clock: Box<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl Scheduler {
     /// Builds a scheduler over an existing metadata store.
     pub fn new(meta: Arc<MetaStore>) -> Self {
-        Scheduler { meta }
+        Self::with_clock(meta, now_millis)
+    }
+
+    /// Uses a clock returning milliseconds since the Unix epoch for scheduler timestamps.
+    pub fn with_clock(
+        meta: Arc<MetaStore>,
+        clock: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            meta,
+            clock: Box::new(clock),
+        }
     }
 
     /// Registers a job definition, keeping the existing schedule when present.
     pub fn ensure_job(&self, name: &str, kind: &str, interval_secs: i64) -> NcResult<()> {
-        let now = now_millis();
+        let now = (self.clock)();
         self.with_conn(|c| {
             c.execute(
                 "INSERT INTO jobs(name, kind, interval_secs, enabled, next_run_at, created_at)
@@ -230,7 +242,7 @@ impl Scheduler {
 
     /// Enqueues a run. Returns the run id.
     pub fn enqueue(&self, name: &str, trigger: &str) -> NcResult<i64> {
-        let now = now_millis();
+        let now = (self.clock)();
         self.with_conn(|c| {
             c.execute(
                 "INSERT INTO job_runs(job_name, trigger_kind, status, attempt, queued_at)
@@ -248,7 +260,7 @@ impl Scheduler {
     /// worker updating the same row after the first has flipped it to
     /// `running` matches zero rows and returns None.
     pub fn claim(&self, worker: &str, lease_ms: i64) -> NcResult<Option<JobRun>> {
-        let now = now_millis();
+        let now = (self.clock)();
         let lease_until = now.saturating_add(lease_ms.max(1));
         self.with_conn(|c| {
             let row = c
@@ -281,7 +293,7 @@ impl Scheduler {
     /// executes exactly the run it enqueued, rather than whatever happens to
     /// be oldest in the queue.
     pub fn claim_run(&self, run_id: i64, worker: &str, lease_ms: i64) -> NcResult<Option<JobRun>> {
-        let now = now_millis();
+        let now = (self.clock)();
         let lease_until = now.saturating_add(lease_ms.max(1));
         self.with_conn(|c| {
             let row = c
@@ -318,7 +330,7 @@ impl Scheduler {
         attempt: i64,
         detail: Option<&str>,
     ) -> NcResult<bool> {
-        let now = now_millis();
+        let now = (self.clock)();
         self.with_conn(|c| {
             let tx = c.transaction().map_err(map_err)?;
             let changed = tx
@@ -363,7 +375,7 @@ impl Scheduler {
         attempt: i64,
         error: &str,
     ) -> NcResult<bool> {
-        let now = now_millis();
+        let now = (self.clock)();
         self.with_conn(|c| {
             let tx = c.transaction().map_err(map_err)?;
             let changed = tx
@@ -408,7 +420,7 @@ impl Scheduler {
         attempt: i64,
         lease_ms: i64,
     ) -> NcResult<bool> {
-        let now = now_millis();
+        let now = (self.clock)();
         let lease_until = now.saturating_add(lease_ms.max(1));
         self.with_conn(|c| {
             let changed = c
@@ -427,7 +439,7 @@ impl Scheduler {
     /// original lease (attempt 1). Production workers use [`Self::complete_owned`]
     /// with the claim's worker and attempt token.
     pub fn complete(&self, run_id: i64, detail: Option<&str>) -> NcResult<()> {
-        let now = now_millis();
+        let now = (self.clock)();
         self.with_conn(|c| {
             let tx = c.transaction().map_err(map_err)?;
             let changed = tx
@@ -468,7 +480,7 @@ impl Scheduler {
     /// Compatibility helper for a first-claim failure; production workers use
     /// [`Self::fail_owned`].
     pub fn fail(&self, run_id: i64, error: &str) -> NcResult<()> {
-        let now = now_millis();
+        let now = (self.clock)();
         self.with_conn(|c| {
             let tx = c.transaction().map_err(map_err)?;
             let changed = tx
@@ -548,7 +560,7 @@ impl Scheduler {
     /// Only one process runs the timer loop; a second process can still serve
     /// reads and run manual jobs.
     pub fn acquire_lease(&self, name: &str, owner: &str, ttl_ms: i64) -> NcResult<bool> {
-        let now = now_millis();
+        let now = (self.clock)();
         let expires_at = now.saturating_add(ttl_ms.max(1));
         self.with_conn(|c| {
             // Conditional UPSERT: the check and the update happen in one

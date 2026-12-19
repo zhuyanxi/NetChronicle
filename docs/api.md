@@ -45,14 +45,12 @@ Intervals are **half-open**, `[valid_from, valid_to)`, and `null` means "still o
   and endpoint liveness as believed at commit `N`; omitted `tx` means latest belief. `AS OF`,
   `DURING`, `DIFF`, entity history, `TRAVERSE` and `PATH` all accept `tx`. `DIFF` applies one
   `tx` to both `t1` and `t2` snapshots and their endpoint-liveness checks.
-* **Metric samples are valid-time only**: each sample has `ts` (valid time) and a value; there is
-  no `commit_seq` or transaction time on a sample, and a later sample for the same
+* Each sample has `ts` (valid time) and a value. Within a metric revision, a later sample for the same
   `(series, timestamp)` overwrites the earlier one (latest-wins). `tx` filters which nodes and
   edges exist, but **never filters metric samples or values**. `as_of?metrics=true`, TRAVERSE
   metric predicates and PATH metric weights always aggregate every sample currently stored in
   the requested valid-time window, regardless of `tx`. `GET /v1/relations/{id}/metrics` has no
-  `tx` parameter. Metric bitemporality (sample commit dimension) is intentionally out of scope
-  and tracked in the Backlog.
+  `tx` parameter. It accepts an independent `metric_tx` from a successful metric batch.
 
 ### Identifiers
 
@@ -325,14 +323,10 @@ Metrics are append-only and may be sent out of order; a later sample for the sam
 
 #### ACK, flush and durability
 
-`accepted` means the samples entered the in-memory hot buffer. It is **not** a synchronous
-durability acknowledgement:
+HTTP success confirms a local flush of accepted samples even with `--no-workers`. It does not
+confirm replication. Errors and timeouts are ambiguous: a later flush may still publish the batch.
+Retry the same series, timestamps and values, accounting for latest-wins semantics.
 
-* Until a flush seals the buffer into a segment, acknowledged points can be lost on process
-  crash, hard kill, or storage failure. There is no metric WAL in this release.
-* With `--no-workers` or repeated `metrics.flush` failures, nothing drains the buffer
-  automatically and the loss window grows. Trigger `POST /v1/jobs/metrics.flush/run` (it runs
-  synchronously when workers are disabled), or let graceful shutdown perform the final flush.
 * A flush keeps buffers readable and retains them through any failure before publication.
   On success the segment file, its recovery sidecar and catalog rows are durable and the
   segment becomes visible; retries reuse the same segment id and do not duplicate points.
@@ -344,6 +338,15 @@ durability acknowledgement:
 ---
 
 ## Query endpoints
+
+### GET /v1/changes/stream
+
+SSE (`text/event-stream`) under the same authorization as `GET /v1/changes`. Each `changes`
+event contains one JSON change page; its `id` is the next cursor. `Last-Event-ID` overrides
+the initial `cursor` or `since`. The stream checks for topology changes every 500 ms when idle,
+with up to 512 events per page and 128 concurrent subscriptions per process. On `gap`, close the
+client subscription, refresh the snapshot and restart from that snapshot's commit sequence.
+The server closes the stream after a gap. Use a header-capable client for bearer authentication.
 
 ### Pagination and ordering (AS OF, DURING, DIFF, TRAVERSE, HISTORY)
 
@@ -509,7 +512,7 @@ Structural and property differences between two instants.
 A changed entity carries `changes: [{ "key": "phase", "before": "Pending", "after": "Running" }]`.
 Both `t1`/`t2` snapshots are read with the same `tx`, so added/removed/changed rows and endpoint
 liveness describe one historical belief. The response echoes `"tx"` (`null` for latest belief).
-DIFF has no metric component; metric samples have no transaction time.
+DIFF has no metric component and does not accept `metric_tx`.
 `summary` counters always describe the complete comparison; `nodes` and `edges` are the page's
 delta rows (sorted by id, node deltas first) and `total_nodes`/`total_edges` are the complete
 delta counts. A page cut inside node deltas contains no edge deltas.
@@ -723,13 +726,13 @@ Semantics:
 With `step` the series becomes
 `{ "resolution": "step", "step_us": 60000000, "points": [{ "ts", "count", "avg", "min", "max" }] }`.
 
-Metric samples have **no transaction time**: there is no `tx` parameter on this endpoint, no
-`commit_seq` on a point, and a later sample for the same `(series, timestamp)` overwrites the
-earlier one (latest-wins). Aggregation, downsampling and summaries always use the samples
-currently stored in the requested valid-time window, regardless of topology `tx`; see
-[Time semantics](#time-semantics-topology-tx-vs-metric-valid-time). Making metrics bitemporal
-would require a sample commit dimension, storage and query design and is tracked in the Backlog
-(not implemented in this release).
+`POST /v1/metrics` returns `metric_tx` for a sealed batch (`null` if nothing was accepted).
+Use `&metric_tx=N` to select the newest retained revision at or before N per sample timestamp.
+This sequence is tenant-local and independent of graph `tx`. Historical reads cover only revisions
+recorded after the v2 catalog upgrade, not legacy segments or orphan files without a committed
+revision. Omit it for the current series. Retention removes history; this is not an audit archive.
+Aligned historical windows with `step=300000000` or `3600000000` microseconds and at most 288
+buckets materialize their buckets and exact summary on first read (1024 windows per catalog).
 
 ### `GET /v1/changes`
 

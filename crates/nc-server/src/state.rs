@@ -11,6 +11,7 @@ use crate::observe::RuntimeObservability;
 
 /// Everything a handler needs.
 pub struct AppState {
+    pub tenant_auth: bool,
     /// The temporal engine.
     pub db: Arc<Database>,
     /// SQLite metadata.
@@ -34,6 +35,13 @@ pub struct AppState {
 impl AppState {
     /// Opens the data directory and wires the three stores together.
     pub fn open(config: ServerConfig) -> anyhow::Result<Arc<AppState>> {
+        Self::open_with_tenant_auth(config, false)
+    }
+
+    pub fn open_with_tenant_auth(
+        config: ServerConfig,
+        tenant_auth: bool,
+    ) -> anyhow::Result<Arc<AppState>> {
         let data_dir = config.data_dir.clone();
         let data_lock = DataDirLock::acquire(&data_dir, "server")?;
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
@@ -80,6 +88,7 @@ impl AppState {
 
         let observe = Arc::new(RuntimeObservability::new(&config));
         Ok(Arc::new(AppState {
+            tenant_auth,
             db,
             meta,
             scheduler,

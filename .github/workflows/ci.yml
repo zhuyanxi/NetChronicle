@@ -73,10 +73,21 @@ jobs:
         run: cargo doc --workspace --no-deps --locked
 
       - name: Test workspace (default features)
-        run: cargo test --workspace --locked
+        shell: bash
+        run: cargo test --workspace --locked --color never 2>&1 | tee "$RUNNER_TEMP/backend-default.log"
 
       - name: Test workspace (all features, incl. fault injection)
-        run: cargo test --workspace --all-features --locked
+        shell: bash
+        run: cargo test --workspace --all-features --locked --color never 2>&1 | tee "$RUNNER_TEMP/backend-all.log"
+
+      - name: Annotate failed Rust tests
+        if: failure()
+        shell: bash
+        run: |
+          for log in "$RUNNER_TEMP"/backend-*.log; do
+            [[ -f "$log" ]] || continue
+            awk '/^test [[:alnum:]_:]+ \.\.\. FAILED$/ { print "::error title=Rust test failed::" $2 }' "$log"
+          done
 
   frontend:
     name: frontend (Rust 1.99.1, Node 24)

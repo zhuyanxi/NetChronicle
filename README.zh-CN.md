@@ -17,7 +17,7 @@ TRAVERSE 按照某个时刻的图进行遍历，还可只沿着指标满足条�
 PATH     在时间约束下，查找两个容器之间的路径
 ```
 
-拓扑具备双时态语义：既可以询问“时间 T 时，世界中的事实是什么”（有效时间），也可以询问“截至提交序号 N，引擎当时记录的拓扑是什么”（事务时间）——AS OF、DURING、DIFF、history、TRAVERSE 与 PATH 都接受 `tx`，DIFF 用同一个信念提交读取前后两个快照。指标样本仅具备有效时间：不带提交序号，写入为 latest-wins；`tx` 只过滤拓扑，指标 overlay、谓词与权重始终聚合请求有效时间窗口内当前已存储的样本。
+拓扑具备双时态语义：AS OF、DURING、DIFF、history、TRAVERSE 与 PATH 都接受 `tx`，DIFF 在同一提交视角读取前后两个快照。关系指标可用写入返回的 `metric_tx` 查询升级后记录的历史修订。两个序号相互独立；图查询的指标叠加、谓词和权重仍使用当前数据。
 
 ---
 
@@ -30,8 +30,8 @@ NC-001–NC-022 已为候选收口：P0/P1 正确性与持久性、P2 性能/CI/
 [docs/remediation-tasks.md](docs/remediation-tasks.md)。
 
 默认形态仍是回环地址、单写者的预览：bearer 鉴权与 CORS 为可选（`NC_API_TOKEN`/`NC_CORS_ORIGINS`），console
-没有内置登录、暴露到回环之外必须放在带认证的反向代理/TLS 后面，metric ACK 在 flush 前只算缓冲，且没有
-compaction 或 HA。请不要把该候选视为生产就绪版本。
+可启用 OIDC 登录及后端多租户权限控制，默认不启用。HTTP 指标 ACK 等待本地落盘，尚无 HA。
+`catalog.persist` 每次最多合并同一 UTC 小时内最新的 32 个段（合计不超过 8 MiB）。请不要把该候选视为生产就绪版本。
 
 ---
 
@@ -141,13 +141,12 @@ curl -X POST localhost:8080/v1/metrics -H 'content-type: application/json' -d '{
 
 #### 指标持久性与 ACK 语义
 
-`POST /v1/metrics` 返回成功表示数据点已进入内存热缓冲，**并不代表已落盘**：
+`POST /v1/metrics` 在已接受的数据点成功刷盘后才返回成功，使用 `--no-workers` 时也一样。建议批量提交以分摊创建文件和同步写盘的成本。
 
-* **flush 成功前**：已 ACK 的点仅在内存中；进程崩溃、强杀或存储故障可能丢失上一次成功 flush 之后的所有点。
-* **使用 `--no-workers` 或 `metrics.flush` 任务持续失败时**：没有自动封存，丢失窗口会持续扩大，直到一次 flush 成功（可手动调用 `POST /v1/jobs/metrics.flush/run`，或通过优雅关机触发）。
+* **超时或返回错误**：不等于写入已回滚，数据可能仍在缓冲区或已落盘。
 * **flush 进行中**：缓冲区保持可读，直到 segment 文件、恢复 sidecar 和指标目录行全部持久化；并发读不会出现空窗；写失败可重试，不丢点也不重复；并发 flush 串行化。
 * **崩溃重启后**：启动对账会扫描 `metrics/*.ncm` 与 SQLite：导入可恢复的孤儿段（必要时从 sidecar 重建缺失的 owner/指标映射），隔离损坏或无法映射的文件，并移除悬空目录行。结果写入启动日志与 `/v1/health`（`metrics_ok`、`metrics_reconciliation`、`warnings`）；任何问题都会使健康状态变为 `degraded`。
-* 当前版本不提供指标 WAL 或同步写入；"ACK" 仅表示已进入缓冲，不代表持久化（详见 [docs/api.md](docs/api.md) 与 [docs/architecture.md](docs/architecture.md)）。
+* 直接调用内核 `ingest_metrics` 时仍须显式调用 `flush_metrics` 才能确认持久化。
 
 ---
 
@@ -216,7 +215,7 @@ curl 'localhost:8080/v1/relations/7/metrics?name=rps&from=0&to=1800000000000000&
 
 * **有效时间（Valid time）** = 事实在现实世界中成立的时间。
 * **事务时间（Transaction time）** = 引擎记录该事实时对应的提交时间。
-  事务时间适用于实体与关系（拓扑）。指标样本只有有效时间（`ts`），没有提交序号，写入为 latest-wins。
+  拓扑使用 `tx`，关系指标使用独立的 `metric_tx`，省略时读取当前值。
 * **区间采用左闭右开形式** `[from, to)`；`null` 表示“仍然有效”。
 * **删除顶点时，会在同一次提交中关闭其边。** 边连接的是仍然存活的实体；容器已经失效，就不应继续接收流量。使用相同 key 重启的容器**不会**继承旧边。
 * **迟到数据属于正常情况。** 记录过去事件时，系统会将其插入对应的有效时间位置；在较早事务时间读取时，仍会看到当时记录的旧认知。
@@ -323,7 +322,7 @@ token（`NC_API_TOKEN`，仅环境变量；启用后除三个健康探针外的�
 `Authorization: Bearer`），console BFF 模式保持 CORS 关闭，或为直接浏览器客户端显式配置
 `NC_CORS_ORIGINS` 白名单；可按需启用按对端限流（`NC_RATE_LIMIT_RPS`/`NC_RATE_LIMIT_BURST`）、
 并发闸门（`NC_MAX_IN_FLIGHT`）与请求超时（`NC_REQUEST_TIMEOUT_MS`）。console 从自身进程环境读取同一个
-token，绝不发送给浏览器；console 没有内置登录——暴露到回环之外时必须放在带认证的反向代理/TLS 后面。
+token，绝不发送给浏览器；也可改用 [OIDC 与租户配置](docs/operations.md#oidc-and-tenants)，两种模式互斥。
 console 的写表单有 Origin/`Sec-Fetch-Site` CSRF 防护与 SameSite cookie。
 
 探针：`GET /v1/health/live`（存活）、`GET /v1/health/ready`（200/503 就绪：SQLite quick check、
@@ -442,9 +441,9 @@ Rust 1.99.1。仓库历史使用小而聚焦的提交（建议 Conventional Comm
 这是一个明确说明自身边界的 MVP：
 
 * [docs/performance.md](docs/performance.md) 记录了实测基线与 NC-016 结果（release、Apple M4、10,050 实体 / 100,000 关系 / 218,050 版本，3 次运行中位数）：AS OF ~40 ms、DURING ~107 ms、DIFF ~45 ms、TRAVERSE 0.87 ms（无 metric）/0.06 ms（metric predicate）、PATH 4.84 ms（hops）/0.14 ms（metric）、200 条边引擎 overlay 11.8 ms（原 613 ms）、metric range 0.17 ms（原 98 ms）。node→type 邻接索引、O(1) 符号查找、decoded segment cache 与 HTTP 按页 overlay 把 10k 行 console overlay 页面从 9.3 s 降到 0.39 s（后端 9.06 s → 0.066 s）。剩余取舍（少量 borderline 指标、约 0.7 s 的 BFF 主导 traverse/path 页面、54 MB 的 `/metrics` picker）与复现命令见 docs/performance.md。
-* 尚无压缩整理（compaction）；数据保留以数据段为粒度执行。
+* 合并范围有限，保留策略以段为单位。历史修订额外占用 SQLite 空间，5 分钟和 1 小时聚合按需物化。
 * p99 是精确计算的，因此需要从原始数据点解码；目前没有使用近似草图。
-* **身份验证为可选且默认关闭**（`NC_API_TOKEN`）；CORS 需显式配置（`NC_CORS_ORIGINS`），限流/并发默认关闭（30 s 请求超时默认开启）。请绑定回环地址，或将 API/console 置于带认证的网关之后；console 没有内置登录，不可直接暴露。见 [docs/operations.md](docs/operations.md)。
+* **身份验证默认关闭**。请绑定回环地址；对外部署须配置 TLS 和身份验证。见 [docs/operations.md](docs/operations.md)。
 * 安全/运维限制刻意保持精简：单一静态 bearer token（无 RBAC/轮换）、按 socket IP 限流且不信任 `X-Forwarded-For`、内存态限流器/指标、CORS 不支持 credentials、请求超时不能取消已进入 `spawn_blocking` 的写；readiness 每次探测都会读 snapshot/WAL。完整边界见 [CHANGELOG.md](CHANGELOG.md#known-limitations-and-remaining-backlog)。
 * 单写者通过根目录 `data.lock` 与 engine 级锁强制执行：同一数据目录的第二个服务实例会启动失败；不支持多写者或分布式执行。
 * 指标点在 flush 成功前只存在于内存缓冲中，崩溃可能丢失未 flush 的点；启动对账可能隔离损坏的 segment，并通过降级的健康状态暴露问题。

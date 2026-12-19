@@ -81,6 +81,16 @@ pub trait Catalog: Send + Sync {
     fn id_high_water(&self, kind: IdKind) -> NcResult<u64>;
     /// Inserts or replaces a segment row.
     fn save_segment(&self, row: &SegmentRow) -> NcResult<()>;
+    /// Publishes new revisions or transfers their ownership during compaction.
+    fn publish_segment(
+        &self,
+        row: &SegmentRow,
+        _samples: &[(u64, u32, Vec<crate::metrics::Point>)],
+        _sources: &[SegmentMeta],
+    ) -> NcResult<Option<u64>> {
+        self.save_segment(row)?;
+        Ok(None)
+    }
     /// Lists every segment row.
     fn load_segments(&self) -> NcResult<Vec<SegmentRow>>;
     /// Deletes a segment row.
@@ -738,11 +748,26 @@ impl Database {
     /// and/or catalog at startup.
     pub fn flush_metrics(&self) -> NcResult<Option<SegmentMeta>> {
         let _maintenance = self.metric_maintenance.lock();
+        self.flush_locked().map(|(meta, _)| meta)
+    }
+
+    /// Serializes a durable batch with maintenance and returns the catalog revision.
+    pub fn ingest_metrics_durable(
+        &self,
+        samples: &[MetricSample],
+    ) -> NcResult<(MetricIngestResult, Option<u64>)> {
+        let _maintenance = self.metric_maintenance.lock();
+        let result = self.ingest_metrics(samples)?;
+        let (_, revision) = self.flush_locked()?;
+        Ok((result, revision))
+    }
+
+    fn flush_locked(&self) -> NcResult<(Option<SegmentMeta>, Option<u64>)> {
         let _flush_guard = self.metrics.flush_guard();
         let epoch = self.dirty_metrics.lock().epoch;
         let Some(prepared) = self.metrics.prepare_flush()? else {
             self.finish_metric_dirty(epoch);
-            return Ok(None);
+            return Ok((None, None));
         };
 
         let segment_id = prepared.segment_id();
@@ -770,17 +795,18 @@ impl Database {
             }
         };
 
+        let mut revision = None;
         if let Some(cat) = self.catalog.as_deref() {
             self.persist_metric_metadata(cat)?;
             let row = self.segment_row(&meta);
-            cat.save_segment(&row)?;
+            revision = cat.publish_segment(&row, &prepared.series, &[])?;
         }
 
         self.metrics.commit_flush(&prepared, &meta)?;
         sidecar::remove(&sidecar_path);
         self.finish_metric_dirty(epoch);
         MetricStore::after_flush_hook()?;
-        Ok(Some(meta))
+        Ok((Some(meta), revision))
     }
 
     fn finish_metric_dirty(&self, epoch: u64) {
@@ -832,6 +858,26 @@ impl Database {
         }
         self.finish_metric_dirty(epoch);
         Ok(())
+    }
+
+    /// Replaces a bounded suffix of same-hour segments and returns the source count.
+    pub fn compact_metrics(&self) -> NcResult<usize> {
+        let _maintenance = self.metric_maintenance.lock();
+        let _flush_guard = self.metrics.flush_guard();
+        let Some((prepared, sources)) = self.metrics.prepare_compaction()? else {
+            return Ok(0);
+        };
+        let meta = match self.metrics.write_flush_file(&prepared)? {
+            FlushWrite::Written(meta) => meta,
+            FlushWrite::PublishedThenFailed { err, .. } => return Err(err),
+        };
+        if let Some(catalog) = self.catalog.as_deref() {
+            catalog.publish_segment(&self.segment_row(&meta), &[], &sources)?;
+        }
+        self.metrics.commit_flush(&prepared, &meta)?;
+        let removal = self.metrics.remove_segments_locked(sources);
+        self.cleanup_removed_segment_catalog()?;
+        Ok(removal?.0)
     }
 
     /// Drops metric segments entirely older than `cutoff`.
@@ -1019,6 +1065,30 @@ mod tests {
             ts,
             value: 42.0,
         }
+    }
+
+    #[test]
+    fn compaction_preserves_latest_values_and_pending_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = storage_db(dir.path());
+        let mut sample = metric_sample(1000);
+        for value in [1.0, 2.0] {
+            sample.value = value;
+            db.ingest_metrics(std::slice::from_ref(&sample)).unwrap();
+            db.flush_metrics().unwrap();
+        }
+        db.ingest_metrics(&[metric_sample(2000)]).unwrap();
+        let series = db
+            .metrics()
+            .find_series(sample.owner, &sample.metric)
+            .unwrap();
+        assert_eq!(db.compact_metrics().unwrap(), 2);
+        assert_eq!(db.metrics().segments().len(), 1);
+        assert_eq!(db.metrics().buffered_points(), 1);
+        let points = db.metrics().range(series, 0, 3000).unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].value, 2.0);
+        assert_eq!(db.compact_metrics().unwrap(), 0);
     }
 
     #[test]

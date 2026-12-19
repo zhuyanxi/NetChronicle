@@ -106,7 +106,7 @@ pub struct MetricIngestResult {
 }
 
 /// Aggregation over a time window.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Aggregate {
     /// Number of points.
     pub count: u64,
@@ -151,7 +151,7 @@ impl Aggregate {
 }
 
 /// One downsampled bucket.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Bucket {
     /// Bucket start.
     pub ts: Tick,
@@ -344,7 +344,7 @@ pub(crate) struct PreparedFlush {
     segment_id: u64,
     start: Tick,
     end: Tick,
-    series: Vec<(u64, u32, Vec<Point>)>,
+    pub(crate) series: Vec<(u64, u32, Vec<Point>)>,
     /// (series id, number of leading buffer entries sealed by this flush).
     sealed: Vec<(u64, usize)>,
 }
@@ -683,6 +683,56 @@ impl MetricStore {
             series: prepared,
             sealed,
         }))
+    }
+
+    pub(crate) fn prepare_compaction(&self) -> NcResult<Option<(PreparedFlush, Vec<SegmentMeta>)>> {
+        let inner = self.inner.read();
+        let mut sources: Vec<_> = inner.segments.values().collect();
+        sources.sort_unstable_by_key(|meta| std::cmp::Reverse(meta.id));
+        let Some(latest) = sources.first() else {
+            return Ok(None);
+        };
+        const HOUR: Tick = 3_600_000_000;
+        let hour = latest.end.div_euclid(HOUR);
+        let mut bytes = 0u64;
+        let mut sources: Vec<_> = sources
+            .into_iter()
+            .take(32)
+            .take_while(|meta| {
+                bytes = bytes.saturating_add(meta.bytes);
+                bytes <= 8 * 1024 * 1024
+                    && meta.start.div_euclid(HOUR) == hour
+                    && meta.end.div_euclid(HOUR) == hour
+            })
+            .cloned()
+            .collect();
+        if sources.len() < 2 || segment::segment_path(&self.dir, inner.next_segment).exists() {
+            return Ok(None);
+        }
+        sources.reverse();
+        let mut merged = std::collections::BTreeMap::<u64, Vec<Point>>::new();
+        for source in &sources {
+            for (series_id, points) in segment::read_all(source)? {
+                merged.entry(series_id).or_default().extend(points);
+            }
+        }
+        let mut series = Vec::with_capacity(merged.len());
+        for (series_id, mut points) in merged {
+            gorilla::normalize(&mut points);
+            let meta = inner
+                .series
+                .get(&series_id)
+                .ok_or_else(|| NcError::Unavailable(format!("unknown series {series_id}")))?;
+            series.push((series_id, meta.key.metric.0, points));
+        }
+        let prepared = PreparedFlush {
+            segment_id: inner.next_segment,
+            start: sources.iter().map(|meta| meta.start).min().unwrap(),
+            end: sources.iter().map(|meta| meta.end).max().unwrap(),
+            series,
+            sealed: Vec::new(),
+        };
+        Ok(Some((prepared, sources)))
     }
 
     /// Writes the segment file for a prepared flush.
@@ -1135,9 +1185,17 @@ impl MetricStore {
             return Err(NcError::Invalid("step must be positive".into()));
         }
         let points = self.range(series, from, to)?;
+        Self::bucket_points(&points, from, step)
+    }
+
+    /// Aggregates a sorted snapshot without reading a second, possibly newer window.
+    pub fn bucket_points(points: &[Point], from: Tick, step: Tick) -> NcResult<Vec<Bucket>> {
+        if step <= 0 {
+            return Err(NcError::Invalid("step must be positive".into()));
+        }
         let mut out: Vec<Bucket> = Vec::new();
         for p in points {
-            let bucket_ts = from + ((p.ts - from) / step) * step;
+            let bucket_ts = p.ts - (p.ts.abs_diff(from) % step as u64) as i64;
             match out.last_mut() {
                 Some(b) if b.ts == bucket_ts => {
                     b.count += 1;
@@ -1183,6 +1241,13 @@ impl MetricStore {
             v.sort_by_key(|m| m.id);
             v
         };
+        self.remove_segments_locked(doomed)
+    }
+
+    pub(crate) fn remove_segments_locked(
+        &self,
+        doomed: Vec<SegmentMeta>,
+    ) -> NcResult<(usize, u64)> {
         let mut removed = 0usize;
         let mut bytes = 0u64;
         for meta in doomed {

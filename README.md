@@ -22,7 +22,7 @@ PATH     find a route between two containers under a time constraint
 Topology is bitemporal: you can ask both *"what was true at time T"* (valid time) and *"what
 topology did we believe at commit N"* (transaction time) — AS OF, DURING, DIFF, history,
 TRAVERSE and PATH all accept `tx`, and DIFF applies one belief commit to both snapshots. Metric
-samples are **valid-time only**: they carry no commit sequence, ingestion is latest-wins, and
+history for relation queries has its own `metric_tx` revision since the catalog upgrade.
 `tx` filters topology only — metric overlays, predicates and weights always aggregate the
 samples currently stored in the requested valid-time window.
 
@@ -40,9 +40,10 @@ and [docs/remediation-tasks.md](docs/remediation-tasks.md) for the completed tas
 Backlog.
 
 Default posture is still a loopback, single-writer preview: bearer auth and CORS are opt-in
-(`NC_API_TOKEN`/`NC_CORS_ORIGINS`), the console has no login and must sit behind an authenticated
-reverse proxy/TLS if exposed, metric ACK is buffered until flush, and there is no compaction or
-HA. Do not treat this candidate as production-ready.
+(`NC_API_TOKEN`/`NC_CORS_ORIGINS`). [Console OIDC and tenant roles](docs/operations.md#oidc-and-tenants)
+are optional. HTTP metric ACK waits for flush, and there is no HA.
+`catalog.persist` compacts up to 32 newest segments (8 MiB total) within a single UTC hour.
+Do not treat this candidate as production-ready.
 
 ---
 
@@ -158,14 +159,10 @@ silently dropped — see `skipped_unknown_relations` in the response.
 
 #### Metric durability and ACK semantics
 
-`POST /v1/metrics` acknowledges samples once they are accepted into the in-memory hot buffer;
-it does **not** fsync metric data:
+`POST /v1/metrics` waits for a successful local flush before acknowledging accepted points,
+even with `--no-workers`. Batch samples to amortize segment creation and fsync costs.
 
-* **Before a flush succeeds**: acknowledged points live only in memory. A process crash, hard
-  kill, or storage failure can lose everything ingested since the last successful flush.
-* **With `--no-workers` or a failing `metrics.flush` job**: nothing seals the buffer
-  automatically, so the loss window grows until a flush succeeds (trigger
-  `POST /v1/jobs/metrics.flush/run`, or flush through graceful shutdown).
+* A timeout or error does not imply rollback: points may still be buffered or durable.
 * **During a flush**: the buffer stays readable until the segment file, its recovery sidecar,
   and the metric catalog rows are durable. Readers never see a gap, a failed write is
   retryable without losing or duplicating points, and concurrent flushes are serialised.
@@ -174,9 +171,7 @@ it does **not** fsync metric data:
   corrupt/unmappable files, and removes dangling catalog rows. The result appears in startup
   logs and `/v1/health` (`metrics_ok`, `metrics_reconciliation`, `warnings`); any issue makes
   the health status `degraded`.
-* There is no metric WAL or synchronous-ingest durability in this release. "Acknowledged"
-  means buffered, not durable (see [docs/api.md](docs/api.md) and
-  [docs/architecture.md](docs/architecture.md)).
+* Embedded callers of `ingest_metrics` must still call `flush_metrics` for durability.
 
 ---
 
@@ -260,8 +255,7 @@ Series    (owner, metric name) ──► append-only points, sealed into immutab
 
 * **Valid time** = when the fact was true in the world.
 * **Transaction time** = the commit at which the engine recorded it.
-  It applies to entities and relations (topology). Metric samples carry valid time (`ts`) only;
-  they have no commit sequence and are latest-wins.
+  Topology uses `tx`; relation metric queries use a separate `metric_tx` and default to latest-wins.
 * **Intervals are half-open** `[from, to)`; `null` means "still open".
 * **Deleting a vertex closes its edges in the same commit.** An edge is a channel between two
   live things; a dead container cannot keep receiving traffic. A restarted container under the
@@ -383,8 +377,8 @@ except the three health probes require `Authorization: Bearer`, and so does `/me
 BFF or allow-list explicit `NC_CORS_ORIGINS` for direct browser clients, and optionally enable
 per-peer rate limiting (`NC_RATE_LIMIT_RPS`/`NC_RATE_LIMIT_BURST`), a concurrency gate
 (`NC_MAX_IN_FLIGHT`) and a request deadline (`NC_REQUEST_TIMEOUT_MS`). The console reads the same
-token server-side from its own `NC_API_TOKEN`; it is never sent to the browser and the console has
-no built-in login — put it behind an authenticating reverse proxy/TLS if exposed beyond loopback.
+token server-side from its own `NC_API_TOKEN`; it is never sent to the browser. Alternatively,
+configure OIDC and per-tenant permissions. Use TLS and authentication beyond loopback.
 Console write forms are protected by an Origin/`Sec-Fetch-Site` CSRF guard and SameSite cookies.
 
 Operational probes: `GET /v1/health/live` (liveness), `GET /v1/health/ready` (200/503 readiness:
@@ -531,10 +525,10 @@ This is an MVP that is honest about its edges:
   0.39 s (backend 9.06 s → 0.066 s). Remaining trade-offs (a few borderline targets, ~0.7 s
   BFF-bound traverse/path pages and the 54 MB `/metrics` picker) and reproduction commands are
   in docs/performance.md.
-* No compaction yet; retention operates at segment granularity.
+* Compaction is bounded; retention operates at segment granularity. Revision history costs extra SQLite space.
 * p99 is exact and therefore decoded from raw points; no sketches.
-* **Authentication is optional and off by default** (`NC_API_TOKEN`); CORS is opt-in (`NC_CORS_ORIGINS`), and rate/concurrency limits default off (a 30 s request deadline is on by default). Bind to loopback or put the API/console behind an authenticated gateway; the console has no login and must not be exposed directly. See [docs/operations.md](docs/operations.md).
-* Security/operations limits are deliberately small: one static bearer token (no RBAC/rotation),
+* **Authentication is off by default**. Bind to loopback or configure TLS and authentication. See [docs/operations.md](docs/operations.md).
+* Default single-tenant mode uses one optional static bearer token (no RBAC/rotation),
   per-socket-IP rate limiting without `X-Forwarded-For` trust, in-memory limiter/metrics,
   CORS without credentials, and a request timeout that cannot cancel a write already running in
   `spawn_blocking`; readiness reads the snapshot/WAL on each probe. The full list is in

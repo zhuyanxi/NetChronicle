@@ -1823,6 +1823,7 @@ async fn metrics_point_and_columnar_forms() {
     assert_eq!(s, StatusCode::OK, "{v}");
     // 3 point samples carrying 3 metric values, plus 3 columnar values.
     assert_eq!(v["accepted"], 6);
+    assert_eq!(v["metric_tx"], 1);
     assert_eq!(v["skipped_unknown_relations"], 0);
 
     let (s, v) = get(
@@ -2520,6 +2521,129 @@ async fn human_timestamps_are_accepted() {
     let (s, v) = get(&h, "/v1/graph/as-of?t=2024-01-15T11:00:00Z").await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["node_count"], 1);
+}
+
+#[tokio::test]
+async fn change_stream_resumes_and_stops_on_shutdown() {
+    let (_dir, harness) = harness();
+    let (status, _) = get(&harness, "/v1/changes/stream?cursor=bad").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let request = Request::builder()
+        .uri("/v1/changes/stream?cursor=0")
+        .header("last-event-id", "1")
+        .body(Body::empty())
+        .unwrap();
+    let response = harness.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let mut body = response.into_body();
+    for key in ["first", "second"] {
+        let (status, result) = post(
+            &harness,
+            "/v1/entities",
+            json!({"entities":[{"kind":"container","key":key,"valid_from":1000,"props":{}}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+    }
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(3), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    let text = std::str::from_utf8(&frame).unwrap();
+    assert!(
+        text.contains("event: changes") && text.contains("id: 2"),
+        "{text}"
+    );
+    assert!(!text.contains("\"commit_seq\":1"));
+    harness.state.request_shutdown();
+    assert!(body.frame().await.is_none());
+}
+
+#[tokio::test]
+async fn catalog_job_compacts_and_reopens_latest_samples() {
+    let (dir, harness) = harness();
+    for value in [10.0, 42.0] {
+        harness
+            .state
+            .db
+            .ingest_metrics(&[MetricSample {
+                owner: Owner::Relation(RelationId(1)),
+                metric: "rps".into(),
+                ts: 1000,
+                value,
+            }])
+            .unwrap();
+        harness.state.db.flush_metrics().unwrap();
+    }
+    let (status, result) = post(&harness, "/v1/jobs/catalog.persist/run", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(harness.state.db.stats().segments, 1);
+    drop(harness);
+    let state = AppState::open(ServerConfig {
+        data_dir: dir.path().join("data"),
+        workers: false,
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let reopened = Harness {
+        app: router(state.clone()),
+        state,
+    };
+    assert_eq!(reopened.state.db.stats().segments, 1);
+    let (status, historical) = get(
+        &reopened,
+        "/v1/relations/1/metrics?name=rps&from=0&to=2000&metric_tx=1&step=2000",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{historical}");
+    assert_eq!(historical["metric_tx"], 1);
+    assert_eq!(historical["summary"]["avg"], 10.0);
+    assert_eq!(historical["series"]["points"][0]["avg"], 10.0);
+    let series = reopened
+        .state
+        .db
+        .metrics()
+        .find_series(Owner::Relation(RelationId(1)), "rps")
+        .unwrap();
+    for (revision, value) in [(1, 10.0), (2, 42.0)] {
+        let points = reopened
+            .state
+            .meta
+            .metric_history(series, 0, 2000, revision)
+            .unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].value, value);
+    }
+    let (status, result) = get(&reopened, "/v1/relations/1/metrics?name=rps&from=0&to=2000").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["summary"]["count"], 1);
+    assert_eq!(result["summary"]["avg"], 42.0);
+    for step in [300_000_000, 3_600_000_000i64] {
+        for (revision, expected) in [(1, 10.0), (2, 42.0), (1, 10.0)] {
+            let path = format!("/v1/relations/1/metrics?name=rps&from=0&to={step}&metric_tx={revision}&step={step}");
+            let (status, rollup) = get(&reopened, &path).await;
+            assert_eq!(status, StatusCode::OK, "{rollup}");
+            assert_eq!(rollup["summary"]["avg"], expected);
+            assert_eq!(rollup["series"]["points"][0]["avg"], expected);
+        }
+    }
+    reopened.state.db.gc_metrics(2000).unwrap();
+    assert!(reopened
+        .state
+        .meta
+        .metric_rollup(series, 0, 300_000_000, 1, 300_000_000)
+        .unwrap()
+        .is_none());
+    assert!(reopened
+        .state
+        .meta
+        .metric_history(series, 0, 2000, 2)
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]

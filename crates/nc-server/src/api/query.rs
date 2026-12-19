@@ -841,7 +841,8 @@ pub async fn get_entity_history(
         ("name" = String, Query, description = "Metric name", example = json!("rps")),
         ("from" = String, Query, description = "Window start", example = json!("2024-01-15T10:30:00Z")),
         ("to" = String, Query, description = "Window end", example = json!("2024-01-15T11:00:00Z")),
-        ("step" = Option<i64>, Query, description = "Bucket width in microseconds; omit for raw points")
+        ("step" = Option<i64>, Query, description = "Bucket width in microseconds; omit for raw points"),
+        ("metric_tx" = Option<u64>, Query, description = "Inclusive metric revision returned by POST /v1/metrics, independent of topology tx")
     ),
     responses(
         (status = 200, description = "Metric summary and points or downsampled buckets", body = RelationMetricsResponse),
@@ -873,6 +874,7 @@ pub async fn get_relation_metrics(
     }
     let step = p.step.unwrap_or(0);
 
+    let catalog = st.meta.clone();
     let db = st.db.clone();
     let name = p.name.clone();
     let out = tokio::task::spawn_blocking(move || {
@@ -881,9 +883,17 @@ pub async fn get_relation_metrics(
             .metrics()
             .find_series(owner, &name)
             .ok_or_else(|| ApiError::not_found(format!("series {name} on relation {rel_id}")))?;
-        let agg = db.metrics().aggregate(sid, from, to)?;
+        let rollup = p.metric_tx.map(|revision| catalog.metric_rollup(sid, from, to, revision, step)).transpose()?.flatten();
+        let points = match p.metric_tx {
+            Some(_) if rollup.is_some() => Vec::new(),
+            Some(revision) => catalog.metric_history(sid, from, to, revision)?,
+            None => db.metrics().range(sid, from, to)?,
+        };
         if step > 0 {
-            let buckets = db.metrics().downsample(sid, from, to, step)?;
+            let (buckets, agg) = match rollup {
+                Some((buckets, summary)) => (buckets, Some(summary)),
+                None => (nc_core::metrics::store::MetricStore::bucket_points(&points, from, step)?, nc_core::metrics::store::Aggregate::of(&points)),
+            };
             Ok::<_, ApiError>((json!({
                 "resolution": "step",
                 "step_us": step,
@@ -892,7 +902,7 @@ pub async fn get_relation_metrics(
                 })).collect::<Vec<_>>(),
             }), agg))
         } else {
-            let points = db.metrics().range(sid, from, to)?;
+            let agg = nc_core::metrics::store::Aggregate::of(&points);
             Ok::<_, ApiError>((json!({
                 "resolution": "raw",
                 "points": points.iter().map(|pt| json!({ "ts": pt.ts, "value": pt.value })).collect::<Vec<_>>(),
@@ -905,6 +915,7 @@ pub async fn get_relation_metrics(
     Ok(Json(json!({
         "relation_id": rel_id,
         "metric": p.name,
+        "metric_tx": p.metric_tx,
         "window": { "from": from, "to": to },
         "summary": out.1.map(|a| json!({
             "count": a.count, "sum": a.sum, "avg": a.avg,
@@ -961,6 +972,67 @@ pub async fn get_changes(
             "absent": c.absent,
         })).collect::<Vec<_>>(),
     })))
+}
+
+pub async fn stream_changes(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    ApiQuery(mut params): ApiQuery<ChangeParams>,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use std::time::Duration;
+
+    static CONNECTIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+    if let Some(last) = headers.get("last-event-id") {
+        params.cursor = Some(
+            last.to_str()
+                .map_err(|_| ApiError::bad_request("invalid Last-Event-ID"))?
+                .to_owned(),
+        );
+        params.since = None;
+    }
+    resolve_change_cursor(&params)?;
+    params.limit = Some(state.limit(params.limit).clamp(1, 512));
+    let permit = CONNECTIONS
+        .try_acquire()
+        .map_err(|_| nc_core::NcError::Unavailable("change stream capacity reached".into()))?;
+    let shutdown = state.subscribe_shutdown();
+    let stream = futures_util::stream::unfold(
+        (state, Some(params), permit),
+        move |(state, params, permit)| {
+            let mut shutdown = shutdown.clone();
+            async move {
+                let mut params = params?;
+                while !state.is_shutting_down() {
+                    let Json(page) = get_changes(State(state.clone()), ApiQuery(params.clone()))
+                        .await
+                        .ok()?;
+                    let gap = page["gap"] == true;
+                    if gap || page["count"] != 0 {
+                        let next = page["next_cursor"].as_str()?.to_owned();
+                        let event = if gap {
+                            Event::default().event("gap")
+                        } else {
+                            Event::default().event("changes").id(&next)
+                        }
+                        .data(page.to_string());
+                        params.cursor = Some(next);
+                        params.since = None;
+                        return Some((
+                            Ok::<_, std::convert::Infallible>(event),
+                            (state, (!gap).then_some(params), permit),
+                        ));
+                    }
+                    tokio::select! {
+                        _ = shutdown.changed() => return None,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
+                }
+                None
+            }
+        },
+    );
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 /// Resolves the canonical cursor from `cursor` / legacy `since`.

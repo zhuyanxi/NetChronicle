@@ -439,7 +439,9 @@ impl ApiClient {
         let method_name = method.as_str().to_string();
         let path_name = path.to_string();
         let mut request = self.http.request(method, url.clone());
-        if let Some(token) = &self.token {
+        if let Ok(token) = crate::oidc::ACCESS_TOKEN.try_with(Clone::clone) {
+            request = request.bearer_auth(token);
+        } else if let Some(token) = &self.token {
             // Server-side only: the browser never sees this credential.
             request = request.bearer_auth(token);
         }

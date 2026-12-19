@@ -11,7 +11,7 @@ are in [`docs/api.md`](api.md); configuration precedence is summarised in the
   only (default port 3000 for direct runs, a free port for `scripts/dev.sh` / `stack.sh`). This is
   a local development/operator setup, not an internet-facing deployment.
 - **Authentication is disabled by default.** Set `NC_API_TOKEN` to require a bearer token (see
-  below). The console has **no built-in login**: if it is exposed beyond loopback, put it behind
+  below). Without OIDC, if the console is exposed beyond loopback, put it behind
   an authenticating reverse proxy/TLS and keep `NC_API_TOKEN` only in the console process
   environment (never in browser JavaScript or HTML).
 - **CORS is disabled by default.** The console is a server-side BFF (the browser talks only to the
@@ -264,8 +264,44 @@ restart metrics come from flushed segments and `GET /v1/changes` reports a gap f
 4. If a downgrade is needed, stop the server first and restore the matching pre-upgrade data backup;
    do not run an older binary against a data directory written by a newer format. Snapshot, WAL
    and metric-segment containers carry format versions/checksums and reject mismatches at load;
-   the SQLite `schema_meta.version` value is informational only (it is not validated/migrated on
-   open), so downgrade protection relies on this backup/restore procedure, not on an automatic
-   schema-version check.
+  the current SQLite catalog migrates v1 to v2 on open and records the upgrade in
+  `schema_migrations`. `MetaStore::migrate` uses an immediate transaction: existing WAL readers
+  keep their snapshots, while catalog writers wait. A failed migration rolls back. Future or
+  malformed versions fail closed. Older binaries may ignore the version, so restore before downgrade.
 5. Re-check Prometheus scraping (`/metrics`), logs/`x-request-id`, and reverse-proxy auth for the
    console. Keep `NC_API_TOKEN` only in process environments.
+
+## OIDC and tenants
+
+Set `NC_TENANTS_FILE` to an operator-controlled JSON file. Use a new, private data root. The
+server opens one independent directory, scheduler and database per tenant under `tenants/`.
+It mounts only `/tenants/{name}/...`, including health and SSE. Do not set `NC_API_TOKEN`.
+Example structure (replace the public modulus and key ID with the issuer's signing JWK):
+
+```json
+{
+  "issuer": "https://id.example.org",
+  "audience": "netchronicle-api",
+  "jwks": {"keys": [{"kid":"current", "kty":"RSA", "n":"REPLACE", "e":"AQAB"}]},
+  "tenants": {"alpha":{"subject-1":"reader", "subject-2":"writer", "subject-3":"admin"}}
+}
+```
+
+Use RS256 access tokens with `kid`, `iss`, `aud`, `exp` and `sub`. Use a dedicated API audience
+distinct from the Console client ID. Grants map issuer subjects, not email addresses. Readers can
+query; writers can also ingest; admins can also run jobs and scrape metrics. Rotate pinned public
+keys by deploying both keys before rotation and restarting. Removing a grant requires restart.
+Tenants share one process and resource budget. Enforce rate limits at the TLS ingress as well.
+
+For the Console, set `NC_API_URL` to the tenant base (e.g. `https://api.example.org/tenants/alpha`),
+`NC_OIDC_ISSUER`, `NC_OIDC_CLIENT_ID`, `NC_OIDC_CLIENT_SECRET` and `NC_OIDC_REDIRECT_URL`
+(the exact HTTPS Console root, including trailing slash). Configure the provider to issue API
+access tokens for the above audience with `expires_in`. Do not set `NC_API_TOKEN`. Never log
+callback query strings. Login uses authorization code + PKCE. Sessions are in memory, expire
+within one hour and do not survive process restart. `POST /?logout` clears the local session,
+not the IdP session. No automatic refresh or cross-replica session sharing is provided.
+
+Catalog v2 stores metric revisions in SQLite in addition to raw segments. Back up both together.
+Size the disk and measure ingest latency for this workload; previous benchmark results predate
+synchronous HTTP flush and revision storage. `catalog.persist` merges only a bounded same-hour
+suffix. No background rollup replaces raw samples or guarantees storage reduction.

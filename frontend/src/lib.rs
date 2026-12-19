@@ -10,6 +10,7 @@ pub mod chart;
 pub mod client;
 pub mod components;
 pub mod graph_layout;
+pub mod oidc;
 pub mod seed;
 pub mod theme;
 pub mod ui;

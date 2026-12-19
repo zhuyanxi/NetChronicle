@@ -340,6 +340,10 @@ fn is_protected_path(path: &str) -> bool {
 
 fn route_label(matched: Option<&str>) -> String {
     match matched {
+        Some(route) if route.starts_with("/tenants/") => route[9..]
+            .find('/')
+            .map(|offset| route[9 + offset..].to_owned())
+            .unwrap_or_else(|| "unmatched".to_owned()),
         Some(route) if !route.is_empty() => route.to_string(),
         _ => "unmatched".to_string(),
     }

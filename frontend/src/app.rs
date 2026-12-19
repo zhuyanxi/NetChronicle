@@ -65,6 +65,7 @@ pub fn router_with_policy(state: ConsoleState, assets: AssetBundle, csrf: CsrfPo
         .with(OriginPolicy::dangerous_disable())
         // Cookie jar for the theme preference.
         .layer(CookieLayer::new())
+        .layer(crate::oidc::SessionLayer)
         .layer(CsrfGuard { policy: csrf })
         // Registered last, so it wraps the guard and attaches the shared
         // security headers to guard rejections too.

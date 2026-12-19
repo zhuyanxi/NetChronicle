@@ -145,7 +145,7 @@ fn health_payload(st: &AppState, facts: &HealthFacts, status: &str) -> Value {
         "shutting_down": shutting_down,
         "storage": &facts.storage,
         "security": {
-            "bearer_token_required": st.config.api_token.is_some(),
+            "bearer_token_required": st.tenant_auth || st.config.api_token.is_some(),
             "cors_enabled": !st.config.cors_origins.is_empty(),
             "cors_origins": &st.config.cors_origins,
         },

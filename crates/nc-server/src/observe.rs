@@ -27,7 +27,7 @@ use crate::config::ServerConfig;
 use crate::state::AppState;
 
 /// Fixed set of read/query routes exported as `netchronicle_query_duration_seconds`.
-pub const QUERY_ROUTES: [&str; 8] = [
+pub const QUERY_ROUTES: [&str; 9] = [
     "/v1/graph/as-of",
     "/v1/graph/during",
     "/v1/graph/diff",
@@ -36,6 +36,7 @@ pub const QUERY_ROUTES: [&str; 8] = [
     "/v1/entities/{kind}/{key}/history",
     "/v1/relations/{id}/metrics",
     "/v1/changes",
+    "/v1/changes/stream",
 ];
 
 /// True when a matched route template is one of [`QUERY_ROUTES`].

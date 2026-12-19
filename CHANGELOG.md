@@ -4,6 +4,54 @@ All notable changes to NetChronicle are recorded here. This project follows a li
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style; versions are release candidates
 until explicitly tagged.
 
+## [Unreleased] — 2026-12-19
+
+**Status: worktree work, not part of the v0.2 release gate.** This entry records the
+multi-tenant, OIDC and metric-revision work in this checkout. The repository version remains
+`0.1.0` and no release label or tag has been created for these changes.
+
+### Added
+
+- **Multi-tenancy** (`NC_TENANTS_FILE`): an operator-controlled JSON policy defines RSA/JWKS
+  verification, an issuer and audience, and per-subject `reader` / `writer` / `admin` grants.
+  Each tenant is mounted at `/tenants/{name}/v1/...` with its own data directory, scheduler and
+  database. Tenant mode is mutually exclusive with `NC_API_TOKEN`.
+  `scripts/test-tenancy.mjs` verifies storage isolation, invalid-token rejection and
+  role-based write access against a live server.
+- **Console OIDC login**: authorization code + PKCE, an `__Host-` session cookie, HTTPS-only
+  issuer and redirect validation, and server-side access-token forwarding. Sessions are
+  in-memory, expire within one hour, and are not shared across restarts or replicas.
+- **Metric transaction time**: SQLite catalog schema v2 adds `metric_commits`,
+  `metric_revisions` and `metric_rollups`. `POST /v1/metrics` returns `metric_tx`; relation
+  metric reads accept `metric_tx` to select the newest retained revision at or before it for
+  each timestamp. History starts at the v2 upgrade and is subject to retention.
+- **Bounded compaction**: `catalog.persist` merges up to 32 newest segments (8 MiB total)
+  within one UTC hour while preserving raw samples and pending points.
+- CI test logs are captured and failing Rust test names are annotated in the workflow summary.
+
+### Changed
+
+- `POST /v1/metrics` now acknowledges accepted samples only after a successful local segment
+  flush and catalog publication, including with `--no-workers`. A timeout or error is
+  ambiguous, not a rollback. Direct callers of `Database::ingest_metrics` must still call
+  `flush_metrics` for durability.
+- The architecture invariant "SQLite holds metadata only" becomes "SQLite holds metadata,
+  metric revisions and rollups". Topological `tx` and metric `metric_tx` are independent.
+- README, README.zh-CN, `docs/api.md`, `docs/architecture.md`, `docs/operations.md` and the
+  console BFF describe OIDC/tenants, durable ACK, `metric_tx` and bounded compaction.
+
+### Compatibility and validation
+
+- Catalog v1 directories are migrated in place to schema v2 on open; back up before upgrading.
+  The tenant data root must be private and new. HTTP metric ACK is synchronous from this
+  change, so ingest latency includes segment creation and fsync; it is no longer a
+  buffered-only acknowledgement.
+- Backend **253** default / **326** all-features tests pass, frontend **106** tests pass, and
+  fmt plus clippy (`-D warnings`) are clean in both workspaces. `scripts/test-tenancy.mjs`,
+  the link checker (249 targets) and benchmark smoke (115/116; the RSS probe is unavailable
+  in this sandbox) were run. Tenant/OIDC browser e2e and CI jobs for these paths are not yet
+  wired up, and hosted CI has not observed this worktree.
+
 ## [v0.2 release candidate] — 2026-12-19
 
 **Status: release candidate / internal preview — not production-ready.** The repository version

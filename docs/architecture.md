@@ -221,21 +221,19 @@ buffer until the flush job seals them into a segment. The persisted `series` hig
 is loaded at startup and seeds the allocator's next id/ceiling, so reserved series ids are
 burned across restarts just like graph ids.
 
-`POST /v1/metrics` acknowledges points when they enter the hot buffer. Ingestion does not
-fsync metric data and there is no metric WAL: points accepted since the last successful flush
-are lost on process crash. With `--no-workers` or a repeatedly failing `metrics.flush` job,
-nothing seals the buffer automatically and the loss window keeps growing until a manual job,
-graceful shutdown, or a later successful flush. This is the ACK contract; the sections below
-describe exactly what a successful flush guarantees.
+`POST /v1/metrics` waits for local segment and catalog publication even without workers.
+Direct callers of `ingest_metrics` still buffer until `flush_metrics` succeeds. There is no
+metric WAL. A failed HTTP request can leave data buffered or published; it is not a rollback.
 
-**Metric time boundary.** Metric points carry valid time (`ts`) only: there is no commit
-sequence, transaction-time dimension or per-sample provenance. Ingestion is latest-wins for the
+**Metric time boundary.** Raw segments store valid time (`ts`). The SQLite v2 catalog records
+normalized revisions and their segment ownership in the segment publication transaction.
+Compaction transfers ownership before removing old files. Ingestion is latest-wins for the
 same `(series, ts)`. `tx` is a topology concept — it selects graph versions, resolved intervals
 and endpoint liveness — and never filters metric samples: AS OF metric overlays, TRAVERSE metric
 predicates and PATH metric weights always aggregate the samples currently stored in the
-requested valid-time window. `GET /v1/relations/{id}/metrics` has no `tx` parameter. True
-bitemporal metrics would require a sample commit dimension plus storage/query changes and are a
-Backlog design item, not an implicit promise of this release.
+requested valid-time window. `GET /v1/relations/{id}/metrics` accepts independent `metric_tx`.
+This history starts at upgrade and is subject to retention. Legacy segments and orphan files
+without a published revision contribute to current queries only.
 
 ### 3.2 Point encoding
 
@@ -346,7 +344,7 @@ Publication (`commit_flush`) takes the store write lock, adds a `BlockRef` per s
 drains exactly the sealed prefix from each buffer, inserts the new segment and advances
 `next_segment`. Because readers take the read lock, they observe the transition atomically:
 
-* a failed write before publication leaves every acknowledged point in the buffer and leaves
+* a failed write before publication leaves every pending point in the buffer and leaves
   the segment id unburned, so a retry produces one segment and no duplicates;
 * a failed catalog write after the segment file exists leaves buffers intact, the file and
   sidecar on disk, and returns an error; a retry rewrites the same id, while a crash is healed
@@ -439,7 +437,7 @@ across a parser, a planner and an executor.
 Metric predicates are evaluated through a per-query cache keyed by relation id, because a
 traversal typically tests the same edge once but a fan-in node can be reached from many paths.
 `tx` filters topology only; metric predicates, overlays and weights aggregate every sample
-currently stored in the valid-time window, because metric samples have no transaction time.
+currently stored in the valid-time window, independent of the metric revision timeline.
 
 `path` keeps the hop count in its search state instead of collapsing states by node: within
 `max_depth`, the cheapest way to reach a node may need more hops than a more expensive way, and
@@ -592,10 +590,10 @@ terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding 
 4. **Geometry changes and metric refreshes never share a code path.**
 5. **Ids are burned, not recycled.** This includes reserved blocks for entities, relations and
    metric series, even when only some ids in the block reached durable catalog rows.
-6. **SQLite holds metadata only.** If a query needs the graph, it does not touch SQLite.
+6. **SQLite holds metadata, metric revisions and rollups.** Graph traversal uses the engine.
 7. **A WAL truncation happens only under the graph write lock after a durable snapshot of
    exactly the current `commit_seq`.** If a newer commit exists, the WAL is kept.
-8. **Metric ACK means buffered, not durable.** Until a flush publishes a segment, points live
+8. **HTTP metric ACK follows successful flush.** Until a flush publishes a segment, points live
    only in memory. A failed flush retains buffers, and a successful flush publishes only after
    the sidecar/segment/catalog rows are durable.
 9. **A metric segment row is written after its file, never before (except a GC crash residue
@@ -613,9 +611,9 @@ terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding 
 13. **Zero-length intervals are not observable.** A same-`vt_from` correction's superseded
     predecessor (and an explicit empty interval) is skipped by history and DURING;
     AS OF, DURING and history resolve to the last committed version at that instant.
-14. **Transaction time is a topology concept; metrics are valid-time only.** `tx` selects graph
+14. **Graph and metric revisions are independent.** `tx` selects graph
     versions, resolved intervals, endpoint liveness and properties (DURING and DIFF included,
-    with one `tx` for both DIFF snapshots). Metric samples have no commit dimension and are
+    with one `tx` for both DIFF snapshots). Without `metric_tx`, metric samples are
     latest-wins; metric overlays, predicates and weights always aggregate the samples currently
     stored in the requested window, and `/v1/relations/{id}/metrics` has no `tx` parameter.
 15. **Query pages are deterministic and exact.** Nodes/deltas are sorted by id before edges,

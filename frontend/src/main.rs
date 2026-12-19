@@ -3,6 +3,12 @@ use netchronicle_console::{host_is_loopback, router};
 
 #[tokio::main]
 async fn main() {
+    let oidc = netchronicle_console::oidc::initialize()
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("login configuration error: {error}");
+            std::process::exit(1);
+        });
     let state = ConsoleState::from_env();
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
@@ -16,7 +22,7 @@ async fn main() {
         state.api.base_url(),
         auth
     );
-    if !host_is_loopback(&host) {
+    if !oidc && !host_is_loopback(&host) {
         eprintln!(
             "warning: NetChronicle Console is binding to non-loopback host {host:?}. The console has \
              no built-in login: put it behind an authenticated reverse proxy/TLS and keep \

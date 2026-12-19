@@ -690,6 +690,7 @@ pub struct RelationsResponse {
 /// Response of `POST /v1/metrics`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct MetricsResponse {
+    pub metric_tx: Option<u64>,
     /// Samples accepted.
     pub accepted: u64,
     /// Series touched by accepted samples.
@@ -1147,6 +1148,7 @@ pub struct MetricSeries {
 /// Response of `GET /v1/relations/{id}/metrics`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct RelationMetricsResponse {
+    pub metric_tx: Option<u64>,
     /// Dense relation id.
     pub relation_id: u64,
     /// Metric name.

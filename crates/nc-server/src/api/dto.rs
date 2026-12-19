@@ -435,6 +435,8 @@ pub struct DiffParams {
 /// parameter on this endpoint (transaction time applies to topology only).
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 pub struct MetricParams {
+    #[serde(default)]
+    pub metric_tx: Option<u64>,
     /// Metric name.
     pub name: String,
     /// Window start.

@@ -314,16 +314,17 @@ pub async fn post_metrics(
     }
 
     let db = st.db.clone();
-    let accepted = if samples.is_empty() {
-        nc_core::metrics::store::MetricIngestResult::default()
+    let (accepted, metric_tx) = if samples.is_empty() {
+        (nc_core::metrics::store::MetricIngestResult::default(), None)
     } else {
-        tokio::task::spawn_blocking(move || db.ingest_metrics(&samples))
+        tokio::task::spawn_blocking(move || db.ingest_metrics_durable(&samples))
             .await
             .map_err(|e| ApiError::internal(format!("join error: {e}")))??
     };
 
     Ok(Json(json!({
         "accepted": accepted.accepted,
+        "metric_tx": metric_tx,
         "series_touched": accepted.series_touched,
         "series_created": accepted.series_created,
         "skipped_unknown_relations": skipped,

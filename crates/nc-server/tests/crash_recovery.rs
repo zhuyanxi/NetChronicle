@@ -164,6 +164,17 @@ fn server_graceful_shutdown_flushes_metrics_and_recovers() {
     assert_eq!(status, 200, "metrics failed: {body}");
     assert_eq!(body["accepted"], 1);
 
+    server.kill_hard();
+    let mut server = ServerProcess::start(&data_dir, true).expect("restart after metric ACK");
+    let (status, recovered) = http_get(
+        server.addr(),
+        &format!("/v1/relations/{rel_id}/metrics?name=rps&from=0&to=9999"),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{recovered}");
+    assert_eq!(recovered["summary"]["count"], 1);
+    assert_eq!(recovered["summary"]["avg"], 42.0);
+
     let status = server
         .terminate_gracefully(Duration::from_secs(10))
         .expect("graceful shutdown");

@@ -119,7 +119,7 @@ The same token must be set for the backend and the console. Seeding
 
 ### Authentication, security and limits
 
-The console is a loopback-by-default, server-side BFF with **no built-in login**. If it is exposed
+The console supports [optional OIDC login](../docs/operations.md#oidc-and-tenants). Without OIDC, if it is exposed
 beyond loopback, put it behind an authenticated reverse proxy/TLS. `HOST` defaults to `127.0.0.1`;
 the console prints a stderr warning when it binds to a non-loopback host.
 
@@ -503,7 +503,7 @@ frontend/
 
 ## Known limitations
 
-* Single-operator console: **no built-in login or RBAC**. The console is a loopback BFF; bind to
+* Default single-operator mode has no login. The console is a loopback BFF; bind to
   loopback or put it behind an authenticated reverse-proxy/TLS gateway and keep `NC_API_TOKEN` in
   the console process environment only. The backend's optional bearer token and the console's
   CSRF/origin guard are not user authentication. A non-loopback `HOST` prints a startup warning.

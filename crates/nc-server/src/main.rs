@@ -12,6 +12,8 @@
 //! Invalid `NC_*` configuration is rejected with a non-zero exit and a message
 //! naming the offending variable instead of silently falling back.
 
+mod tenancy;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -19,7 +21,7 @@ use clap::{Parser, Subcommand};
 use nc_core::graph::wal::SyncMode;
 use nc_server::config::{ConfigError, ServerConfig};
 use nc_server::state::AppState;
-use nc_server::{api, demo, workers};
+use nc_server::{demo, workers};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -361,29 +363,25 @@ fn run_demo(cfg: ServerConfig, windows: usize, force: bool) -> anyhow::Result<()
 }
 
 async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
-    let state = AppState::open(cfg.clone()).context("opening data directory")?;
-
-    let router = api::router(state.clone());
+    let (router, states) = tenancy::open(&cfg)?;
     let addr: std::net::SocketAddr = cfg.bind.parse().context("parsing --bind")?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .context("binding")?;
     let actual = listener.local_addr().unwrap_or(addr);
 
-    let worker_handle = if cfg.workers {
-        Some(workers::spawn(state.clone()))
+    let worker_handles: Vec<_> = if cfg.workers {
+        states.iter().cloned().map(workers::spawn).collect()
     } else {
-        tracing::warn!(
-            "background workers disabled; manual job runs execute synchronously and metrics stay buffered until a manual flush or graceful shutdown"
-        );
-        None
+        tracing::warn!("background workers disabled; manual job runs execute synchronously");
+        Vec::new()
     };
 
     tracing::info!(
         data_dir = %cfg.data_dir.display(),
         addr = %actual,
         workers = cfg.workers,
-        auth_enabled = cfg.api_token.is_some(),
+        auth_enabled = cfg.api_token.is_some() || std::env::var_os("NC_TENANTS_FILE").is_some(),
         cors_enabled = !cfg.cors_origins.is_empty(),
         request_timeout_ms = cfg.request_timeout_ms,
         rate_limit_rps = cfg.rate_limit_rps,
@@ -396,37 +394,43 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     // per-IP rate limiter (oneshot tests have no ConnectInfo and use "unknown").
     // The shutdown signal first flips `shutting_down` so readiness probes still
     // in flight observe graceful shutdown; the later call below is idempotent.
-    let shutdown_state = state.clone();
+    let shutdown_states = states.clone();
     let serve_result = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
-        shutdown_state.request_shutdown();
+        for state in shutdown_states {
+            state.request_shutdown();
+        }
     })
     .await;
 
     // Stop claiming new jobs and let in-flight runs finish before the final
     // flush/checkpoint, so shutdown never races a running metrics.flush or
     // graph.checkpoint. The scheduler lease is released last.
-    state.request_shutdown();
-    if let Some(handle) = worker_handle {
+    for state in &states {
+        state.request_shutdown();
+    }
+    for handle in worker_handles {
         if let Err(err) = handle.await {
             tracing::warn!(error = %err, "worker runtime join failed");
         }
     }
 
-    if let Err(err) = state.db.flush_metrics() {
-        tracing::warn!(error = %err, "shutdown metric flush failed");
+    for state in states {
+        if let Err(err) = state.db.flush_metrics() {
+            tracing::warn!(error = %err, "shutdown metric flush failed");
+        }
+        if let Err(err) = state.db.checkpoint_graph() {
+            tracing::warn!(error = %err, "shutdown graph checkpoint failed");
+        }
+        if let Err(err) = state.db.sync_wal() {
+            tracing::warn!(error = %err, "shutdown WAL sync failed");
+        }
+        let _ = state.scheduler.release_lease("scheduler", &state.worker_id);
     }
-    if let Err(err) = state.db.checkpoint_graph() {
-        tracing::warn!(error = %err, "shutdown graph checkpoint failed");
-    }
-    if let Err(err) = state.db.sync_wal() {
-        tracing::warn!(error = %err, "shutdown WAL sync failed");
-    }
-    let _ = state.scheduler.release_lease("scheduler", &state.worker_id);
     serve_result.context("serving")?;
     tracing::info!("netchronicle stopped");
     Ok(())

@@ -71,6 +71,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(query::get_relation_metrics),
         )
         .route("/v1/changes", get(query::get_changes))
+        .route("/v1/changes/stream", get(query::stream_changes))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(limit))

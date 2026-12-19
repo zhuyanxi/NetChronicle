@@ -17,6 +17,37 @@ fn setup() -> (tempfile::TempDir, Arc<MetaStore>) {
 }
 
 #[test]
+fn schema_migration_is_atomic_and_rejects_future_versions() {
+    let (dir, store) = setup();
+    let path = dir.path().join("meta.db");
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader
+        .execute_batch("UPDATE schema_meta SET value='1' WHERE key='version'")
+        .unwrap();
+    assert!(store.migrate().is_err());
+    assert_eq!(store.schema_version().unwrap(), 1);
+    reader
+        .execute_batch("DROP TABLE schema_migrations; BEGIN; SELECT * FROM schema_meta")
+        .unwrap();
+    store.migrate().unwrap();
+    store.migrate().unwrap();
+    assert_eq!(store.schema_version().unwrap(), 2);
+    let old: String = reader
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(old, "1");
+    reader
+        .execute_batch("COMMIT; UPDATE schema_meta SET value='999' WHERE key='version'")
+        .unwrap();
+    assert!(MetaStore::open(path).is_err());
+    assert_eq!(store.schema_version().unwrap(), 999);
+}
+
+#[test]
 fn schema_is_created_and_versioned() {
     let (_d, store) = setup();
     assert_eq!(store.schema_version().unwrap(), nc_meta::SCHEMA_VERSION);
@@ -207,18 +238,24 @@ fn completion_requires_a_live_lease_and_current_attempt() {
 
 #[test]
 fn heartbeat_renewal_prevents_reclaiming_a_long_run() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
     let (_d, store) = setup();
-    let sched = Scheduler::new(store.clone());
+    let now = Arc::new(AtomicI64::new(1_000));
+    let clock = now.clone();
+    let sched = Scheduler::with_clock(store, move || clock.load(Ordering::Relaxed));
     sched.ensure_job("x", "flush", 5).unwrap();
     sched.enqueue("x", "manual").unwrap();
 
     let run = sched.claim("worker-a", 100).unwrap().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert_eq!(run.lease_until, Some(1_100));
+    now.store(1_040, Ordering::Relaxed);
     assert!(sched
         .renew_run(run.id, "worker-a", run.attempt, 100)
         .unwrap());
+    assert_eq!(sched.recent_runs(1).unwrap()[0].lease_until, Some(1_140));
     // Past the original deadline, but inside the renewed lease.
-    std::thread::sleep(std::time::Duration::from_millis(80));
+    now.store(1_120, Ordering::Relaxed);
     assert!(
         sched.claim("worker-b", 30_000).unwrap().is_none(),
         "a renewed lease must not be reclaimable"

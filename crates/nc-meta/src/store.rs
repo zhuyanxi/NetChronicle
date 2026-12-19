@@ -68,13 +68,15 @@ impl std::fmt::Debug for MetaStore {
 }
 
 /// Schema version bumped whenever a migration is added.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
-const SCHEMA: &str = r#"
+const CONNECTION_SETTINGS: &str = r#"
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=FULL;
 PRAGMA foreign_keys=ON;
+"#;
 
+const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -192,17 +194,179 @@ impl MetaStore {
     }
 
     fn init(conn: Connection, path: PathBuf) -> NcResult<Self> {
-        conn.execute_batch(SCHEMA).map_err(map_err)?;
-        conn.execute(
-            "INSERT INTO schema_meta(key, value) VALUES('version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![SCHEMA_VERSION.to_string()],
-        )
-        .map_err(map_err)?;
-        Ok(MetaStore {
+        conn.execute_batch(CONNECTION_SETTINGS).map_err(map_err)?;
+        let store = MetaStore {
             conn: Mutex::new(conn),
             path,
-        })
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    pub fn migrate(&self) -> NcResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(map_err)?;
+        let initialized: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_meta')",
+            [],
+            |row| row.get(0),
+        ).map_err(map_err)?;
+        let version = if initialized {
+            let raw: String = tx
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key='version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(map_err)?;
+            raw.parse::<i64>()
+                .ok()
+                .filter(|version| (1..=SCHEMA_VERSION).contains(version))
+                .ok_or_else(|| NcError::Unavailable(format!("unsupported schema version: {raw}")))?
+        } else {
+            0
+        };
+        for target in version + 1..=SCHEMA_VERSION {
+            match target {
+                1 => tx.execute_batch(SCHEMA).map_err(map_err)?,
+                2 => {
+                    tx.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+                        CREATE TABLE IF NOT EXISTS metric_commits (
+                            revision INTEGER PRIMARY KEY AUTOINCREMENT,
+                            segment_id INTEGER NOT NULL REFERENCES segments(id) ON DELETE CASCADE
+                        );
+                        CREATE INDEX IF NOT EXISTS metric_commit_segment ON metric_commits(segment_id);
+                        CREATE TABLE IF NOT EXISTS metric_revisions (
+                            series_id INTEGER NOT NULL, ts INTEGER NOT NULL,
+                            revision INTEGER NOT NULL REFERENCES metric_commits(revision) ON DELETE CASCADE,
+                            value REAL NOT NULL, PRIMARY KEY(series_id,ts,revision)
+                        ) WITHOUT ROWID;
+                        CREATE INDEX IF NOT EXISTS metric_revision_gc ON metric_revisions(revision);
+                        CREATE TABLE IF NOT EXISTS metric_rollups (
+                            series_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+                            start_ts INTEGER NOT NULL, end_ts INTEGER NOT NULL, step INTEGER NOT NULL,
+                            payload TEXT NOT NULL, UNIQUE(series_id, revision, start_ts, end_ts, step)
+                        );
+                        CREATE TRIGGER IF NOT EXISTS invalidate_rollups AFTER DELETE ON metric_commits
+                        BEGIN DELETE FROM metric_rollups WHERE revision >= OLD.revision; END;").map_err(map_err)?;
+                }
+                _ => return Err(NcError::Unavailable(format!("missing migration {target}"))),
+            }
+            if target >= 2 {
+                tx.execute(
+                    "INSERT INTO schema_migrations VALUES (?1, ?2)",
+                    params![target, now_millis()],
+                )
+                .map_err(map_err)?;
+            }
+            tx.execute(
+                "INSERT INTO schema_meta(key, value) VALUES('version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![target.to_string()],
+            )
+            .map_err(map_err)?;
+        }
+        tx.commit().map_err(map_err)
+    }
+
+    pub fn metric_history(
+        &self,
+        series: u64,
+        from: i64,
+        to: i64,
+        revision: u64,
+    ) -> NcResult<Vec<nc_core::metrics::Point>> {
+        let revision = i64::try_from(revision)
+            .map_err(|_| NcError::Invalid("metric_tx out of range".into()))?;
+        let conn = self.conn.lock();
+        Self::history_points(&conn, series, from, to, revision)
+    }
+
+    fn history_points(
+        conn: &Connection,
+        series: u64,
+        from: i64,
+        to: i64,
+        revision: i64,
+    ) -> NcResult<Vec<nc_core::metrics::Point>> {
+        let mut statement = conn
+            .prepare(
+                "SELECT ts, value FROM (
+            SELECT ts, value, row_number() OVER (PARTITION BY ts ORDER BY revision DESC) AS position
+            FROM metric_revisions WHERE series_id=?1 AND ts>=?2 AND ts<?3 AND revision<=?4
+        ) WHERE position=1 ORDER BY ts",
+            )
+            .map_err(map_err)?;
+        let rows = statement
+            .query_map(params![series, from, to, revision], |row| {
+                Ok(nc_core::metrics::Point {
+                    ts: row.get(0)?,
+                    value: row.get(1)?,
+                })
+            })
+            .map_err(map_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_err)
+    }
+
+    pub fn metric_rollup(
+        &self,
+        series: u64,
+        from: i64,
+        to: i64,
+        revision: u64,
+        step: i64,
+    ) -> NcResult<
+        Option<(
+            Vec<nc_core::metrics::store::Bucket>,
+            nc_core::metrics::store::Aggregate,
+        )>,
+    > {
+        use nc_core::metrics::store::{Aggregate, MetricStore};
+        if !matches!(step, 300_000_000 | 3_600_000_000)
+            || from % step != 0
+            || to % step != 0
+            || from >= to
+            || to.abs_diff(from) / step as u64 > 288
+        {
+            return Ok(None);
+        }
+        let revision = i64::try_from(revision)
+            .map_err(|_| NcError::Invalid("metric_tx out of range".into()))?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(map_err)?;
+        let cached: Option<String> = tx.query_row("SELECT payload FROM metric_rollups WHERE series_id=?1 AND revision=?2 AND start_ts=?3 AND end_ts=?4 AND step=?5", params![series, revision, from, to, step], |row| row.get(0)).optional().map_err(map_err)?;
+        if let Some(payload) = cached {
+            return serde_json::from_str(&payload)
+                .map(Some)
+                .map_err(|err| NcError::Unavailable(err.to_string()));
+        }
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM metric_commits WHERE revision=?1)",
+                [revision],
+                |row| row.get(0),
+            )
+            .map_err(map_err)?;
+        if !exists {
+            return Ok(None);
+        }
+        let points = Self::history_points(&tx, series, from, to, revision)?;
+        let Some(summary) = Aggregate::of(&points) else {
+            return Ok(None);
+        };
+        let result = (MetricStore::bucket_points(&points, from, step)?, summary);
+        let payload =
+            serde_json::to_string(&result).map_err(|err| NcError::Unavailable(err.to_string()))?;
+        tx.execute(
+            "INSERT INTO metric_rollups VALUES(?1,?2,?3,?4,?5,?6)",
+            params![series, revision, from, to, step, payload],
+        )
+        .map_err(map_err)?;
+        tx.execute("DELETE FROM metric_rollups WHERE rowid IN (SELECT rowid FROM metric_rollups ORDER BY rowid DESC LIMIT -1 OFFSET 1024)", []).map_err(map_err)?;
+        tx.commit().map_err(map_err)?;
+        Ok(Some(result))
     }
 
     /// Path of the database file.
@@ -313,6 +477,15 @@ impl Catalog for MetaStore {
     }
 
     fn save_segment(&self, row: &SegmentRow) -> NcResult<()> {
+        self.publish_segment(row, &[], &[]).map(|_| ())
+    }
+
+    fn publish_segment(
+        &self,
+        row: &SegmentRow,
+        samples: &[(u64, u32, Vec<nc_core::metrics::Point>)],
+        sources: &[nc_core::metrics::segment::SegmentMeta],
+    ) -> NcResult<Option<u64>> {
         let mut conn = self.conn.lock();
         failpoint("meta.save_segment.before")?;
         let tx = conn.transaction().map_err(map_err)?;
@@ -348,8 +521,33 @@ impl Catalog for MetaStore {
                     .map_err(map_err)?;
             }
         }
+        for source in sources {
+            tx.execute(
+                "UPDATE metric_commits SET segment_id=?1 WHERE segment_id=?2",
+                params![row.id, source.id],
+            )
+            .map_err(map_err)?;
+        }
+        let mut revision = None;
+        if !samples.is_empty() {
+            tx.execute(
+                "INSERT INTO metric_commits(segment_id) VALUES (?1)",
+                params![row.id],
+            )
+            .map_err(map_err)?;
+            let current = tx.last_insert_rowid();
+            let mut insert = tx.prepare("INSERT INTO metric_revisions(series_id,ts,revision,value) VALUES (?1,?2,?3,?4)").map_err(map_err)?;
+            for (series, _, points) in samples {
+                for point in points {
+                    insert
+                        .execute(params![series, point.ts, current, point.value])
+                        .map_err(map_err)?;
+                }
+            }
+            revision = Some(current as u64);
+        }
         tx.commit().map_err(map_err)?;
-        Ok(())
+        Ok(revision)
     }
 
     fn load_segments(&self) -> NcResult<Vec<SegmentRow>> {

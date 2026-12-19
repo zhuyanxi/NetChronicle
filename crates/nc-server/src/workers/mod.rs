@@ -319,8 +319,9 @@ pub(crate) fn run_job_sync(state: &AppState, kind: &str) -> Result<String, Strin
                 .db
                 .mirror_registry(500_000)
                 .map_err(|e| e.to_string())?;
+            let compacted = state.db.compact_metrics().map_err(|err| err.to_string())?;
             Ok(format!(
-                "catalog persisted; mirrored {e} entities and {r} relations"
+                "catalog persisted; mirrored {e} entities and {r} relations; compacted {compacted} segments"
             ))
         }
         "retention_gc" => {
