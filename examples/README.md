@@ -139,8 +139,8 @@ other:
 | entry | prerequisites | what it verifies |
 |---|---|---|
 | `examples/smoke.sh` or `examples/smoke.ps1` | a running engine (a bare server is enough) | 58 strict API assertions: one 4-entity sweep seed, AS OF / DURING / DIFF / TRAVERSE / PATH, stats; **no UI** |
-| `cd frontend && ./scripts/smoke.sh` | backend + console binaries; starts a fresh real stack itself, 214 HTTP checks | every console page, query pagination, validation, error envelopes, assets/theme, write → persistence, jobs, API reference |
-| `cd frontend && ./scripts/e2e.sh` | Node/Playwright + Chrome; starts a fresh real stack | 47 Playwright browser tests (plus screenshot specs) against the seeded console |
+| `cd frontend && ./scripts/smoke.sh` | backend + console binaries; starts a fresh real stack itself, 253 HTTP checks (260 with `NC_API_TOKEN`) | every console page, query pagination, validation, error envelopes, assets/theme, write → persistence, jobs, API reference |
+| `cd frontend && ./scripts/e2e.sh` | Node/Playwright + Chrome; starts a fresh real stack | 49 Playwright tests (48 passed + 1 auth-only skip default; 47/47 auth specs 01–04) against the seeded console |
 | `python3 frontend/scripts/seed-canonical.py --verify` | a running backend on a fresh data dir | seeds the console's canonical **2024** scenario (5 entities, 7 relations, 21 series, 372 points, 10 batches) |
 
 The console does **not** use `examples/sweep.json`: its demo data is the canonical 2024 scenario

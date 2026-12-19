@@ -8,6 +8,15 @@
 >
 > 报告分两部分：**第一部分**提炼三个系统的可迁移经验与失败模式；
 > **第二部分**给出 NetChronicle MVP 的具体设计决策，并逐条标注它对应哪一份经验。
+>
+> **Historical design snapshot (2026-12-15):** this is the design record written before the
+> NC-001–NC-022 remediation. Some “current implementation” statements in Part 2 are deliberately
+> superseded: auth/CORS/request IDs/limits and live/ready health probes now exist (NC-021),
+> single-writer `data.lock` + scheduler leases replaced advisory locking (NC-008), the change feed
+> uses opaque `cursor`/`next_cursor` (legacy `since` accepted), and DURING/DIFF `tx` plus query
+> pagination/uniform errors were added (NC-012–NC-014). For the current contract use
+> [docs/api.md](../api.md), [docs/architecture.md](../architecture.md) and
+> [docs/operations.md](../operations.md); this report remains the rationale record.
 
 ---
 

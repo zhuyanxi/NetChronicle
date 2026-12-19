@@ -33,7 +33,7 @@ use utoipa::OpenApi;
     info(
         title = "NetChronicle API",
         version = env!("CARGO_PKG_VERSION"),
-        description = "Temporal property graph API for infrastructure observability. Request and response bodies are typed component schemas (with required fields, enums and pagination metadata); every non-2xx JSON API response uses the shared ErrorEnvelope (the readiness probe's 503 is a full health payload). The OpenAPI document describes the same 19 JSON operations reported by GET /v1/capabilities; GET /metrics is the Prometheus text exposition outside OpenAPI."
+        description = "Temporal property graph API for infrastructure observability. Request and response bodies are typed component schemas (with required fields, enums and pagination metadata); every non-2xx JSON API response uses the shared ErrorEnvelope (the readiness probe's 503 is a full health payload). Path-level responses list handler statuses; cross-cutting middleware refusals (401/403/408/429 and 503 overloaded) use the same ErrorEnvelope and are described in docs/api.md rather than repeated per path. The document has no bearer securityScheme, so Swagger Try it out cannot attach NC_API_TOKEN. The OpenAPI document describes the same 19 JSON operations reported by GET /v1/capabilities; GET /metrics is the Prometheus text exposition outside OpenAPI."
     )
 )]
 pub(super) struct ApiDoc;

@@ -21,6 +21,16 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+/// Serializes tests that spawn a `netchronicle serve` child process. The helper
+/// selects a free TCP port and then starts the child, which is inherently a
+/// check-then-use window; letting two such tests overlap can make one child
+/// fail to bind (or talk to the wrong server). Hold this guard for the whole
+/// test so only one real-server test runs at a time within this binary.
+pub fn serialize_server_processes() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// In-process HTTP harness backed by the real router and a temporary data dir.
 pub struct AppHarness {
     _tmp: TempDir,

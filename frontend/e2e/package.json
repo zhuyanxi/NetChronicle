@@ -6,8 +6,8 @@
   "type": "module",
   "scripts": {
     "test": "playwright test --config playwright.config.mjs",
-    "test:smoke": "playwright test --config playwright.config.mjs smoke.spec.mjs",
-    "screenshots": "playwright test --config playwright.config.mjs screenshots.spec.mjs"
+    "screenshots": "playwright test --config playwright.config.mjs tests/00-screenshots.spec.mjs",
+    "test:shell": "playwright test --config playwright.config.mjs tests/01-shell.spec.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.66.0"

@@ -195,7 +195,7 @@ async fn overview_shows_degraded_health_warnings_without_failing() {
         &response.body,
         &[
             "degraded",
-            "Startup warnings",
+            "Health warnings",
             "quarantined corrupt segment seg-0000000002.ncm",
             "Metric reconciliation",
             "issues",

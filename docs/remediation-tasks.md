@@ -3,7 +3,7 @@
 - **生成日期**：2026-12-14（2026-12-15 纳入前端应用联动复核）
 - **依据**：2026-12-14 项目状态分析（只读审计 + 实测复现）；2026-12-15 前端应用（`frontend/`）审计
 - **范围**：`crates/nc-core`、`crates/nc-meta`、`crates/nc-server`、`frontend/`、`docs/`（含 `docs/frontend-api-inventory.md`）、`examples/`、`website/` 及工程化基建
-- **状态**：P0（NC-001–NC-005）已完成；P1 的 NC-006–NC-015 已完成；P2 的 NC-016–NC-021 已完成（2026-12-15/16/17/18/19）；剩余 NC-022 待办；前端 app 已落地（2026-12-15，基于提交 `2827049` 复核）；完成时更新任务状态并附提交/PR 链接
+- **状态**：P0（NC-001–NC-005）已完成；P1 的 NC-006–NC-015 已完成；P2 的 NC-016–NC-022 已完成（2026-12-15/16/17/18/19）；修复计划的全部任务已收口，发布候选 v0.2 的 gate 见 [docs/release-checklist.md](release-checklist.md) 与 [CHANGELOG.md](../CHANGELOG.md)；前端 app 已落地（2026-12-15，基于提交 `2827049` 复核）
 - **规模估算**：S（≤0.5 天）、M（1–2 天）、L（3–5 天），单人估算，仅用于排序参考
 
 ## 0. 优先级与执行约定
@@ -25,7 +25,7 @@ console 服务端调用全部 19 个 `/v1` JSON 端点（默认无鉴权/CORS；
 `frontend/e2e/tests/`；测试基线见 [frontend/docs/testing.md](../frontend/docs/testing.md)，后端 API 审计快照见
 [frontend-api-inventory.md](frontend-api-inventory.md)。
 
-当前基线（2026-12-19，NC-008–NC-021 完成后）：
+当前基线（2026-12-19，NC-008–NC-022 完成后）：
 
 - 后端：默认 `cargo test --workspace` **248 passed / 0 ignored**；`--all-features` **321 passed / 0 ignored**（1.88.0 与 1.99.1 均通过）。
 - 前端：103 个 Rust tests（42 unit + 26 routes + 35 pages）、`scripts/smoke.sh` **253** 项 HTTP 检查（配置 `NC_API_TOKEN` 时 260）、
@@ -103,7 +103,7 @@ console 服务端调用全部 19 个 `/v1` JSON 端点（默认无鉴权/CORS；
 | 19 | NC-019 | P2 | 工程化基建：Git、LICENSE、CI、MSRV、rustdoc、`.gitignore` | — | S/M | 已完成 | 已完成适配（CI/工具链） |
 | 20 | NC-020 | P2 | 网站定位与示例修复（website、smoke.ps1） | NC-012, NC-014, NC-018 | S/M | 已完成 | 已完成适配（网站/文档/示例） |
 | 21 | NC-021 | P2 | 安全与运维补强：鉴权、CORS、超时/限流、健康检查、可观测性 | NC-008, NC-014, NC-019 | M | 已完成 | 已完成适配 |
-| 22 | NC-022 | P2 | 文档一致性收尾与发布说明 | NC-012, NC-014, NC-017, NC-018, NC-019, NC-020, NC-021 | S | 待办 | 需改（文档/截图/发布） |
+| 22 | NC-022 | P2 | 文档一致性收尾与发布说明 | NC-012, NC-014, NC-017, NC-018, NC-019, NC-020, NC-021 | S | 已完成 | 已完成适配（文档/截图/发布） |
 
 > 说明：状态分析中的 4 个 P0 问题落实为 NC-002–NC-005；NC-001 是验证这些修复所必需的测试基座，列为 P0 前置任务。
 
@@ -229,15 +229,14 @@ flowchart TD
 - **指标加固链**：NC-001 → NC-006 → NC-007 → NC-008。
 - **查询契约链**：NC-001 → NC-009 / NC-010 / NC-012 → NC-013 / NC-014 → NC-018 → NC-020 / NC-022。
 - **性能链**：NC-015 → NC-016。
-- **可并行**：NC-019（CI/双工具链/前端门禁/文档计数，已完成）、NC-017（CLI 配置）曾可与相邻波次并行；后续仅剩 NC-021→NC-022 收口。
+- **可并行**：NC-019（CI/双工具链/前端门禁/文档计数，已完成）、NC-017（CLI 配置）曾可与相邻波次并行；NC-021→NC-022 收口均已完成。
 
 **前端联动批次（与后端任务同批交付，不单独排到末尾）**：
 
-- **已完成适配/回归，复核即可**：NC-004、NC-006、NC-007、NC-008、NC-009、NC-010、NC-011、NC-012、NC-013、NC-014、NC-015、NC-016、NC-017、NC-018、NC-019、NC-020、NC-021。
+- **已完成适配/回归，复核即可**：NC-004、NC-006、NC-007、NC-008、NC-009、NC-010、NC-011、NC-012、NC-013、NC-014、NC-015、NC-016、NC-017、NC-018、NC-019、NC-020、NC-021、NC-022。
 - **仅回归（待后续任务复核时执行）**：NC-002、NC-003、NC-005；NC-001 的前端测试基座已由 NC-019 接入 CI。
-- **需改前端**：无（NC-021 已完成）。
-- **轻量联动**：NC-022（文档/截图/发布收口）。
-- **同步节奏**：NC-009–NC-021 已完成（NC-016 为回归）；NC-022 做最后的文档一致性、截图审核与发布说明收口。
+- **需改前端**：无（NC-021 已完成，NC-022 完成文档/截图/发布收口）。
+- **同步节奏**：NC-009–NC-022 已完成；发布候选的 gate/证据见 [release-checklist.md](release-checklist.md)，发布说明见 [CHANGELOG.md](../CHANGELOG.md)。
 
 ## 3. P0 — 发布阻断（NC-001–NC-005）
 
@@ -919,7 +918,7 @@ flowchart TD
 **实施记录（2026-12-19）**：
 
 - **CI**：新增 `.github/workflows/ci.yml` — `backend` matrix（Rust 1.88.0 MSRV / 1.99.1 current：默认+all-features 测试 `--locked`；current 另 fmt、`clippy --workspace --all-targets --all-features --locked -- -D warnings`、`RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked`）、`frontend`（1.99.1/Node24/Python3.12：fmt、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked`、locked release backend、bundle、`smoke.sh` 214）、`benchmark-smoke`（116）、`links`（`scripts/check-links.py`）、`summary`；`permissions: contents: read`、concurrency、timeouts。`.github/workflows/e2e.yml`：每周日 04:00 UTC + workflow_dispatch，Node24 + Chrome guard + `npm ci` + locked metadata + release backend + bundle + 47 Playwright，失败上传 test-results/stack logs；**e2e 非逐 PR 门禁**（PR 由 Rust 测试+214 smoke 覆盖）。两 workflow 通过 actionlint 1.7.12 + shellcheck 0.10.0 静态校验；GitHub runner 未实跑。
-- **MSRV/元数据**：Rust1.82.0 无法解析当前 lock（`block-buffer 0.12.1` edition2024；icu 2.4/sha2 0.11/zopfli 等到 1.88）。`Cargo.toml` `rust-version` 上调 **1.88**，补 `authors=["NetChronicle contributors"]`，repository 修正为 `https://github.com/zhuyanxi/NetChronicle`（crates/frontend 补齐继承）；`cargo +1.88.0 test --workspace --locked` 203 / `--all-features --locked` 276 通过，1.99.1 也通过；不设根 `rust-toolchain.toml`。审计发现 LICENSE 文本实为 MIT 而 manifests/README 声明 Apache-2.0：统一为 Apache-2.0 全文（Copyright 2026 zhuyanxi），加 NOTICE；如 owner 另有授权意图需复核。
+- **MSRV/元数据**：Rust1.82.0 无法解析当前 lock（`block-buffer 0.12.1` edition2024；icu 2.4/sha2 0.11/zopfli 等到 1.88）。`Cargo.toml` `rust-version` 上调 **1.88**，补 `authors=["NetChronicle contributors"]`，repository 修正为 `https://github.com/zhuyanxi/NetChronicle`（crates/frontend 补齐继承）；`cargo +1.88.0 test --workspace --locked` 203 / `--all-features --locked` 276 通过，1.99.1 也通过；不设根 `rust-toolchain.toml`。审计发现 LICENSE 文本实为 MIT 而 manifests/README 声明 Apache-2.0：统一为 Apache-2.0 全文（Copyright 2026 zhuyanxi），加 NOTICE；**owner 已于 2026-12-19 确认采用 Apache-2.0**。
 - **rustdoc/clippy**：修复 4 个 rustdoc warning（GraphStore/MetricStore 链接、`Self::claim`、`VersionBody::is_anchor`），`-D warnings` doc 通过。前端 clippy 27 lib + 4 test lint 清零（collapsible_if、needless_borrow、redundant_closure、large_enum_variant→Box、类型别名、too_many_arguments→参数结构体、sort_by_key 等，无 allow、无删测试），`cargo test --locked` 80 通过。
 - **fixture/门禁**：新增 `frontend/docs/fixture-refresh.md`（何时刷新/canonical 捕获/映射/必跑命令/diff 审阅/CI 与缺口）；`CONTRIBUTING.md`、PR 模板（测试证据+契约/fixture 勾选）、bug/feature issue forms；`scripts/check-links.py`（Markdown/HTML/website JS 路径与 id 检查，当前 169 targets OK）；README/zh 计数 203/276、80/214/47 与工具链、CI 说明；docs/testing §7 改为实际 CI 矩阵。复核 `.gitignore`：`frontend/Cargo.lock`、`frontend/e2e/package-lock.json`、`frontend/tools/bundle/Cargo.lock` 均被跟踪，`target/`、`frontend/e2e/node_modules`、`test-results` 与本地 data/log 已忽略。
 - **验证**：默认 203 / all-features 276（1.88.0、1.99.1）、前端 80、smoke 214、e2e 47（25.4 s）、bench smoke 116/116；`RUSTDOCFLAGS=-D warnings cargo doc` 通过；fmt/clippy 通过。
@@ -1000,10 +999,10 @@ flowchart TD
 
 ### NC-022 — 文档一致性收尾与发布说明 `P2`
 
-- **规模**：S ｜ **状态**：待办
+- **规模**：S ｜ **状态**：已完成（2026-12-19）
 - **依赖**：NC-012, NC-014, NC-017, NC-018, NC-019, NC-020, NC-021
 - **主要文件**：`README.md`、`README.zh-CN.md`、`docs/api.md`、`docs/architecture.md`、`docs/performance.md`、发布说明（新增）、`frontend/README.md`、`frontend/docs/testing.md`、`frontend/src/app/_console/api.rs`、`frontend/docs/screenshots/`、`docs/frontend-api-inventory.md`
-- **前端联动（2026-12-15 复核）**：**需改（文档/截图/发布）**（应在 NC-008–NC-014 的前端切片落地后收口）。需把前端应用纳入收口：① 根 README/zh 与发布说明加入 console 入口、测试命令/计数、支持边界（ACK、单写者、指标无事务时间、鉴权/CORS 模式、分页/游标兼容）；② 更新 `frontend/README.md`、`frontend/docs/testing.md`、`/api` 页（endpoint 表、known caveats、错误格式、认证/CORS、OpenAPI、anchors/full_snapshots），移除旧计数（NC-009/010/011 的告警/workaround、NC-012 的 tx 缺口、NC-013/014 的旧截断/双错误格式缺口已随各任务移除；NC-015 性能基线、NC-017 CLI/config、NC-018 anchors/OpenAPI/capabilities 已落地；保留 topology tx/metric time、query pagination、unified errors 契约说明）；③ 重新生成受 UI/数据展示变化影响的 `frontend/docs/screenshots/` 并人工审阅；④ `docs/frontend-api-inventory.md` 标注为 2026-12-15 审计快照或更新其过时契约/缺陷状态，避免与 `docs/api.md` 冲突；⑤ 链接检查覆盖 `frontend/`；发布 gate 记录后端与 `frontend/scripts/test.sh`、`smoke.sh`（以及 e2e 环境/结果）。
+- **前端联动（已完成适配，2026-12-19；原结论：需改文档/截图/发布）**。根 README/zh 增设 Release status（v0.2 RC/internal preview，非生产就绪）、CHANGELOG/release-checklist/operations 链接与 NC-021 支持边界；`frontend/README.md`、`frontend/docs/testing.md`、`fixture-refresh`、`/api` 页与 14 张默认模式截图同步到 103 Rust tests / 253(260) smoke / 49 e2e（48+1skip；auth 47）；修正 `/api` 的 CORS/OPTIONS（auth-only 时匿名 OPTIONS 401）、`/v1/health/ready` 503 非 ErrorEnvelope 例外、精准 Retry-After 说明、17 个 console 消费端点 + 2 探针、Swagger 无 bearer scheme 限制、Health warnings 标签；`docs/frontend-api-inventory.md` 顶部/§0/§3.1/§4.2/§7.1 明确标注 2026-12-15 历史审计快照；e2e npm 脚本路径修正。发布 gate 记录后端与 frontend test/smoke/e2e。
 
 **问题**：分析中发现 README/docs 存在多处过度声明或与实现失配（双时态、84 tests、配置表、错误信封、PATH window、history 默认值、metrics 窗口、网站/示例未提及等）；引入前端后，根 README 与 `frontend/README.md`/`frontend/docs/testing.md` 的测试计数、已知缺陷/caveat、截图与审计快照（`docs/frontend-api-inventory.md`）也会随 NC-009–NC-021 过期；各修复合并后需统一收口。
 
@@ -1021,6 +1020,16 @@ flowchart TD
 - README/README.zh/docs 与实现无已知冲突；所有示例可运行；链接检查通过。
 - 发布说明明确支持边界与升级/恢复注意事项；发布 gate 有记录。
 - 前端 README/docs/`/api`/截图与当前 UI/API 一致，已修复缺陷不再以 known issue 出现；前端测试/smoke（及约定的 e2e）结果记录在发布 gate 中。
+
+**实施记录（2026-12-19）**：
+
+- **全量审计**：对 README/zh、api/architecture/operations/performance/testing/remediation、research、CONTRIBUTING/CI、website/examples、frontend README/testing/fixture-refresh、inventory 与 `/api` 页做代码对照审计（两路只读审计 + lead 复核），逐项修复；含测试计数（248/321、103、253/260、49/48+1/47）、配置表/超时语义、鉴权/CORS/健康契约、存储布局与 schema 版本说明。
+- **契约/代码修正**：`/v1/relations/{rel_id}/metrics` 路由模板改为 `{id}`，使 `netchronicle_query_duration_seconds{route="/v1/relations/{id}/metrics"}` 正确计数（Prometheus 测试新增断言）；capabilities note 明确“除本端点自身外的全部 JSON 操作”，fixture/docs 同步；修复 e2e `package.json` 中不存在的 `smoke.spec.mjs`/`screenshots.spec.mjs` 脚本路径。另将 5 个真实子进程 `crash_recovery` 测试通过 `serialize_server_processes()` 串行化，消除既有 `free-port` check-then-use 竞态（3 次连续 target 运行及后续 1.99.1/1.88.0 all-features 全量通过）。
+- **文档修正（审计 P0/P1）**：OpenAPI 不再宣称 path 列出 401/403/408/429（明确这些 middleware 拒绝为跨切面、共享 ErrorEnvelope；Swagger 无 bearer securityScheme 的限制写明）；`/v1/health/ready` 的 503 是唯一非 ErrorEnvelope 的 JSON API 响应，且 readiness 只实时检测 snapshot/WAL 与“segment 文件存在”，segment 内容损坏在访问时 503/500 或下次启动对账（修正 docs/api）；30 s 默认超时不再写成“行为不变”；`internal`/`unavailable` 错误映射、`engine/data.lock` 布局、`meta.db` schema version 仅信息性、`NC_CORS_ORIGINS` 无凭据、health 超时仍生效、OPTIONS 在 auth 下的 401/405、CORS preflight 204/403 等按实现写清；研究文档加历史设计快照 banner；inventory 加显著历史快照 banner 并逐节标注旧 defects/17 endpoints/无鉴权/无 data.lock 均为历史。
+- **发布文档（新增）**：[CHANGELOG.md](../CHANGELOG.md)（v0.2 release candidate：highlights、兼容/升级、新增 env、API 变化、已知限制/Backlog、验证、文档地图）；[docs/release-checklist.md](release-checklist.md)（P0/P1/P2 gate、后端/前端/性能/文档证据、截图 15 tracked/14 changed、CI 未实跑 caveat、release blocker 与 sign-off）；README/zh 顶部 Release status。`docs/operations.md` 升级步骤链到 CHANGELOG。
+- **前端证据**：`/api` CORS 文案按 auth 模式分支（auth-only OPTIONS 401 不再写成 405；CORS enabled 不再在无 token 时要求 browser token）；错误面板/错误说明加入 `health/ready` 503 例外与精准 Retry-After；`Startup warnings` → `Health warnings`；README 写明 17 个 console 消费端点+2 个探针、15 张截图/14 changed、`NC_BACKEND_BIN`、`/api` 绝对 backend 链接与 Swagger 无 token 的运营限制。默认与 auth-only/CORS-noauth 页面测试均通过（测试数仍 103）；默认 e2e 重跑 48 passed + 1 auth-only skipped（49，约 25.7 s）并重生成 14 张截图审阅；auth 模式 47/47 未受文案修改影响（重跑确认见 gate）。default/auth smoke（253/260）复跑通过。
+- **验证**：`python3 scripts/check-links.py` 通过（最终 250 个相对目标）；`git diff --check` 通过；demo 输出与 README/zh 字节一致（33 versions/13 anchors/17 delta/3 absent/15 series/1 segment/300 points）；后端默认 248 / all-features 321（1.88.0 与 1.99.1）与 fmt/clippy/rustdoc `-D warnings` 通过；前端 fmt/clippy/103 tests、253/260 smoke、49（48+1skip）/47 auth e2e 通过；benchmark smoke 116/116。发布 gate 详见 [docs/release-checklist.md](release-checklist.md)；GitHub Actions hosted run 未在本环境观测，tag/版本号 bump 仍待 maintainer。
+- **发布定位**：v0.2 release candidate / internal preview（workspace `0.1.0` 保持到 tag）；非生产就绪；Backlog 与安全/规模边界写进 CHANGELOG 与 release checklist。
 
 ---
 
@@ -1041,7 +1050,7 @@ flowchart TD
 
 - **Gate P0**：NC-001–NC-005 完成，P0 回归用例全绿，单机崩溃/并发/重启恢复测试通过，文档明确 ACK 与恢复语义 → 可考虑内部试点。
 - **Gate P1**：NC-006–NC-015 完成，指标持久性/对账、单写者/worker、查询正确性、API 契约与性能基线就绪（NC-015：smoke 116/116、full 10k 实体/100k 关系基线与 NC-016 阈值、console 规模页验收）；NC-008–NC-014 的前端契约/页面切片同步，NC-009/010/011 的旧 workaround、NC-012 的 tx 缺口、NC-013/014 的旧截断/双错误格式缺口已全部清除（topology tx / metric valid-time、query pagination/order/existence、unified JSON errors 边界已明确），`frontend/scripts/test.sh` + `smoke.sh` 通过 → 可进入小规模试点。
-- **Gate P2**：NC-016–NC-022 完成，性能优化、工程化（含前端 CI/双工具链）、安全运维、文档与示例收口；NC-016 已完成（索引/decoded cache/按页 overlay，full 3-run 对照与 console 复验见 `docs/performance.md`、`docs/performance-nc016.json`），NC-017/018 已完成（CLI/config、anchors/OpenAPI/capabilities + 前端切片），**NC-019 已完成**（ci.yml 两条后端工具链 + 前端 fmt/clippy/test/smoke + benchmark-smoke + links；e2e 每周/手动；LICENSE 统一 Apache-2.0；rustdoc/clippy 零警告；MSRV 1.88 实证），**NC-020 已完成**（website 静态定位+console 入口/guide，examples smoke.ps1/smoke.sh 58 断言且 rps>=130 跨边，README/zh 与链接同步），**NC-021 已完成**（可选 bearer/CORS/限流/超时、live/ready 存储探测、访问日志/`x-request-id`/Prometheus、console token/错误/健康/CSRF 联动与 `docs/operations.md`；248/321 后端、103 前端、253/260 smoke、48+1skip/47 e2e）；剩余 **NC-022**（文档一致性/截图/发布说明）；截图/测试计数/发布说明包含前端，发布 gate 记录 `frontend/scripts/test.sh`+`smoke.sh`（+ 定时/手动 e2e）→ 可评估 v0.2 发布。
+- **Gate P2**：NC-016–NC-022 完成，性能优化、工程化（含前端 CI/双工具链）、安全运维、文档与示例收口；NC-016 已完成（索引/decoded cache/按页 overlay，full 3-run 对照与 console 复验见 `docs/performance.md`、`docs/performance-nc016.json`），NC-017/018 已完成（CLI/config、anchors/OpenAPI/capabilities + 前端切片），**NC-019 已完成**（ci.yml 两条后端工具链 + 前端 fmt/clippy/test/smoke + benchmark-smoke + links；e2e 每周/手动；LICENSE 统一 Apache-2.0；rustdoc/clippy 零警告；MSRV 1.88 实证），**NC-020 已完成**（website 静态定位+console 入口/guide，examples smoke.ps1/smoke.sh 58 断言且 rps>=130 跨边，README/zh 与链接同步），**NC-021 已完成**（可选 bearer/CORS/限流/超时、live/ready 存储探测、访问日志/`x-request-id`/Prometheus、console token/错误/健康/CSRF 联动与 `docs/operations.md`；248/321 后端、103 前端、253/260 smoke、48+1skip/47 e2e），**NC-022 已完成**（文档一致性审计与修正、历史快照标注、CHANGELOG v0.2 release candidate、[release-checklist](release-checklist.md) gate 记录；248/321、103、253/260、49 e2e（48+1skip；auth 47）、benchmark smoke 116/116、链接检查通过）。**Gate P2 通过**：发布候选 v0.2（internal preview / 非生产就绪）可进入 tag 评审；剩余仅 maintainer 的 hosted GitHub Actions `CI summary`/定时 e2e 确认与 tag/版本号决策。
 
 ## 7. 验证命令（建议纳入本地与 CI）
 

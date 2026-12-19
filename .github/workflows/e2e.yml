@@ -4,7 +4,8 @@ name: E2E (scheduled / manual)
 #
 # Policy: Playwright is NOT a required pull-request gate. PRs get the Rust test
 # suites plus the frontend HTTP smoke suite in ci.yml; E2E runs weekly and on
-# demand so the 47-test real-browser flow (writes, charts, dialogs, mobile nav,
+# demand so the 49-test real-browser flow (default 48 passed + one auth-only
+# skip; 47 auth specs with NC_API_TOKEN; writes, charts, dialogs, mobile nav,
 # screenshots) is still exercised before a release.
 #
 # Run it locally with:

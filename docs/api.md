@@ -10,11 +10,12 @@ at `/api-doc/openapi.json`. It is an OpenAPI 3.1.0 document describing all **19*
 reported by `GET /v1/capabilities`, with typed component schemas for the core requests, responses
 and the shared `ErrorEnvelope` (required fields, enums, pagination metadata and error statuses).
 
-**Authentication, CORS, rate limits and timeouts are opt-in or backward-compatible defaults**:
-with no `NC_API_TOKEN`/`NC_CORS_ORIGINS`, the API behaves as before. When `NC_API_TOKEN` is set,
-all `/v1/*` endpoints **except** `GET /v1/health`, `GET /v1/health/live` and
-`GET /v1/health/ready` require `Authorization: Bearer <token>`; `GET /metrics` requires the same
-token. Every response (including errors) carries `x-request-id`, echoed in structured access logs.
+**Auth, CORS, rate limiting and concurrency are opt-in; the 30 s request deadline is on by
+default.** With no `NC_API_TOKEN`/`NC_CORS_ORIGINS`, the API behaves as before for normal
+requests; a request taking longer than `NC_REQUEST_TIMEOUT_MS` (default 30000 ms) is new and
+returns 408 — set it to `0` to disable. When `NC_API_TOKEN` is set, all `/v1/*` endpoints
+**except** `GET /v1/health`, `GET /v1/health/live` and `GET /v1/health/ready` require
+`Authorization: Bearer <token>`; `GET /metrics` requires the same token. Every response (including errors) carries `x-request-id`, echoed in structured access logs.
 The [security, limits and operations guide](operations.md) documents the deployment posture,
 probes, Prometheus metrics and backup/restore runbook.
 
@@ -101,15 +102,16 @@ rejections are wrapped by the API, not returned as plain text):
 | `payload_too_large` | 413 | request body exceeds the configured `max_body_bytes` limit |
 | `unsupported_media_type` | 415 | JSON write endpoint called without `Content-Type: application/json` |
 | `rate_limited` | 429 | per-peer rate bucket exhausted; inspect `Retry-After` / `X-RateLimit-*` |
-| `internal` | 500 | engine bug; the message carries the detail |
-| `unavailable` | 503 | storage refused: corrupt segment, snapshot failure, IO |
+| `internal` | 500 | engine bug or codec/format error; the message carries the detail (for example a corrupt segment header) |
+| `unavailable` | 503 | storage refused: corrupt segment body/checksum, snapshot/WAL failure, IO |
 | `overloaded` | 503 | `NC_MAX_IN_FLIGHT` concurrency gate is saturated; retry after `Retry-After: 1` |
 
 A storage failure never degrades into an empty 200. During an incident an empty topology answer
-is more dangerous than an error. The only non-2xx response that is **not** an `ErrorEnvelope` is
-`GET /v1/health/ready` → 503: it returns the full health payload with `status:"not_ready"` so
-probes can read the failed checks. All middleware refusals (auth, CORS, rate, overload, timeout)
-use the envelope above and carry `x-request-id`.
+is more dangerous than an error. The only non-2xx **JSON API** response that is **not** an
+`ErrorEnvelope` is `GET /v1/health/ready` → 503: it returns the full health payload with
+`status:"not_ready"` so probes can read the failed checks. (Swagger UI redirects, its static
+assets and unknown non-/v1 paths are outside the JSON contract.) All middleware refusals (auth,
+CORS, rate, overload, timeout) use the envelope above and carry `x-request-id`.
 
 **Validation rules**
 
@@ -159,13 +161,19 @@ documented long spellings (`outgoing`, `incoming`, `either`, `mean`, `gt`/`gte`/
 Every non-2xx response on every operation references the single `ErrorEnvelope` schema —
 `{"error": {"code": "...", "message": "..."}}` with `error`, `code` and `message` required — with
 one deliberate exception: `GET /v1/health/ready`'s 503 references `HealthResponse` and returns the
-full health payload with `status:"not_ready"`. Paths document the statuses they can return: 400
-invalid input, 401/403 auth/CORS refusals, 404 where a resource can be missing, 405 method not
-allowed, 408 request timeout, 413/415/422 on JSON write bodies, 429 rate limited, 500 internal and
-503 storage unavailable / overloaded / not ready. New paths `/v1/health/live` and
-`/v1/health/ready` are included in the 19 operations. `/v1/relations/{id}/metrics` uses the same
-`{id}` path parameter name as this reference; `id` is the dense relation id. Swagger UI at
-`/swagger/` is served from this same document with **Try it out** enabled.
+full health payload with `status:"not_ready"`. Path-level responses document the handler-level
+statuses: 400 invalid input, 404 where a resource can be missing, 405 method not allowed,
+413/415/422 on JSON write bodies, 500 internal and 503 storage unavailable (plus 503 not-ready on
+the readiness path). **Cross-cutting middleware refusals — 401 `unauthorized`/`invalid_token`,
+403 `cors_origin_denied`, 408 `request_timeout`, 429 `rate_limited` and 503 `overloaded` — are not
+repeated on every path**; they use the same `ErrorEnvelope` and are described in
+[Authentication, CORS and request limits](#authentication-cors-and-request-limits). The document
+also has no OAuth/bearer `securityScheme`, so Swagger UI cannot attach an `NC_API_TOKEN` header —
+use curl or your HTTP client with `Authorization: Bearer` when auth is enabled. New paths
+`/v1/health/live` and `/v1/health/ready` are included in the 19 operations.
+`/v1/relations/{id}/metrics` (and its Prometheus route label) uses the same `{id}` path parameter
+name as this reference; `id` is the dense relation id. Swagger UI at `/swagger/` is served from
+this same document with **Try it out** enabled when the API is unauthenticated.
 
 ---
 
@@ -888,7 +896,10 @@ liveness.
 Imported/repaired segments are counted but do not by themselves make the response unhealthy (they
 were recovered cleanly). Startup `metrics_reconciliation` is a snapshot of that pass; `storage`,
 `metadata_ok` and the metric segment presence check are re-evaluated on every `/health` and
-`/ready` call, so later file damage (or a missing segment) is detected without a restart.
+`/ready` call. **Snapshot/WAL damage and a missing segment file are therefore detected without a
+restart; segment-file contents are only presence-checked here** — a corrupt segment body surfaces
+as a 503/500 on access (or at the next startup reconciliation), not as a readiness failure on a
+running server.
 
 ### `GET /v1/health/live`
 
@@ -996,7 +1007,7 @@ resources, time unit and interval semantics. Also the socket smoke test
     "edges are addressed by (src, dst, type) and never by a client id",
     "deleting a vertex closes its incident edges in the same commit",
     "metric samples for unknown relations are counted, not silently dropped",
-    "write_endpoints, read_endpoints and job_endpoints enumerate all JSON API operations; docs_endpoints lists the OpenAPI and Swagger resources",
+    "write_endpoints, read_endpoints and job_endpoints enumerate all JSON API operations except this endpoint itself; docs_endpoints lists docs resources including GET /v1/capabilities",
     "GET /v1/health is always 200 with status ok or degraded; GET /v1/health/live is the liveness probe; GET /v1/health/ready returns 200 with status ready or 503 with status not_ready plus the same full health payload",
     "GET /metrics is a Prometheus text exposition outside /v1 and is not a JSON API operation; it is protected by the bearer token when NC_API_TOKEN is set",
     "when NC_API_TOKEN is set, every /v1/ route except the three health probes requires Authorization: Bearer; GET /metrics requires it too; Swagger UI and /api-doc/openapi.json stay public",

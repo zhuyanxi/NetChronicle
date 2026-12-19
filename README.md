@@ -28,6 +28,24 @@ samples currently stored in the requested valid-time window.
 
 ---
 
+## Release status
+
+**v0.2 release candidate / internal preview — not production-ready.** The workspace version stays
+`0.1.0` until the release tag. The remediation plan NC-001–NC-022 is complete for this candidate:
+P0/P1 correctness and durability work, the P2 performance/CI/security/operations items, and the
+frontend/website/docs closure. Read [CHANGELOG.md](CHANGELOG.md) for behaviour changes, upgrade notes
+and known limitations, [docs/release-checklist.md](docs/release-checklist.md) for the recorded
+release gate and evidence, [docs/operations.md](docs/operations.md) for deployment/backup/security,
+and [docs/remediation-tasks.md](docs/remediation-tasks.md) for the completed task record and
+Backlog.
+
+Default posture is still a loopback, single-writer preview: bearer auth and CORS are opt-in
+(`NC_API_TOKEN`/`NC_CORS_ORIGINS`), the console has no login and must sit behind an authenticated
+reverse proxy/TLS if exposed, metric ACK is buffered until flush, and there is no compaction or
+HA. Do not treat this candidate as production-ready.
+
+---
+
 ## Why this is not "a graph DB plus a TSDB"
 
 | | generic graph DB | TSDB | NetChronicle |
@@ -224,9 +242,11 @@ deltas) sorted by id and then edges sorted by id; TRAVERSE follows BFS order and
 valid-time order. `cursor`/`next_cursor`, `offset`, `limit`, `total`, `count` and `has_more` walk the
 complete result without duplicates or dangling edges; `truncated` is true only when another row
 actually exists. TRAVERSE starts and PATH endpoints must exist at the requested `at`/`tx` or the
-request is `404 not_found`. Every API failure — including malformed JSON, missing/invalid query or
-path parameters, wrong content type, oversized bodies and wrong methods — returns the JSON envelope
-`{error:{code,message}}` with a matching 4xx/5xx status.
+request is `404 not_found`. Every non-2xx JSON API response — including malformed JSON,
+missing/invalid query or path parameters, wrong content type, oversized bodies and wrong methods —
+returns the JSON envelope `{error:{code,message}}` with a matching 4xx/5xx status. The one exception
+is `GET /v1/health/ready` → 503, which returns the full health payload with `status:"not_ready"`;
+Swagger UI redirects/assets are outside the JSON contract.
 
 ---
 
@@ -257,6 +277,7 @@ Series    (owner, metric name) ──► append-only points, sealed into immutab
 nc-data/
   data.lock                  exclusive single-writer lock (PID + role; reclaimed after crash)
   engine/
+    data.lock             engine-level single-writer lock (role=engine; defence in depth)
     graph/
       snapshot.ncs          atomically replaced graph snapshot (crc32 protected)
       graph.wal             append-only commit log since the snapshot
@@ -425,7 +446,7 @@ cd frontend
 ```
 
 The demo shortcuts are tuned to the deterministic 2024 canonical scenario used by the console and
-documented in [docs/frontend-api-inventory.md](docs/frontend-api-inventory.md). Run the engine with
+documented in the historical [frontend API inventory](docs/frontend-api-inventory.md) (§5; the current contract is [docs/api.md](docs/api.md)). Run the engine with
 `NC_RETENTION_DAYS=0` when serving that fixed-date data with workers enabled, otherwise
 `retention.gc` removes the old metric segments. The older `netchronicle demo` command (2023 data)
 still runs, and the console can browse it too, but only the canonical topology triggers the
@@ -476,14 +497,15 @@ canonical seed is `frontend/scripts/seed-canonical.py --verify`; see
 The root backend workspace (edition 2021, **MSRV 1.88**) and the separate frontend workspace
 (Rust **1.99.1**, edition 2024, Node 24 for Playwright) are both covered by GitHub Actions:
 
-* [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every push/PR: backend tests on
-  Rust **1.88.0** and **1.99.1** (default + `--all-features`, `--locked`), fmt/clippy
-  (`-D warnings`) and rustdoc (`-D warnings`), frontend fmt/clippy/tests + asset bundle + the
-  253-check smoke stack, the 116-check benchmark smoke profile, and the repo link checker.
-  Required gates roll up into the `CI summary` job.
-* [.github/workflows/e2e.yml](.github/workflows/e2e.yml) runs the 47-test Playwright suite weekly
-  (Sunday 04:00 UTC) and on demand; Playwright is not a per-PR gate because it needs Node 24 and
-  system Chrome. Run it locally with `cd frontend && ./scripts/e2e.sh`.
+* [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on pushes to `main`, pull requests and
+  `workflow_dispatch`: backend tests on Rust **1.88.0** and **1.99.1** (default + `--all-features`,
+  `--locked`); on **1.99.1** also fmt, clippy (`-D warnings`) and rustdoc (`-D warnings`); frontend
+  fmt/clippy/tests + asset bundle + the 253-check smoke stack; the 116-check benchmark smoke
+  profile; and the repo link checker. Required gates roll up into the `CI summary` job.
+* [.github/workflows/e2e.yml](.github/workflows/e2e.yml) runs the 49-test Playwright suite weekly
+  (Sunday 04:00 UTC) and on demand — default 48 passed + one auth-only skip; auth mode 01–04
+  47/47. Playwright is not a per-PR gate because it needs Node 24 and system Chrome. Run it
+  locally with `cd frontend && ./scripts/e2e.sh`.
 * [CONTRIBUTING.md](CONTRIBUTING.md) documents the dual-toolchain policy, local commands, PR
   template, commit conventions and the fixture gate; see
   [frontend/docs/fixture-refresh.md](frontend/docs/fixture-refresh.md) for the fixture refresh
@@ -511,9 +533,14 @@ This is an MVP that is honest about its edges:
   in docs/performance.md.
 * No compaction yet; retention operates at segment granularity.
 * p99 is exact and therefore decoded from raw points; no sketches.
-* **Authentication is optional and off by default** (`NC_API_TOKEN`); CORS is opt-in (`NC_CORS_ORIGINS`), and rate/concurrency limits default off. Bind to loopback or put the API/console behind an authenticated gateway; the console has no login and must not be exposed directly. See [docs/operations.md](docs/operations.md).
-* Single writer is enforced with `data.lock`; a second server on the same data directory fails.
-  Multi-writer / distributed execution is not supported.
+* **Authentication is optional and off by default** (`NC_API_TOKEN`); CORS is opt-in (`NC_CORS_ORIGINS`), and rate/concurrency limits default off (a 30 s request deadline is on by default). Bind to loopback or put the API/console behind an authenticated gateway; the console has no login and must not be exposed directly. See [docs/operations.md](docs/operations.md).
+* Security/operations limits are deliberately small: one static bearer token (no RBAC/rotation),
+  per-socket-IP rate limiting without `X-Forwarded-For` trust, in-memory limiter/metrics,
+  CORS without credentials, and a request timeout that cannot cancel a write already running in
+  `spawn_blocking`; readiness reads the snapshot/WAL on each probe. The full list is in
+  [CHANGELOG.md](CHANGELOG.md#known-limitations-and-remaining-backlog).
+* Single writer is enforced with root `data.lock` plus an engine-level lock; a second server on
+  the same data directory fails. Multi-writer / distributed execution is not supported.
 * Metric points are buffered in memory until a flush succeeds; a crash can lose unflushed
   points, and startup metric reconciliation may quarantine damaged segments and report a
   degraded health status instead of serving them.

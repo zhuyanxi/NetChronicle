@@ -5088,6 +5088,10 @@ async fn metrics_endpoint_exposes_prometheus_text_with_request_query_job_and_sto
     assert_eq!(s, StatusCode::OK);
     let (s, _) = get(&h, "/v1/changes").await;
     assert_eq!(s, StatusCode::OK);
+    // A relation-metrics request must land on the canonical `{id}` route
+    // template used by the pre-registered query-duration series. (404 on a
+    // fresh DB is fine: the route label is recorded regardless of status.)
+    let (_, _) = get(&h, "/v1/relations/1/metrics?name=rps&from=0&to=10").await;
     let (s, job) = post(&h, "/v1/jobs/metrics.flush/run", json!({})).await;
     assert_eq!(s, StatusCode::OK, "{job}");
     let (s, _) = post(
@@ -5135,6 +5139,14 @@ async fn metrics_endpoint_exposes_prometheus_text_with_request_query_job_and_sto
             "netchronicle_query_duration_seconds_count{route=\"/v1/changes\"} "
         ),
         Some(1.0)
+    );
+    assert_eq!(
+        sample_value(
+            &body,
+            "netchronicle_query_duration_seconds_count{route=\"/v1/relations/{id}/metrics\"} "
+        ),
+        Some(1.0),
+        "relation metrics requests must use the canonical {{id}} route template"
     );
     assert_eq!(
         sample_value(

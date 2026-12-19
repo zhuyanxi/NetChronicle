@@ -1,4 +1,17 @@
-# NetChronicle HTTP API & Feature Inventory (for the Topcoat frontend)
+# NetChronicle HTTP API & Feature Inventory (for the Topcoat frontend) — historical snapshot (2026-12-15, commit 71c4411)
+
+> [!WARNING]
+> **Historical audit snapshot — do not use this document as the current API contract.**
+> It records the state of commit `71c4411` on 2026-12-15. NC-008–NC-022 subsequently changed
+> many of the findings below and this body was intentionally left as audit evidence. In
+> particular, the current product **has** CORS/auth/request IDs/rate limits/timeouts (optional,
+> NC-021), `data.lock` single-writer locking and fenced leases (NC-008), 19 JSON operations
+> (including `/v1/health/live` and `/v1/health/ready`), deterministic paginated queries, a uniform
+> JSON error envelope, DURING/DIFF `tx`, metric-window validation, corrected anchor accounting,
+> typed OpenAPI schemas and a required release gate. The “Post-audit changes” block below lists
+> the main corrections. For current behaviour use [docs/api.md](api.md),
+> [docs/operations.md](operations.md), [docs/testing.md](testing.md) and
+> [docs/remediation-tasks.md](remediation-tasks.md).
 
 Audit date: 2026-12-15. Repository commit: `71c4411` ("fix: harden metric flush recovery and GC safety"), workspace version `0.1.0`.
 Everything in this document was verified against a real `netchronicle` server built from this checkout
@@ -63,6 +76,11 @@ Sources read: [README.md](../README.md), [docs/api.md](api.md), [docs/architectu
 ---
 
 ## 0. Executive summary (what matters for the frontend)
+
+> **Superseded audit findings.** Items 1, 3–6, 9–10 and 13–14 describe the 2026-12-15 state.
+> CORS/auth/request IDs/rate limits/timeouts, 19 JSON operations, deterministic pagination,
+> DURING/DIFF `tx`, the unified JSON ErrorEnvelope and the NC-009/010/011 fixes are current since
+> NC-008–NC-021; see the warning at the top and [docs/api.md](api.md).
 
 1. **There is no CORS support.** Verified: no `Access-Control-*` headers on responses, and an `OPTIONS`
    preflight to `/v1/entities` or `/v1/graph/as-of` returns `405 Method Not Allowed` with an empty body and
@@ -273,6 +291,11 @@ request `limit=100000` or filter by `kind`/`rel` (but see filter leak in §4.1).
 ## 3. Endpoint reference
 
 ### 3.1 Endpoint table
+
+> **Historical table:** 17 endpoints existed at audit time; the current surface has 19 (adds
+> `GET /v1/health/live` and `GET /v1/health/ready`). The “Auth/CORS: none / no CORS” column
+> predates optional NC-021 bearer auth / CORS; see
+> [docs/api.md §Authentication, CORS and request limits](api.md#authentication-cors-and-request-limits).
 
 | # | Method | Path | Purpose | Params / body | Limits | Auth/CORS |
 |---|---|---|---|---|---|---|
@@ -1370,7 +1393,10 @@ for chart refreshes.
 | 35 | Health degraded is still HTTP 200 | Corrupt segment → `status:"degraded"`, graph queries work, metrics empty | Check `status`/`warnings`, not HTTP code |
 | 36 | Job timestamps are ms, details free-form | `snapshot 1269 bytes at commit_seq 8`, `sealed segment ...`, `retention disabled` | Display `detail` as text; don't parse for control flow |
 
-### 4.2 Known defects still live in this build
+### 4.2 Defects live at audit time — all fixed in NC-009/NC-010/NC-011 (historical repro evidence)
+
+> None of these defects exist at HEAD. They are retained only as repro evidence; the current
+> suite has 0 `#[ignore]` repros (see [docs/testing.md](testing.md) §3.1).
 
 [docs/testing.md](testing.md) tracks four `#[ignore]` repros (NC-009, NC-010×2, NC-011) that are expected
 to fail. We reproduced all four over HTTP against the release server; they are **not fixed** at commit
@@ -1630,6 +1656,10 @@ canonical seed makes every one of these render meaningful data.
 ## 7. Running the backend for development and tests
 
 ### 7.1 CLI and configuration
+
+> **Historical CLI snapshot:** `info` is read-only by default now (`info --create` opts in),
+> `demo` refuses non-empty directories unless `--force`, `--windows` is `1..=1000`, and
+> `data.lock` enforces a single writer (NC-008/NC-017). See [README.md](../README.md#configuration).
 
 Binary: `target/release/netchronicle` (crate `nc-server`, binary name `netchronicle`). Commands:
 

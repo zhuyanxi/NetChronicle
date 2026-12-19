@@ -21,6 +21,20 @@ PATH     在时间约束下，查找两个容器之间的路径
 
 ---
 
+## 发布状态
+
+**v0.2 发布候选 / 内部预览——尚非生产就绪。** 在发布 tag 之前 workspace 版本仍为 `0.1.0`。本轮 remediations
+NC-001–NC-022 已为候选收口：P0/P1 正确性与持久性、P2 性能/CI/安全/运维，以及前端、网站与文档收口。行为变化、
+升级说明与已知限制见 [CHANGELOG.md](CHANGELOG.md)；发布 gate 与证据见 [docs/release-checklist.md](docs/release-checklist.md)；
+部署/备份/安全见 [docs/operations.md](docs/operations.md)；完整任务记录与 Backlog 见
+[docs/remediation-tasks.md](docs/remediation-tasks.md)。
+
+默认形态仍是回环地址、单写者的预览：bearer 鉴权与 CORS 为可选（`NC_API_TOKEN`/`NC_CORS_ORIGINS`），console
+没有内置登录、暴露到回环之外必须放在带认证的反向代理/TLS 后面，metric ACK 在 flush 前只算缓冲，且没有
+compaction 或 HA。请不要把该候选视为生产就绪版本。
+
+---
+
 ## 为什么它不只是“图数据库 + 时序数据库”
 
 | | 通用图数据库 | 时序数据库 | NetChronicle |
@@ -188,7 +202,7 @@ curl 'localhost:8080/v1/relations/7/metrics?name=rps&from=0&to=1800000000000000&
 的内存环形缓冲，不会从 WAL 重建：ring 溢出或进程重启后，早于保留事件的游标会得到 `gap: true`，客户端据此
 从 AS OF / history 重新同步，而不是把空页误认为“没有变更”。
 
-查询结果是确定性的、按 offset 游标分页：AS OF、DURING、DIFF 先按 id 返回节点（或节点 delta），再按 id 返回边（或边 delta）；TRAVERSE 按 BFS 顺序，HISTORY 按有效时间顺序。响应通过 `cursor`/`next_cursor`、`offset`、`limit`、`total`、`count` 与 `has_more` 遍历完整结果，不重复、不产生悬空边；`truncated` 只在确实还有下一行时为 true。TRAVERSE 的 start 与 PATH 的 src/dst 必须在请求的 `at`/`tx` 时存在，否则返回 `404 not_found`。所有 API 失败——包括 malformed JSON、查询/路径参数缺失或非法、content-type 错误、body 过大、方法不允许——都返回 `{error:{code,message}}` JSON 信封与对应的 4xx/5xx 状态码。
+查询结果是确定性的、按 offset 游标分页：AS OF、DURING、DIFF 先按 id 返回节点（或节点 delta），再按 id 返回边（或边 delta）；TRAVERSE 按 BFS 顺序，HISTORY 按有效时间顺序。响应通过 `cursor`/`next_cursor`、`offset`、`limit`、`total`、`count` 与 `has_more` 遍历完整结果，不重复、不产生悬空边；`truncated` 只在确实还有下一行时为 true。TRAVERSE 的 start 与 PATH 的 src/dst 必须在请求的 `at`/`tx` 时存在，否则返回 `404 not_found`。所有非 2xx 的 JSON API 响应——包括 malformed JSON、查询/路径参数缺失或非法、content-type 错误、body 过大、方法不允许——都返回 `{error:{code,message}}` JSON 信封与对应的 4xx/5xx 状态码；唯一例外是 `GET /v1/health/ready` → 503（返回 `status:"not_ready"` 的完整 health payload），Swagger UI 的重定向/静态资源不属于 JSON 契约。
 
 ---
 
@@ -215,6 +229,7 @@ curl 'localhost:8080/v1/relations/7/metrics?name=rps&from=0&to=1800000000000000&
 nc-data/
   data.lock                 单写者独占锁（记录 PID 与角色；崩溃后由下一进程回收）
   engine/
+    data.lock             引擎级单写者锁（role=engine；纵深防御）
     graph/
       snapshot.ncs          原子替换的图快照（受 crc32 校验保护）
       graph.wal             从快照之后开始追加的提交日志
@@ -364,7 +379,7 @@ cd frontend
 # 或: ./scripts/stack.sh up | status | down
 ```
 
-控制台的快捷入口针对确定性的 2024 canonical 场景（见 [docs/frontend-api-inventory.md](docs/frontend-api-inventory.md)）。
+控制台的快捷入口针对确定性的 2024 canonical 场景（见历史审计文档 [docs/frontend-api-inventory.md](docs/frontend-api-inventory.md) §5；当前契约以 [docs/api.md](docs/api.md) 为准）。
 在启用 workers 时服务该固定时间数据需设置 `NC_RETENTION_DAYS=0`，否则 `retention.gc` 会删除旧的指标
 segment。旧 `netchronicle demo`（2023 数据）仍可运行、console 也能浏览，但只有 canonical 拓扑会触发
 快捷入口。控制台设计与调研见 [docs/research/topcoat-core.md](docs/research/topcoat-core.md) 与
@@ -405,10 +420,11 @@ seed 是 `frontend/scripts/seed-canonical.py --verify`；分层对照见
 根后端 workspace（edition 2021，**MSRV 1.88**）与独立前端 workspace（Rust **1.99.1**，edition 2024，
 Playwright 需要 Node 24）都由 GitHub Actions 覆盖：
 
-* [.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次 push/PR 运行：后端在 Rust **1.88.0** 与
-  **1.99.1** 上测试（默认 + `--all-features`，`--locked`）、fmt/clippy（`-D warnings`）与 rustdoc
-  （`-D warnings`）；前端 fmt/clippy/test + asset bundle + 253 项 smoke stack；116 项 benchmark smoke；
-  以及仓库链接检查器。必需门禁汇总到 `CI summary` job。
+* [.github/workflows/ci.yml](.github/workflows/ci.yml) 在 push 到 `main`、pull request 与
+  `workflow_dispatch` 时运行：后端在 Rust **1.88.0** 与 **1.99.1** 上测试（默认 + `--all-features`，
+  `--locked`）；**1.99.1** 另跑 fmt、clippy（`-D warnings`）与 rustdoc（`-D warnings`）；前端
+  fmt/clippy/test + asset bundle + 253 项 smoke stack；116 项 benchmark smoke；以及仓库链接检查器。
+  必需门禁汇总到 `CI summary` job。
 * [.github/workflows/e2e.yml](.github/workflows/e2e.yml) 每周日 04:00 UTC 定时运行并按需手动触发 49 个
   Playwright 测试（默认 48 通过 + 1 个 auth-only skip）；由于需要 Node 24 与系统 Chrome，Playwright 不作为逐 PR 门禁。本地运行：
   `cd frontend && ./scripts/e2e.sh`。
@@ -428,8 +444,9 @@ Rust 1.99.1。仓库历史使用小而聚焦的提交（建议 Conventional Comm
 * [docs/performance.md](docs/performance.md) 记录了实测基线与 NC-016 结果（release、Apple M4、10,050 实体 / 100,000 关系 / 218,050 版本，3 次运行中位数）：AS OF ~40 ms、DURING ~107 ms、DIFF ~45 ms、TRAVERSE 0.87 ms（无 metric）/0.06 ms（metric predicate）、PATH 4.84 ms（hops）/0.14 ms（metric）、200 条边引擎 overlay 11.8 ms（原 613 ms）、metric range 0.17 ms（原 98 ms）。node→type 邻接索引、O(1) 符号查找、decoded segment cache 与 HTTP 按页 overlay 把 10k 行 console overlay 页面从 9.3 s 降到 0.39 s（后端 9.06 s → 0.066 s）。剩余取舍（少量 borderline 指标、约 0.7 s 的 BFF 主导 traverse/path 页面、54 MB 的 `/metrics` picker）与复现命令见 docs/performance.md。
 * 尚无压缩整理（compaction）；数据保留以数据段为粒度执行。
 * p99 是精确计算的，因此需要从原始数据点解码；目前没有使用近似草图。
-* **身份验证为可选且默认关闭**（`NC_API_TOKEN`）；CORS 需显式配置（`NC_CORS_ORIGINS`），限流/并发默认关闭。请绑定回环地址，或将 API/console 置于带认证的网关之后；console 没有内置登录，不可直接暴露。见 [docs/operations.md](docs/operations.md)。
-* 单写者通过 `data.lock` 强制执行：同一数据目录的第二个服务实例会启动失败；不支持多写者或分布式执行。
+* **身份验证为可选且默认关闭**（`NC_API_TOKEN`）；CORS 需显式配置（`NC_CORS_ORIGINS`），限流/并发默认关闭（30 s 请求超时默认开启）。请绑定回环地址，或将 API/console 置于带认证的网关之后；console 没有内置登录，不可直接暴露。见 [docs/operations.md](docs/operations.md)。
+* 安全/运维限制刻意保持精简：单一静态 bearer token（无 RBAC/轮换）、按 socket IP 限流且不信任 `X-Forwarded-For`、内存态限流器/指标、CORS 不支持 credentials、请求超时不能取消已进入 `spawn_blocking` 的写；readiness 每次探测都会读 snapshot/WAL。完整边界见 [CHANGELOG.md](CHANGELOG.md#known-limitations-and-remaining-backlog)。
+* 单写者通过根目录 `data.lock` 与 engine 级锁强制执行：同一数据目录的第二个服务实例会启动失败；不支持多写者或分布式执行。
 * 指标点在 flush 成功前只存在于内存缓冲中，崩溃可能丢失未 flush 的点；启动对账可能隔离损坏的 segment，并通过降级的健康状态暴露问题。
 
 内部实现和设计理由见 [docs/architecture.md](docs/architecture.md)；设计决策及其与 AeonG、AletheiaDB 和 VMware 时态图的关联见 [docs/research/00-synthesis.md](docs/research/00-synthesis.md)。

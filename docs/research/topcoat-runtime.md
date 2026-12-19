@@ -1,5 +1,11 @@
 # Topcoat v0.12.1 browser runtime & interactivity — verified guide
 
+> **Historical research note (2026-12-15):** this guide records Topcoat behaviour while the console
+> was built. API examples written against the old change-feed fields (`since` / `next_since`) are
+> superseded by the opaque `cursor` / `next_cursor` contract in [docs/api.md](../api.md); the
+> current environment variables and security/CSRF/health behaviour are documented in
+> [frontend/README.md](../../frontend/README.md) and [docs/operations.md](../operations.md).
+
 > **Scope.** This document answers how to build the NetChronicle data console under
 > `frontend/` with `topcoat = "=0.12.1"`: what is reliable, what is fragile, and which
 > interactivity pattern fits each NetChronicle feature area.

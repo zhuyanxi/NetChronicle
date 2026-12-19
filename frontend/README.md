@@ -93,6 +93,7 @@ You can also seed from the console itself: the **Seed canonical demo scenario** 
 | `NC_SKIP_SEED` / `NC_SKIP_BUILD` / `NC_KEEP_DATA` | unset | `scripts/stack.sh` shortcuts |
 | `NC_NO_WORKERS` | unset | `scripts/stack.sh` starts the backend with `--no-workers` for synchronous manual runs |
 | `NC_API_TOKEN` | unset | Optional bearer token for every console → backend call (server-side only; never rendered, logged or put in a URL) |
+| `NC_BACKEND_BIN` | built release binary / fallback debug | `scripts/stack.sh` / `dev.sh` backend binary override |
 | `NC_API_CONNECT_TIMEOUT_MS` | `3000` | Console → backend connect timeout in ms (`100..=600000`; invalid warns and falls back) |
 | `NC_API_TIMEOUT_MS` | `15000` | Console → backend whole-request timeout in ms (`100..=600000`; invalid warns and falls back) |
 | `NC_JOB_WAIT_MS` | `5000` | `/jobs` manual-run poll wait in ms (`100..=600000`; invalid warns and falls back) |
@@ -198,12 +199,15 @@ browser ──HTTP──▶ topcoat console (Rust, 127.0.0.1:3000)
 * **Routes:** `_console` is a route group (no URL segment). The overview page lives in
   `_console.rs` (→ `/`); children are `graph`, `traverse`, `path`, `history`, `metrics`, `changes`,
   `write`, `jobs`, `api`; `app/theme.rs` serves `POST /theme`.
-* **Backend access:** `src/client/` wraps all 19 JSON endpoints with typed models, configurable
-  timeouts, structured errors (`ApiError` distinguishes transport / timeout / backend envelope /
-  decode failures and keeps `Retry-After` + `x-request-id`) and RFC 3339/epoch/RFC 3339-offset
-  tolerant inputs. An optional `NC_API_TOKEN` is attached server-side as `Authorization: Bearer`
-  to every call. Nothing in the browser calls the engine directly: CORS is off by default and the
-  engine answers `OPTIONS` with 405 unless `NC_CORS_ORIGINS` opts in for other clients.
+* **Backend access:** `src/client/` wraps the **17 console-consumed JSON endpoints** (the two
+  health probes are linked from `/api` and polled by `scripts/stack.sh`) with typed models,
+  configurable timeouts, structured errors (`ApiError` distinguishes transport / timeout /
+  backend envelope / decode failures and keeps `Retry-After` + `x-request-id`) and RFC
+  3339/epoch/RFC 3339-offset tolerant inputs. An optional `NC_API_TOKEN` is attached server-side
+  as `Authorization: Bearer` to every call. Nothing in the browser calls the engine directly:
+  CORS is off by default; without `NC_CORS_ORIGINS` there are no CORS headers or preflight
+  handling, so `OPTIONS` follows normal middleware (401 without a token when auth is enabled,
+  otherwise 405 for a known route).
 * **State:** URL query parameters are the source of truth. Forms are GET forms for reads and
   POST → 303 → GET for writes, jobs and seeding, so every result is shareable and refresh-safe.
   `src/util/parse.rs` validates numeric fields locally and names the offending field; time syntax is
@@ -282,10 +286,12 @@ The audit found live defects and traps; the console handles them explicitly inst
   requested `at`/`tx`: absent/unknown endpoints are 404, not fabricated results (including an absent
   `src == dst`). TRAVERSE unique starts count toward `limit` and exceeding it is 400. `limit` is
   clamped by the backend to `1..=100000`; the UI validates before calling.
-* **Unified errors and validation** — every backend failure (including malformed JSON, missing or
-  ill-typed query/path params, missing JSON content type, oversized body, wrong method) is the JSON
-  envelope `{error:{code,message}}`; the console renders one error panel, mirrors the HTTP status,
-  and labels 405/413/415/422 explicitly. `/graph` pre-validates the metric overlay window (no
+* **Unified errors and validation** — every non-2xx JSON API response (including malformed JSON,
+  missing or ill-typed query/path params, missing JSON content type, oversized body, wrong method)
+  uses the JSON envelope `{error:{code,message}}`; the only exception is `GET /v1/health/ready` →
+  503, which returns the full health payload with `status:"not_ready"` (the console reads it as a
+  health/error state). The console renders one error panel, mirrors the HTTP status, and labels
+  405/413/415/422 explicitly. `/graph` pre-validates the metric overlay window (no
   `metrics=true` request without both bounds); the backend rejects `metrics=true` without
   `from`/`to`, `from >= to` windows, inverted history windows, negative metric `step` and invalid
   enums/selectors. Unknown query parameters/JSON fields are ignored for forward compatibility.
@@ -445,15 +451,17 @@ real stack. Specs:
   cross-origin/cross-site 403 guard (no cookie), and an auth-mode test that anonymous backend
   calls get 401 while the console stays usable.
 
-Latest default run: **48 passed, 1 skipped** (49 tests: two screenshot specs + 01–04; 25.7 s). The
+Latest default run: **48 passed, 1 skipped** (49 tests: two screenshot specs + 01–04; 30.4 s). The
 skipped test is the auth-only case. Auth-enabled run (01–04 specs, screenshots kept in default
-mode): **47 passed** (16.3 s). See [docs/testing.md](docs/testing.md) for the spec-by-spec
+mode): **47 passed** (19.8 s). See [docs/testing.md](docs/testing.md) for the spec-by-spec
 breakdown and known gaps.
 
 ### Screenshots
 
-`docs/screenshots/` holds full-page captures of every page (light and dark), plus mobile home and the
-mobile navigation dialog. They are generated by `00-screenshots.spec.mjs`. The modern-web guidance
+`docs/screenshots/` holds 15 tracked captures: every page in light mode, dark-mode overview and
+graph AS-OF captures, a full-page mobile home, and the mobile navigation dialog viewport. They are
+generated by `00-screenshots.spec.mjs`; the NC-021 run refreshed 14 of the 15 (`mobile-nav.png`
+regenerated identically) in default no-token mode. The modern-web guidance
 applied to the console is documented with verbatim quotes in
 [docs/modern-web-guidance.md](docs/modern-web-guidance.md).
 
@@ -468,7 +476,7 @@ frontend/
 │   ├── app/theme.rs              POST /theme (theme cookie)
 │   ├── app/_console.rs           shell layout + overview page (+ child modules)
 │   ├── app/_console/*.rs         graph, traverse, path, history, metrics, changes, write, jobs, api
-│   ├── client/{mod,models}.rs    typed HTTP client (auth/timeouts), errors, all 19 endpoints, health models, unit helpers
+│   ├── client/{mod,models}.rs    typed HTTP client (auth/timeouts), errors, 17 consumed endpoints + probe links, health models, unit helpers
 │   ├── components/{mod,graph,chart}.rs  shared UI, SVG graph, SVG chart, error panels, theme menu
 │   ├── chart.rs, graph_layout.rs deterministic chart geometry and node-link layout
 │   ├── theme.rs, ui.rs, util/    theme cookie, nav/icon model, time/props/parse helpers
@@ -503,6 +511,11 @@ frontend/
   `NC_CONSOLE_ALLOWED_ORIGINS`), not the scheme; if a reverse proxy rewrites `Host` you must list
   the browser origin explicitly. Requests with neither `Origin` nor `Sec-Fetch-Site` are allowed
   (non-browser clients); the guard is not an authentication mechanism.
+* Swagger UI, the OpenAPI JSON and the health-probe links on `/api` point at the **backend** URL
+  (`NC_API_URL`). On the default loopback stack they work; in a remote/gateway deployment where
+  the browser cannot reach the backend directly, proxy those paths at the gateway or open them
+  from an operator host. When `NC_API_TOKEN` is set, Swagger has no security scheme for the token
+  — use curl/your HTTP client for Try-equivalent calls.
 * Console and backend timeout/rate settings are independent: `NC_API_TIMEOUT_MS` bounds the
   console's HTTP client; the backend's `NC_REQUEST_TIMEOUT_MS` is reported via `health.limits` and
   shown on `/api`. Long queries can need both raised. `GET /metrics` is Prometheus text and outside

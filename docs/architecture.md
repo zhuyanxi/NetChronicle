@@ -678,9 +678,12 @@ terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding 
 | `snapshot.ncs` | `NCSNAP01` | interner, id counters, every version chain |
 | `seg-*.ncm` | `NCMSEG01` | per-series Gorilla blocks, zstd compressed |
 | `seg-*.ncm.sidecar` | (JSON) | transient symbol/owner/metric mapping for an in-flight flush; removed after segment row commit |
-| `data.lock` | (JSON) | single-writer owner (`pid`, `role`, `created_at_ms`, `token`); removed on graceful exit, reclaimed after crash |
+| `data.lock` (root + `engine/data.lock`) | (JSON) | single-writer owner (`pid`, `role`, `created_at_ms`, `token`); role=`server` at the data-dir root and `engine` inside the engine; removed on graceful exit, reclaimed after crash |
 | `meta.db` | SQLite | catalog, watermarks, schedule, leases |
 
-Every container format is versioned and checksummed; the decoders are in
-`nc-core/src/graph/snapshot.rs`, `nc-core/src/graph/wal.rs` and
-`nc-core/src/metrics/segment.rs`, each with round-trip and corruption tests.
+The binary containers (`snapshot.ncs`, `graph.wal`, `seg-*.ncm`) carry format versions and
+checksums; their decoders are in `nc-core/src/graph/snapshot.rs`, `nc-core/src/graph/wal.rs` and
+`nc-core/src/metrics/segment.rs`, each with round-trip and corruption tests. JSON sidecars and
+`data.lock` are runtime state without a container checksum, and SQLite `meta.db`'s
+`schema_meta.version` is informational only — downgrade protection relies on backup/restore, not
+an automatic schema migration check.

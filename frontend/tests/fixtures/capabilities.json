@@ -16,7 +16,7 @@
     "edges are addressed by (src, dst, type) and never by a client id",
     "deleting a vertex closes its incident edges in the same commit",
     "metric samples for unknown relations are counted, not silently dropped",
-    "write_endpoints, read_endpoints and job_endpoints enumerate all JSON API operations; docs_endpoints lists the OpenAPI and Swagger resources",
+    "write_endpoints, read_endpoints and job_endpoints enumerate all JSON API operations except this endpoint itself; docs_endpoints lists docs resources including GET /v1/capabilities",
     "GET /v1/health is always 200 with status ok or degraded; GET /v1/health/live is the liveness probe; GET /v1/health/ready returns 200 with status ready or 503 with status not_ready plus the same full health payload",
     "GET /metrics is a Prometheus text exposition outside /v1 and is not a JSON API operation; it is protected by the bearer token when NC_API_TOKEN is set",
     "when NC_API_TOKEN is set, every /v1/ route except the three health probes requires Authorization: Bearer; GET /metrics requires it too; Swagger UI and /api-doc/openapi.json stay public",

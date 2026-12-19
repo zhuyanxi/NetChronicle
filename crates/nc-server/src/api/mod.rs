@@ -67,7 +67,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(query::get_entity_history),
         )
         .route(
-            "/v1/relations/{rel_id}/metrics",
+            "/v1/relations/{id}/metrics",
             get(query::get_relation_metrics),
         )
         .route("/v1/changes", get(query::get_changes))

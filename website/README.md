@@ -73,8 +73,8 @@ website renders under **Docs → Console guide** (`#docs/console`).
 | Static website (this directory) | `python3 -m http.server 8000` → `/website/` | Explainer + docs browser; no API calls; illustrative canvas/timeline |
 | Full interactive UI | `cd frontend && ./scripts/dev.sh` | Topcoat console: 10 pages, all 19 JSON endpoints, writes/seed/jobs; calls the backend server-side |
 | API-only smoke test | `examples/smoke.sh` or `examples/smoke.ps1` | Seeds `examples/sweep.json` against a bare engine and asserts the five query shapes |
-| Console HTTP regression | `cd frontend && ./scripts/smoke.sh` | 214 checks against a real backend + console stack |
-| Console browser E2E | `cd frontend && ./scripts/e2e.sh` | 47 Playwright tests against a real seeded stack |
+| Console HTTP regression | `cd frontend && ./scripts/smoke.sh` | 253 checks against a real backend + console stack (260 with `NC_API_TOKEN`) |
+| Console browser E2E | `cd frontend && ./scripts/e2e.sh` | 49 Playwright tests (48 pass + 1 auth-only skip default; 47/47 auth specs 01–04) against a real seeded stack |
 | Canonical console seed | `python3 frontend/scripts/seed-canonical.py --verify` | 2024 demo scenario used by the console |
 
 The website, examples and console do not duplicate each other: this site explains, the console is

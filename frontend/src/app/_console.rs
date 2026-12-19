@@ -471,7 +471,7 @@ async fn overview(cx: &Cx) -> Result<impl View> {
                                     <div class="alert alert-warn" role="status">
                                         (icon(Icon::Alert))
                                         <div class="alert-body">
-                                            <p class="alert-title">"Startup warnings"</p>
+                                            <p class="alert-title">"Health warnings"</p>
                                             <ul class="small">
                                                 for warning in &data.health.warnings {
                                                     <li>(warning.as_str())</li>

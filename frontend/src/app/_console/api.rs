@@ -177,20 +177,27 @@ fn security_note(health: &Health) -> String {
     } else {
         "Bearer authentication is disabled: the backend reports bearer_token_required=false (NC_API_TOKEN is unset), so the JSON endpoints are open on the configured bind address. Set NC_API_TOKEN on both the backend and console to require a token."
     };
-    let cors = if security.cors_enabled {
-        if security.cors_origins.is_empty() {
-            "CORS is enabled for the configured origins (none listed). Direct browser clients must supply their own bearer token; the console never puts its token in the browser.".to_string()
-        } else {
-            format!(
-                "CORS is enabled for: {}. Direct browser clients must supply their own bearer token; the console never puts its token in the browser.",
-                security.cors_origins.join(", ")
-            )
-        }
+    let browser_token = if security.bearer_token_required {
+        "Direct browser clients must supply their own bearer token; the console never puts its token in the browser."
     } else {
-        "CORS is disabled: the backend sends no Access-Control-Allow-Origin headers and answers OPTIONS with 405; browsers call only this console, which proxies every request server-side.".to_string()
+        "Bearer auth is off, so direct browser clients need no token; the console never puts its token in the browser."
+    };
+    let cors = if security.cors_enabled {
+        let origins = if security.cors_origins.is_empty() {
+            " the configured origins (none listed)".to_string()
+        } else {
+            format!(": {}", security.cors_origins.join(", "))
+        };
+        format!(
+            "CORS is enabled for{origins}. Allowed preflight OPTIONS returns 204 before auth/limits; an unlisted Origin gets 403 cors_origin_denied. {browser_token}"
+        )
+    } else if security.bearer_token_required {
+        "CORS is disabled: no Access-Control-Allow-Origin headers and no preflight handling. OPTIONS runs through the normal middleware: a missing bearer token gets 401 (after any rate/concurrency gate); a valid token then reaches the route's usual 405. The browser calls only this console, which proxies every request server-side.".to_string()
+    } else {
+        "CORS is disabled: the backend sends no Access-Control-Allow-Origin headers and no preflight handling; OPTIONS to a known API route returns 405. The browser calls only this console, which proxies every request server-side.".to_string()
     };
     format!(
-        "{auth} {cors} The OpenAPI 3.1 document carries typed component schemas for the core requests, responses and the shared ErrorEnvelope (required fields, enums, pagination and error statuses), so Swagger Try it out and /api-doc/openapi.json are usable as the request/response reference."
+        "{auth} {cors} The OpenAPI 3.1 document carries typed component schemas for the core requests, responses and the shared ErrorEnvelope (required fields, enums, pagination and error statuses), so /api-doc/openapi.json is the request/response reference. Swagger Try it out is usable when auth is off; with NC_API_TOKEN set it has no security scheme to attach the bearer header, so use curl or your HTTP client."
     )
 }
 
@@ -279,8 +286,13 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         "CORS disabled"
                     };
                     let cors_summary = if !security.cors_enabled {
-                        "Disabled — no Access-Control-Allow-Origin headers, OPTIONS answers 405."
-                            .to_string()
+                        if security.bearer_token_required {
+                            "Disabled — no Access-Control-Allow-Origin headers or preflight; OPTIONS follows middleware (401 if the bearer token is missing, otherwise 405)."
+                                .to_string()
+                        } else {
+                            "Disabled — no Access-Control-Allow-Origin headers or preflight; OPTIONS on known API routes returns 405."
+                                .to_string()
+                        }
                     } else if security.cors_origins.is_empty() {
                         "Enabled (no origins listed).".to_string()
                     } else {
@@ -568,9 +580,15 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                     <span class=(cors_badge)>(cors_label)</span>
                                     " "(cors_summary.as_str())
                                     if security.cors_enabled {
-                                        " Direct browser clients must use their own bearer token; the console never puts its token in the browser."
+                                        if security.bearer_token_required {
+                                            " Allowed preflights return 204 before auth/limits; unlisted origins get 403 cors_origin_denied. Direct browser clients must use their own bearer token; the console never puts its token in the browser."
+                                        } else {
+                                            " Allowed preflights return 204 before auth/limits; unlisted origins get 403 cors_origin_denied. Bearer auth is off, so direct browser clients need no token; the console never puts its token in the browser."
+                                        }
+                                    } else if security.bearer_token_required {
+                                        " No Access-Control-Allow-Origin headers and no preflight handling: OPTIONS runs through normal middleware (401 if the bearer token is missing, else the route's 405). The browser calls only this console, which proxies every request server-side."
                                     } else {
-                                        " The browser calls only this console, which proxies every request server-side."
+                                        " No Access-Control-Allow-Origin headers and no preflight handling; OPTIONS on known API routes returns 405. The browser calls only this console, which proxies every request server-side."
                                     }
                                 </dd>
                                 <dt>"Request body limit"</dt>
@@ -602,7 +620,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         <div class="card-head">
                             <div class="card-head-text">
                                 <h2 class="card-title" id="api-endpoints-title">"Endpoint reference"</h2>
-                                <p class="card-desc">"All 19 JSON endpoints, with the console page that consumes each one. GET /metrics is Prometheus text and is documented in Security and limits; Swagger UI also documents GET /swagger/ and GET /api-doc/openapi.json."</p>
+                                <p class="card-desc">"All 19 JSON endpoints, with a console page or operator link for each (the two health probes have no console page; scripts/stack.sh polls /v1/health/ready). GET /metrics is Prometheus text and is documented in Security and limits; Swagger UI also documents GET /swagger/ and GET /api-doc/openapi.json."</p>
                             </div>
                             <span class="badge badge-neutral">"19 endpoints"</span>
                         </div>
@@ -662,17 +680,24 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                     }
                                     if health.security.cors_enabled {
                                         if cors_origins_text.is_empty() {
-                                            " CORS is enabled for the configured origins; direct browser clients must supply their own bearer token, and the console never puts its token in the browser."
+                                            " CORS is enabled for the configured origins; allowed preflights return 204 before auth/limits and unlisted origins get 403 cors_origin_denied. "
                                         } else {
-                                            " CORS is enabled for "(cors_origins_text.as_str())" — direct browser clients must supply their own bearer token; the console never puts its token in the browser."
+                                            " CORS is enabled for "(cors_origins_text.as_str())" — allowed preflights return 204 before auth/limits and unlisted origins get 403 cors_origin_denied. "
                                         }
+                                        if health.security.bearer_token_required {
+                                            "Direct browser clients must supply their own bearer token; the console never puts its token in the browser."
+                                        } else {
+                                            "Bearer auth is off, so direct browser clients need no token; the console never puts its token in the browser."
+                                        }
+                                    } else if health.security.bearer_token_required {
+                                        " CORS is disabled: no Access-Control-Allow-Origin headers or preflight handling; unauthenticated OPTIONS gets 401 and a valid token then follows the route's usual 405. The browser calls only this console, which proxies every request server-side."
                                     } else {
-                                        " CORS is disabled: no Access-Control-Allow-Origin headers and OPTIONS answers 405; the browser calls only this console, which proxies every request server-side."
+                                        " CORS is disabled: no Access-Control-Allow-Origin headers or preflight handling; OPTIONS on known API routes returns 405. The browser calls only this console, which proxies every request server-side."
                                     }
                                 </dd>
                                 <dt>"Request ids, Retry-After and limits"</dt>
                                 <dd>
-                                    "Every backend response carries x-request-id; the console error panel shows it when present. 401 unauthorized/invalid_token also sends WWW-Authenticate: Bearer; 429 rate_limited and 503 overloaded carry Retry-After (seconds) plus X-RateLimit-* headers, and the console shows the Retry-After delay and never retries automatically. A console-side connect/request timeout (NC_API_CONNECT_TIMEOUT_MS / NC_API_TIMEOUT_MS) renders as 504; a refused connection stays 502. Rate limiting and concurrency are opt-in; the body ceiling and backend request deadline are reported under Security and limits."
+                                    "Every backend response carries x-request-id; the console error panel shows it when present. 401 unauthorized/invalid_token also sends WWW-Authenticate: Bearer; 429 rate_limited carries Retry-After (seconds) plus X-RateLimit-Limit/Remaining, and 503 overloaded carries Retry-After: 1 (X-RateLimit-* only when rate limiting is also enabled). 408 request_timeout and 503 unavailable carry no Retry-After. The console shows the Retry-After delay when present and never retries automatically. A console-side connect/request timeout (NC_API_CONNECT_TIMEOUT_MS / NC_API_TIMEOUT_MS) renders as 504; a refused connection stays 502. Rate limiting and concurrency are opt-in; the body ceiling and backend request deadline are reported under Security and limits."
                                 </dd>
                                 <dt>"Job timestamps"</dt>
                                 <dd>"Job timestamps (last_run_at, next_run_at, queued_at, started_at, finished_at) are epoch milliseconds, while every other API timestamp is epoch microseconds. The jobs page formats them with format_ts_ms and multiplies by 1000 before format_relative."</dd>
@@ -689,7 +714,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 <dt>"Query pagination and ordering"</dt>
                                 <dd>"Results are deterministic: AS OF, DURING and DIFF return nodes (or node deltas) sorted by id, then edges (or edge deltas) sorted by id; TRAVERSE returns visited nodes in BFS order (starts in request order, adjacency by relation id); history is valid-time order; PATH ties break by relation id. limit caps one page of the primary row stream: combined nodes+edges for graph-shaped results, visited nodes for TRAVERSE, versions for history, delta rows for DIFF. Response metadata is cursor/next_cursor (an opaque non-negative offset token), offset/next_offset, limit, total, count and has_more; truncated is a legacy alias of has_more and is true only when another row exists (an exact-fit page is never truncated). A page cut inside nodes carries no edges, and edges only reference nodes returned on that or an earlier page; follow next_cursor until has_more=false to traverse every row exactly once. TRAVERSE unique starts count toward limit and exceeding it is 400 invalid_argument. PATH is one deterministic route, not paginated. limit is clamped to 1..=100000 (0 becomes 1)."</dd>
                                 <dt>"Errors and validation"</dt>
-                                <dd>"Every non-2xx response is JSON {error:{code,message}} — including malformed JSON, missing query/path parameters, wrong content type, oversized bodies and wrong methods. Status/codes: 400 invalid_argument, 401 unauthorized or invalid_token, 403 cors_origin_denied, 404 not_found or route_not_found, 405 method_not_allowed, 408 request_timeout, 413 payload_too_large, 415 unsupported_media_type, 422 invalid_body, 429 rate_limited, 500 internal, 503 unavailable or overloaded. Malformed JSON syntax is 400 invalid_argument; syntactically valid JSON with a wrong type or missing field is 422 invalid_body; missing/wrong Content-Type is 415. as_of?metrics=true requires both from and to with from < to; traverse/path/history/metrics windows require from < to; metric step must be non-negative. TRAVERSE starts and PATH src/dst must exist at the requested at/tx or the request is 404 not_found. Unknown query parameters and unknown JSON fields are ignored for forward compatibility; invalid known enum values or parameters are 400. 401/403 mean authentication/authorization (or a CORS origin) was refused; 408/429/503 are retryable with the Retry-After hint; see Security and limits for the live mode and limits."</dd>
+                                <dd>"Every non-2xx JSON API response is JSON {error:{code,message}} — including malformed JSON, missing query/path parameters, wrong content type, oversized bodies and wrong methods. The only exception is GET /v1/health/ready → 503, which returns the full health payload with status:\"not_ready\" and ready:false (not an ErrorEnvelope); Swagger UI redirects and static assets are outside the JSON contract. Status/codes: 400 invalid_argument, 401 unauthorized or invalid_token, 403 cors_origin_denied, 404 not_found or route_not_found, 405 method_not_allowed, 408 request_timeout, 413 payload_too_large, 415 unsupported_media_type, 422 invalid_body, 429 rate_limited, 500 internal, 503 unavailable or overloaded. Malformed JSON syntax is 400 invalid_argument; syntactically valid JSON with a wrong type or missing field is 422 invalid_body; missing/wrong Content-Type is 415. as_of?metrics=true requires both from and to with from < to; traverse/path/history/metrics windows require from < to; metric step must be non-negative. TRAVERSE starts and PATH src/dst must exist at the requested at/tx or the request is 404 not_found. Unknown query parameters and unknown JSON fields are ignored for forward compatibility; invalid known enum values or parameters are 400. 401/403 mean authentication/authorization (or a CORS origin) was refused; 408/429/503 are retryable (only 429 rate_limited and 503 overloaded carry Retry-After; see Security and limits)."</dd>
                                 <dt>"Topology tx and metric time"</dt>
                                 <dd>"AS OF, DURING, DIFF, history, TRAVERSE and PATH accept tx to select the topology belief commit; DIFF applies the same tx to both t1 and t2 snapshots and endpoint-liveness checks. Metric samples carry valid time (ts) only and are latest-wins — they have no commit_seq or transaction time. tx filters which nodes and edges exist, but metric overlays (as_of?metrics=true), TRAVERSE predicates and PATH weights always aggregate every sample currently stored in the requested window, regardless of tx; /v1/relations/{id}/metrics has no tx parameter."</dd>
                                 <dt>"DURING and history"</dt>

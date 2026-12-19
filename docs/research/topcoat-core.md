@@ -3,6 +3,14 @@
 Research for building the NetChronicle Console frontend in `frontend/` with `topcoat = "=0.12.1"`,
 consuming the NetChronicle axum HTTP API on `127.0.0.1:8080`.
 
+> **Historical research note (2026-12-15):** this guide was written while building the console.
+> Some environment/API examples below are superseded: the console reads **`NC_API_URL`** (not
+> `NETCHRONICLE_API_URL`), its default timeouts are 3 s connect / 15 s request / 5 s job wait
+> (configurable via `NC_API_CONNECT_TIMEOUT_MS`, `NC_API_TIMEOUT_MS`, `NC_JOB_WAIT_MS`), and the
+> current HTTP contract is [docs/api.md](../api.md) (19 JSON operations, `cursor`/`next_cursor`,
+> optional bearer auth/CORS/limits, `/v1/health/live` + `/v1/health/ready`, `/metrics`). Use
+> [frontend/README.md](../../frontend/README.md) for current console behaviour.
+
 **How this was verified**
 
 - Upstream reference: read-only clone of Topcoat tag `v0.12.1` at `/tmp/topcoat-v0.12.1`

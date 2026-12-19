@@ -1300,6 +1300,7 @@ async fn api_page_renders_capabilities_endpoints_and_caveats() {
             "GET /metrics",
             "19 JSON endpoints",
             "19 JSON operations",
+            "not an ErrorEnvelope",
             "/v1/health/live",
             "/v1/health/ready",
             "x-request-id",
@@ -1422,6 +1423,69 @@ async fn api_page_derives_auth_cors_and_limits_from_live_health() {
             request.target
         );
     }
+
+    // Auth-only mode (bearer required, CORS disabled): OPTIONS on a protected
+    // route is 401 while the token is missing, not 405; the page must say so.
+    let auth_only = |request: &MockRequest| {
+        if request.path == "/v1/health" {
+            let mut health: serde_json::Value = serde_json::from_str(fixture("health")).unwrap();
+            health["security"] = serde_json::json!({
+                "bearer_token_required": true,
+                "cors_enabled": false,
+                "cors_origins": []
+            });
+            return MockResponse::ok(health.to_string());
+        }
+        canonical_handler(request)
+    };
+    let auth_app = TestApp::with_handler_config(auth_only, |config| {
+        config.token = Some(token.to_string());
+    });
+    let response = auth_app.get("/api").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_contains(
+        &response.body,
+        &[
+            "Bearer authentication is enabled",
+            "CORS is disabled",
+            "unauthenticated OPTIONS gets 401",
+            "not an ErrorEnvelope",
+        ],
+    );
+    assert!(
+        !response.body.contains("OPTIONS answers 405"),
+        "auth-only mode must not claim OPTIONS is unconditionally 405"
+    );
+
+    // CORS enabled without bearer auth: browser clients need no token, so the
+    // page must not tell them to supply one.
+    let cors_no_auth = |request: &MockRequest| {
+        if request.path == "/v1/health" {
+            let mut health: serde_json::Value = serde_json::from_str(fixture("health")).unwrap();
+            health["security"] = serde_json::json!({
+                "bearer_token_required": false,
+                "cors_enabled": true,
+                "cors_origins": ["https://console.example.com"]
+            });
+            return MockResponse::ok(health.to_string());
+        }
+        canonical_handler(request)
+    };
+    let cors_app = TestApp::with_handler(cors_no_auth);
+    let response = cors_app.get("/api").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_contains(
+        &response.body,
+        &[
+            "Bearer authentication is disabled",
+            "CORS is enabled for: https://console.example.com",
+            "Bearer auth is off, so direct browser clients need no token",
+        ],
+    );
+    assert!(
+        !response.body.contains("must supply their own bearer token"),
+        "CORS-without-auth must not require a browser bearer token"
+    );
 }
 
 #[tokio::test]

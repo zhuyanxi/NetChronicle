@@ -17,7 +17,7 @@ use nc_server::config::ServerConfig;
 use nc_server::state::AppState;
 use nc_server::workers;
 use serde_json::json;
-use support::{http_get, http_post_json, AppHarness, ServerProcess};
+use support::{http_get, http_post_json, serialize_server_processes, AppHarness, ServerProcess};
 
 fn seed_metric(state: &AppState) -> u64 {
     let mut props = Props::new();
@@ -74,6 +74,7 @@ fn seed_metric(state: &AppState) -> u64 {
 
 #[test]
 fn server_restart_then_write_recovers_without_corrupting_wal() {
+    let _serial = serialize_server_processes();
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
 
@@ -116,6 +117,7 @@ fn server_restart_then_write_recovers_without_corrupting_wal() {
 
 #[test]
 fn server_graceful_shutdown_flushes_metrics_and_recovers() {
+    let _serial = serialize_server_processes();
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
     let mut server = ServerProcess::start(&data_dir, true).expect("start server");
@@ -209,6 +211,7 @@ fn server_graceful_shutdown_flushes_metrics_and_recovers() {
 
 #[test]
 fn checkpoint_job_reports_actual_snapshot_commit_seq() {
+    let _serial = serialize_server_processes();
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
     let mut server =
@@ -418,6 +421,7 @@ async fn no_workers_manual_flush_is_synchronous_and_records_failures() {
 
 #[test]
 fn directory_lock_rejects_second_server_and_reclaims_after_sigkill() {
+    let _serial = serialize_server_processes();
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
     let mut first = ServerProcess::start(&data_dir, true).expect("first server");
@@ -459,6 +463,7 @@ fn directory_lock_rejects_second_server_and_reclaims_after_sigkill() {
 
 #[test]
 fn server_no_workers_manual_run_reports_terminal_result() {
+    let _serial = serialize_server_processes();
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
     let mut server = ServerProcess::start(&data_dir, true).expect("server without workers");

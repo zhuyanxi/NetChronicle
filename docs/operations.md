@@ -17,10 +17,10 @@ are in [`docs/api.md`](api.md); configuration precedence is summarised in the
 - **CORS is disabled by default.** The console is a server-side BFF (the browser talks only to the
   console), so no CORS headers are needed for it. Set `NC_CORS_ORIGINS` only for a browser client
   that calls the API cross-origin directly; see [CORS and browser clients](#cors-and-browser-clients).
-- **Resource limits are opt-in except the body ceiling and a 30 s request timeout.** Existing
-  `NC_MAX_BODY_BYTES` (32 MiB default) and per-query `limit` caps remain in force; set
-  `NC_RATE_LIMIT_RPS`, `NC_MAX_IN_FLIGHT`, `NC_REQUEST_TIMEOUT_MS` as appropriate for the
-  deployment.
+- **The body ceiling and a 30 s request deadline are on by default; rate limiting and the
+  concurrency gate are opt-in.** Existing `NC_MAX_BODY_BYTES` (32 MiB default) and per-query
+  `limit` caps remain in force; tune `NC_REQUEST_TIMEOUT_MS` (`0` disables) and opt in with
+  `NC_RATE_LIMIT_RPS` / `NC_MAX_IN_FLIGHT` as appropriate for the deployment.
 
 ## Security configuration
 
@@ -67,10 +67,16 @@ The console process reads all backend credentials itself; the browser never rece
 |---|---|---|
 | `NC_API_URL` | `http://127.0.0.1:8080` | Backend base URL used server-side |
 | `NC_API_TOKEN` | unset | Optional bearer token attached by the console to backend requests. Must match the backend's token. Do not expose via `HOST`/public env or browser |
-| `NC_API_CONNECT_TIMEOUT_MS` | `3000` | TCP/TLS connect timeout (positive ms; invalid falls back to default with a stderr warning) |
-| `NC_API_TIMEOUT_MS` | `15000` | Whole-request timeout for console → backend calls |
-| `NC_JOB_WAIT_MS` | `5000` | How long the `/jobs` page polls a queued run before showing the “still running” flash |
-| `NC_CONSOLE_ALLOWED_ORIGINS` | unset | Extra origins (comma-separated `scheme://host[:port]`) allowed to POST forms when the console is behind a reverse proxy whose Host/Origin differ; by default POSTs must be same-host |
+| `NC_API_CONNECT_TIMEOUT_MS` | `3000` | TCP/TLS connect timeout, positive integer `100..=600000` ms; invalid or out-of-range falls back to the default with a stderr warning |
+| `NC_API_TIMEOUT_MS` | `15000` | Whole-request timeout for console → backend calls, `100..=600000` ms; invalid falls back with a warning |
+| `NC_JOB_WAIT_MS` | `5000` | How long the `/jobs` page polls a queued run before showing the “still running” flash, `100..=600000` ms; invalid falls back with a warning |
+| `NC_CONSOLE_ALLOWED_ORIGINS` | unset | Extra origins allowed to POST forms when the console is behind a reverse proxy whose Host/Origin differ: comma-separated full origins (`https://console.example.com`) or bare authorities (`console.example.com:8443`); by default POSTs must be same-host |
+
+The `/api` page links to Swagger UI, the OpenAPI JSON and the health probes using the backend
+`NC_API_URL`. On the default loopback stack these are reachable; if the browser cannot reach the
+backend (remote/gateway deployment), proxy those paths at the gateway or open them from an
+operator host. Swagger UI has no bearer `securityScheme`, so when `NC_API_TOKEN` is set its **Try
+it out** cannot attach the token — use curl or your own HTTP client with `Authorization: Bearer`.
 
 The console's state-changing requests (`POST /theme`, `/write`, `/jobs`) have an **Origin /
 Sec-Fetch-Site CSRF guard**: a present `Origin` must match the request Host (or the optional
@@ -113,9 +119,11 @@ Readiness is re-evaluated on each `/ready` (and `/health`) call:
 2. **storage** — reads the graph snapshot if present and validates magic/length/CRC; scans the WAL
    header and frames; checks every catalogued metric segment file still exists. Corrupt snapshot,
    WAL magic/frame/truncated tail, or a missing segment file adds a `storage.issues` entry → not
-   ready. (The `/ready` probe reads these files on a blocking thread; do not poll it at
-   sub-second frequency on very large data sets. A torn WAL tail — for example left by an unclean
-   crash — is reported here; startup recovery truncates it.)
+   ready, and every catalogued metric segment file must still exist. Segment **contents** are not
+   re-checksummed by the probe — a corrupt segment body surfaces on access (503/500) or at the
+   next startup reconciliation. (The `/ready` probe reads snapshot/WAL on a blocking thread; do
+   not poll it at sub-second frequency on very large data sets. A torn WAL tail — for example
+   left by an unclean crash — is reported here; startup recovery truncates it.)
 3. **metrics** — the startup metric reconciliation verdict (`metrics_reconciliation.issues`); a
    quarantined corrupt segment leaves `/ready` unready and `/health` degraded, while queries for
    surviving data continue.
@@ -140,7 +148,7 @@ for compatibility and reports the same `ready` flag in the body.
 ## Observability
 
 - **Access logs**: every request emits one structured `tracing` event (`http request`) with
-  `request_id`, `method`, `path`, `route` (templated), `status`, `duration_ms`, `peer` and `route`;
+  `request_id`, `method`, `path`, `route` (templated), `status`, `duration_ms` and `peer`;
   auth headers and tokens are never logged. Set `NC_LOG` (e.g. `info,netchronicle=debug`).
 - **Request id**: all responses (including errors, `/metrics`, and middleware refusals) carry
   `x-request-id`, a fresh 32-hex identifier; include it in bug reports and search by it in logs.
@@ -184,8 +192,9 @@ for compatibility and reports the same `ready` flag in the body.
 **Data layout** (`--data-dir`, default `./netchronicle-data`):
 
 ```text
-data.lock                  # exclusive single-writer lock (holds owner PID while serve runs)
+data.lock                  # root exclusive single-writer lock (holds owner PID while serve runs)
 meta.db (+ -wal/-shm)      # SQLite catalog: ids, symbols, series, segment rows, jobs, leases
+engine/data.lock           # engine-level lock (defence in depth for embedders; role=engine)
 engine/graph/snapshot.ncs  # newest graph checkpoint (atomic rename, CRC)
 engine/graph/graph.wal     # commits since that checkpoint
 engine/metrics/seg-*.ncm   # immutable compressed metric segments (+ sidecars)
@@ -245,7 +254,7 @@ restart metrics come from flushed segments and `GET /v1/changes` reports a gap f
 
 ## Upgrade procedure
 
-1. Read the release notes and back up the data directory (above).
+1. Read the [release notes/CHANGELOG](../CHANGELOG.md) and back up the data directory (above).
 2. Stop the server gracefully and confirm exit; replace the binary and (for the console) the asset
    bundle; keep the old binary + backup until verification.
 3. Start the new binary with the same data dir (single writer) and wait for
@@ -253,8 +262,10 @@ restart metrics come from flushed segments and `GET /v1/changes` reports a gap f
    `/v1/stats` for expected counts; run smoke tests: `examples/smoke.sh` on a fresh dir or
    `frontend/scripts/smoke.sh` for the console stack.
 4. If a downgrade is needed, stop the server first and restore the matching pre-upgrade data backup;
-   do not run an older binary against a data directory written by a newer format. The schema/WAL
-   formats are documented as versioned; snapshot format mismatches fail startup rather than being
-   silently reinterpreted.
+   do not run an older binary against a data directory written by a newer format. Snapshot, WAL
+   and metric-segment containers carry format versions/checksums and reject mismatches at load;
+   the SQLite `schema_meta.version` value is informational only (it is not validated/migrated on
+   open), so downgrade protection relies on this backup/restore procedure, not on an automatic
+   schema-version check.
 5. Re-check Prometheus scraping (`/metrics`), logs/`x-request-id`, and reverse-proxy auth for the
    console. Keep `NC_API_TOKEN` only in process environments.

@@ -27,6 +27,7 @@ MARKDOWN_GLOBS = [
     "README.md",
     "README.zh-CN.md",
     "CONTRIBUTING.md",
+    "CHANGELOG.md",
     "docs/**/*.md",
     "frontend/README.md",
     "frontend/docs/**/*.md",
