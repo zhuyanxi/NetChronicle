@@ -23,9 +23,9 @@ PATH     在时间约束下，查找两个容器之间的路径
 
 ## 发布状态
 
-**v0.2 发布候选 / 内部预览——尚非生产就绪。** 在发布 tag 之前 workspace 版本仍为 `0.1.0`。本轮 remediations
-NC-001–NC-022 已为候选收口：P0/P1 正确性与持久性、P2 性能/CI/安全/运维，以及前端、网站与文档收口。行为变化、
-升级说明与已知限制见 [CHANGELOG.md](CHANGELOG.md)；发布 gate 与证据见 [docs/release-checklist.md](docs/release-checklist.md)；
+**v0.3.0 / 内部预览——尚非生产就绪。** workspace、console 与资源包版本均为 `0.3.0`，发布 tag 为 `v0.3.0`。
+本版本包含已完成的 NC-001–NC-022 修复，以及多租户、console OIDC、catalog v2 指标修订、HTTP 指标 ACK 落盘与有界压缩。
+行为变化、升级说明与已知限制见 [CHANGELOG.md](CHANGELOG.md)；当前发布 gate 与证据见 [docs/release-v0.3.0.md](docs/release-v0.3.0.md)；
 部署/备份/安全见 [docs/operations.md](docs/operations.md)；完整任务记录与 Backlog 见
 [docs/remediation-tasks.md](docs/remediation-tasks.md)。
 

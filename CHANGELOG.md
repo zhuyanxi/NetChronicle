@@ -4,11 +4,13 @@ All notable changes to NetChronicle are recorded here. This project follows a li
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style; versions are release candidates
 until explicitly tagged.
 
-## [Unreleased] — 2026-12-19
+## [v0.3.0] — 2026-12-19
 
-**Status: worktree work, not part of the v0.2 release gate.** This entry records the
-multi-tenant, OIDC and metric-revision work in this checkout. The repository version remains
-`0.1.0` and no release label or tag has been created for these changes.
+**Status: internal preview / limited pilot — not production-ready.** This release includes the
+complete NC-001–NC-022 remediation programme from the v0.2 release candidate plus the
+multi-tenant, OIDC and metric-revision work below. The workspace, console and asset-bundle
+versions are now `0.3.0`; the release is identified by the `v0.3.0` tag. The
+[v0.3.0 gate](docs/release-v0.3.0.md) records the evidence and remaining sign-off items.
 
 ### Added
 
@@ -48,8 +50,9 @@ multi-tenant, OIDC and metric-revision work in this checkout. The repository ver
   buffered-only acknowledgement.
 - Backend **253** default / **326** all-features tests pass, frontend **106** tests pass, and
   fmt plus clippy (`-D warnings`) are clean in both workspaces. `scripts/test-tenancy.mjs`,
-  the link checker (249 targets) and benchmark smoke (115/116; the RSS probe is unavailable
-  in this sandbox) were run. Tenant/OIDC browser e2e and CI jobs for these paths are not yet
+  the link checker (255 targets) and benchmark smoke (115/116; the RSS probe is unavailable
+  in this sandbox) were run. Backend tests also pass on MSRV 1.88.0, and the release binary
+  reports `netchronicle 0.3.0`. Tenant/OIDC browser e2e and CI jobs for these paths are not yet
   wired up, and hosted CI has not observed this worktree.
 
 ## [v0.2 release candidate] — 2026-12-19

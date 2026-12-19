@@ -1,5 +1,8 @@
 # Release gate — v0.2 release candidate
 
+> **Historical record.** The current release is v0.3.0; see [docs/release-v0.3.0.md](release-v0.3.0.md)
+> for the active gate and evidence.
+
 **Date:** 2026-12-19 (Asia/Shanghai) · **Candidate:** workspace version `0.1.0`, release label
 `v0.2 release candidate` · **Baseline commit:** `e8fa5bc` (NC-021) plus the NC-022 documentation,
 test-harness and small contract-fix changes in this worktree (no tag created yet).

@@ -30,12 +30,12 @@ samples currently stored in the requested valid-time window.
 
 ## Release status
 
-**v0.2 release candidate / internal preview — not production-ready.** The workspace version stays
-`0.1.0` until the release tag. The remediation plan NC-001–NC-022 is complete for this candidate:
-P0/P1 correctness and durability work, the P2 performance/CI/security/operations items, and the
-frontend/website/docs closure. Read [CHANGELOG.md](CHANGELOG.md) for behaviour changes, upgrade notes
-and known limitations, [docs/release-checklist.md](docs/release-checklist.md) for the recorded
-release gate and evidence, [docs/operations.md](docs/operations.md) for deployment/backup/security,
+**v0.3.0 / internal preview — not production-ready.** The workspace, console and asset-bundle
+versions are `0.3.0`, identified by the `v0.3.0` tag. This release contains the completed
+NC-001–NC-022 remediation programme plus multi-tenancy, console OIDC, catalog v2 metric
+revisions, durable HTTP metric ACK and bounded compaction. Read [CHANGELOG.md](CHANGELOG.md) for
+behaviour changes, upgrade notes and known limitations, [docs/release-v0.3.0.md](docs/release-v0.3.0.md)
+for the current release gate and evidence, [docs/operations.md](docs/operations.md) for deployment/backup/security,
 and [docs/remediation-tasks.md](docs/remediation-tasks.md) for the completed task record and
 Backlog.
 
