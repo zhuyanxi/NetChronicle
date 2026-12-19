@@ -200,7 +200,7 @@ impl VersionChain {
     /// in `/v1/stats`).
     ///
     /// Disappearance markers are anchor boundaries for reconstruction
-    /// ([`Self::is_anchor`]) but are not counted here; see [`Self::absent_count`].
+    /// ([`VersionBody::is_anchor`]) but are not counted here; see [`Self::absent_count`].
     pub fn anchor_count(&self) -> usize {
         self.versions
             .iter()

@@ -232,10 +232,10 @@ fn layout_component(members: &[usize], adjacency: &[Vec<usize>], w: f64, h: f64)
     let mut edges: Vec<(usize, usize)> = Vec::new();
     for (i, &global) in members.iter().enumerate() {
         for &neighbor in &adjacency[global] {
-            if let Some(&j) = local_index.get(&neighbor) {
-                if i < j {
-                    edges.push((i, j));
-                }
+            if let Some(&j) = local_index.get(&neighbor)
+                && i < j
+            {
+                edges.push((i, j));
             }
         }
     }
@@ -248,13 +248,7 @@ fn layout_component(members: &[usize], adjacency: &[Vec<usize>], w: f64, h: f64)
         .map(|i| {
             let angle =
                 std::f64::consts::TAU * (i as f64) / (n as f64) - std::f64::consts::FRAC_PI_2;
-            let ring = if n <= 6 {
-                1.0
-            } else if i % 2 == 0 {
-                1.0
-            } else {
-                0.72
-            };
+            let ring = if n <= 6 || i % 2 == 0 { 1.0 } else { 0.72 };
             Point {
                 x: center.x + radius * ring * angle.cos(),
                 y: center.y + radius * ring * angle.sin(),

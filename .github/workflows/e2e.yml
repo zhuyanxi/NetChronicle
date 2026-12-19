@@ -1,0 +1,135 @@
+name: E2E (scheduled / manual)
+
+# Browser end-to-end suite for the console.
+#
+# Policy: Playwright is NOT a required pull-request gate. PRs get the Rust test
+# suites plus the frontend HTTP smoke suite in ci.yml; E2E runs weekly and on
+# demand so the 47-test real-browser flow (writes, charts, dialogs, mobile nav,
+# screenshots) is still exercised before a release.
+#
+# Run it locally with:
+#   cd frontend/e2e && npm ci
+#   cd frontend && ./scripts/e2e.sh
+#
+# The suite uses Playwright's `channel: "chrome"` (system Google Chrome, no
+# Playwright browser download). ubuntu-latest ships Google Chrome; the guard
+# step below fails early with an install hint if it is missing. A dependency
+# on it is intentional: this mirrors the documented local Chrome requirement.
+on:
+  schedule:
+    # Weekly, Sunday 04:00 UTC.
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  e2e:
+    name: e2e (Playwright + system Chrome)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.99.1
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/e2e/package-lock.json
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # stack.sh builds the release backend (if missing), the debug console and
+      # its asset bundle, seeds the canonical scenario and runs the Playwright
+      # specs. Cache the backend, console and bundler-helper targets.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e
+          workspaces: |
+            . -> target
+            frontend -> target
+            frontend/tools/bundle -> target
+
+      # Guard: Playwright is configured with channel "chrome", so it needs a
+      # system Google Chrome. GitHub's ubuntu-latest image includes it. If a
+      # future image drops it, install Chrome before this step, e.g.:
+      #   wget -q -O - https://dl.google.com/linux/linux_signing_key.pub \
+      #     | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
+      #   echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] \
+      #     http://dl.google.com/linux/chrome/deb/ stable main" \
+      #     | sudo tee /etc/apt/sources.list.d/google-chrome.list
+      #   sudo apt-get update && sudo apt-get install -y google-chrome-stable
+      - name: Require system Google Chrome
+        run: |
+          if command -v google-chrome >/dev/null 2>&1; then
+            google-chrome --version
+          elif command -v google-chrome-stable >/dev/null 2>&1; then
+            google-chrome-stable --version
+          else
+            echo "::error::Google Chrome is required for Playwright (channel: chrome)."
+            echo "ubuntu-latest ships Google Chrome; on a minimal image install google-chrome-stable."
+            exit 1
+          fi
+
+      - name: Install e2e dependencies
+        working-directory: frontend/e2e
+        run: npm ci
+
+      # bundle.sh (and the debug console build inside it) calls cargo without
+      # --locked; assert both workspace lockfiles are current before building.
+      - name: Verify lockfiles are up to date
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo metadata --locked --manifest-path frontend/Cargo.toml --format-version 1 > /dev/null
+
+      - name: Build backend (release)
+        run: cargo build --release --locked --bin netchronicle
+
+      - name: Build console and asset bundle
+        working-directory: frontend
+        run: ./scripts/bundle.sh
+
+      # Runs all browser specs against a fresh seeded stack on free ports and
+      # tears it down afterwards. Playwright writes artifacts to
+      # frontend/e2e/test-results and refreshes frontend/docs/screenshots.
+      - name: Run Playwright suite
+        working-directory: frontend
+        run: ./scripts/e2e.sh
+
+      - name: Upload Playwright test results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-test-results
+          path: frontend/e2e/test-results
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload stack logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-stack-logs
+          path: /tmp/netchronicle-console-run/*.log
+          if-no-files-found: ignore
+          retention-days: 14

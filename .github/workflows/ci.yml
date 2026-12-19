@@ -1,0 +1,239 @@
+name: CI
+
+# Required gates for every push to main and every pull request.
+# Browser E2E is deliberately NOT here: Playwright runs weekly / on demand in
+# e2e.yml. PRs are covered by the Rust suites and the frontend HTTP smoke test.
+#
+# Toolchains (decided in NC-019):
+#   * backend workspace: MSRV 1.88.0, plus current 1.99.1 for fmt/clippy/rustdoc
+#     and a second full test pass;
+#   * frontend workspace (separate Cargo workspace, edition 2024): Rust 1.99.1,
+#     Node 24, Python 3 for the smoke/seed scripts.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push/PR update supersedes the previous run for the same ref.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  backend:
+    name: backend (${{ matrix.label }}, Rust ${{ matrix.rust }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust: "1.88.0"
+            label: MSRV
+          - rust: "1.99.1"
+            label: current
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust ${{ matrix.rust }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: backend-${{ matrix.rust }}
+
+      # The MSRV job only proves that the locked dependency graph builds and
+      # the tests pass on 1.88.0. Formatting, lints and docs are checked once,
+      # on the current toolchain.
+      - name: Check formatting
+        if: matrix.rust == '1.99.1'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (warnings are errors)
+        if: matrix.rust == '1.99.1'
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Rustdoc (warnings are errors)
+        if: matrix.rust == '1.99.1'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+
+      - name: Test workspace (default features)
+        run: cargo test --workspace --locked
+
+      - name: Test workspace (all features, incl. fault injection)
+        run: cargo test --workspace --all-features --locked
+
+  frontend:
+    name: frontend (Rust 1.99.1, Node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.99.1
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          components: rustfmt, clippy
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The job builds both Cargo workspaces: the root backend (release binary
+      # used by smoke.sh) and the console plus its bundler helper under
+      # frontend/. Cache all three target directories.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: frontend
+          workspaces: |
+            . -> target
+            frontend -> target
+            frontend/tools/bundle -> target
+
+      - name: Show toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          node --version
+          npm --version
+          python3 --version
+          curl --version | head -n 1
+
+      - name: Check frontend formatting
+        working-directory: frontend
+        run: cargo fmt --all -- --check
+
+      - name: Frontend clippy (warnings are errors)
+        working-directory: frontend
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Frontend tests
+        working-directory: frontend
+        run: cargo test --locked
+
+      # Build the release backend with --locked before the scripts run, so
+      # stack.sh finds it and does not fall back to an unlocked cargo build.
+      - name: Build backend (release)
+        run: cargo build --release --locked --bin netchronicle
+
+      - name: Build console and asset bundle
+        working-directory: frontend
+        run: ./scripts/bundle.sh
+
+      # scripts/smoke.sh brings up a seeded, isolated stack on free ports
+      # (python3 + curl are required) and runs 214 HTTP checks, then tears it
+      # down. It only runs the HTTP smoke suite; Playwright lives in e2e.yml.
+      - name: HTTP smoke test
+        working-directory: frontend
+        run: ./scripts/smoke.sh
+
+  benchmark-smoke:
+    name: benchmark smoke (Rust 1.99.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.99.1
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: benchmark-smoke
+
+      # bench.sh invokes `cargo run --release` without --locked, so build the
+      # same example with --locked first: a stale lockfile fails here and the
+      # release build is warmed for the script.
+      - name: Build benchmark example (release, locked)
+        run: cargo build --release --locked -p nc-core --example bench
+
+      # Smoke profile exercises every benchmark routine and asserts 116/116
+      # sanity checks; the script exits non-zero on failure. The full profile
+      # is manual only and is used deliberately to refresh
+      # docs/performance-baseline.json.
+      - name: Run benchmark smoke profile
+        run: ./scripts/bench.sh --profile smoke
+
+      - name: Upload benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-smoke-report
+          path: target/bench/performance-smoke.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  links:
+    name: links (docs / website / examples)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check relative links
+        run: python3 scripts/check-links.py
+
+  summary:
+    name: CI summary
+    if: always()
+    needs: [backend, frontend, benchmark-smoke, links]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Single aggregate check: green only when every required gate above
+      # succeeded. Branch protection can require this job (or all of them).
+      - name: Require all required gates to succeed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          failed = {}
+          for job, data in needs.items():
+              result = data.get("result")
+              print(f"{job}: {result}")
+              if result != "success":
+                  failed[job] = result
+          if failed:
+              print("Required CI gates did not all succeed:", failed, file=sys.stderr)
+              sys.exit(1)
+          print("All required CI gates passed.")
+          PY

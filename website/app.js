@@ -6,8 +6,9 @@ const translations = {
     heroKicker: "TEMPORAL PROPERTY GRAPH / INFRASTRUCTURE OBSERVABILITY",
     heroTitle: "NetChronicle",
     heroSubhead: "Infrastructure topology with a memory.",
-    heroBody: "Keep entity lifetimes, relationship history, and edge telemetry in one time-aware query surface.",
+    heroBody: "Keep entity lifetimes, relationship history, and edge telemetry in one time-aware query surface. This site is a static documentation browser; the live, interactive UI is the Topcoat console in frontend/.",
     heroDocs: "Explore the docs",
+    heroConsole: "Open the console guide",
     heroExamples: "Open the examples",
     sceneStamp: "Historical topology / time scrubber",
     timelineLabel: "VALID TIME",
@@ -36,15 +37,21 @@ const translations = {
     catalogDescription: "IDs, series symbols, segment references and worker state.",
     architectureNote: "Graph state and metric points live outside SQLite. The catalog tracks how to find them.",
     readArchitecture: "Read the architecture",
-    startKicker: "GET A RUNNING ENGINE",
-    startTitle: "Start local. Explore the real API.",
-    startBody: "The repository includes a one-command demo and a PowerShell smoke test that writes a complete sweep, then exercises all five temporal queries.",
+    startKicker: "START THE ENGINE OR THE CONSOLE",
+    startTitle: "Start the engine. Open the console.",
+    startBody: "This site only reads repository files. The full interactive UI is the Topcoat console; the quick start below builds the engine, seeds the 2024 demo scenario and prints the console and backend URLs. The API-only smoke tests seed one small sweep and assert the five query shapes.",
     startDocs: "Read the HTTP API",
-    terminalLabel: "QUICK START",
+    startConsole: "Open the console guide",
+    startSmoke: "Browse the smoke tests",
+    engineTerminalLabel: "ENGINE QUICK START",
+    engineTerminalTag: "Rust / CLI",
+    consoleTerminalLabel: "CONSOLE QUICK START",
+    consoleTerminalTag: "Topcoat / frontend",
     docsEyebrow: "SOURCE DOCUMENTS",
     docsTitle: "Documentation",
-    docsIntro: "Browse the project README, API contract, storage architecture, and the complete design research. These pages read directly from the repository files.",
+    docsIntro: "Browse the project README, API contract, storage architecture, console guide, and the complete design research. These pages read directly from the repository files; the live interactive UI is the Topcoat console.",
     groupProject: "PROJECT",
+    groupConsole: "CONSOLE",
     groupReference: "REFERENCE",
     groupResearch: "DESIGN RESEARCH",
     sourceFile: "SOURCE FILE",
@@ -53,16 +60,19 @@ const translations = {
     loadError: "Could not load this file. Open the site through a local HTTP server from the repository root.",
     examplesEyebrow: "WORKING INPUTS",
     examplesTitle: "Examples",
-    examplesIntro: "Inspect the exact collector payload and smoke test shipped with the repository. Select a file to view or copy it.",
+    examplesIntro: "Inspect the exact collector payload and both API-only smoke tests shipped with the repository. Select a file to view or copy it; for the full interactive UI, open the console guide.",
     exampleGuide: "Usage notes",
     exampleSweep: "30-second sweep",
     exampleSmoke: "PowerShell smoke test",
-    exampleGuideDesc: "Run order and endpoint expectations",
+    exampleSmokeSh: "Bash smoke test",
+    exampleGuideDesc: "Run order, data dir and smoke test comparison",
     exampleSweepDesc: "Four entities, call edges and metric arrays",
-    exampleSmokeDesc: "Seeds the server and checks temporal queries",
+    exampleSmokeDesc: "Readiness wait, seed and strict query assertions",
+    exampleSmokeShDesc: "Same assertions with bash and Python 3",
     copy: "Copy",
     copied: "Copied to clipboard",
     copyFailed: "Clipboard unavailable",
+    consoleGuide: "Console guide",
     footerText: "Temporal graph storage for infrastructure observability.",
     footerLicense: "Apache-2.0",
     canvasLayer: ["Namespace", "Workload", "Pod", "Container"],
@@ -76,8 +86,9 @@ const translations = {
     heroKicker: "时态属性图 / 基础设施可观测性",
     heroTitle: "NetChronicle",
     heroSubhead: "记得拓扑曾经是什么样的。",
-    heroBody: "在同一套时态查询中关联实体生命周期、关系历史与边上的遥测指标。",
+    heroBody: "在同一套时态查询中关联实体生命周期、关系历史与边上的遥测指标。本站是静态文档浏览页；真正可交互的完整界面是 frontend/ 中的 Topcoat 控制台。",
     heroDocs: "浏览项目文档",
+    heroConsole: "打开 Console 指南",
     heroExamples: "查看示例",
     sceneStamp: "历史拓扑 / 时间回溯",
     timelineLabel: "有效时间",
@@ -106,15 +117,21 @@ const translations = {
     catalogDescription: "ID、序列符号、数据段引用与后台任务状态。",
     architectureNote: "图状态和指标点不写入 SQLite；catalog 只记录如何定位它们。",
     readArchitecture: "阅读架构说明",
-    startKicker: "启动一个真实引擎",
-    startTitle: "本地启动，直接探索 API。",
-    startBody: "仓库包含一条命令运行的演示，以及 PowerShell 冒烟测试：写入一轮完整采样，再验证五类时态查询。",
+    startKicker: "启动引擎或控制台",
+    startTitle: "启动引擎，打开控制台。",
+    startBody: "本站只读取仓库文件。完整交互界面是 Topcoat 控制台——下方快速开始会构建引擎、写入 2024 演示场景，并打印控制台与后端地址。API-only 冒烟测试则写入一轮小规模采样，并断言五类查询的结果。",
     startDocs: "查看 HTTP API",
-    terminalLabel: "快速开始",
+    startConsole: "打开 Console 指南",
+    startSmoke: "浏览冒烟测试",
+    engineTerminalLabel: "引擎快速开始",
+    engineTerminalTag: "Rust / CLI",
+    consoleTerminalLabel: "控制台快速开始",
+    consoleTerminalTag: "Topcoat / frontend",
     docsEyebrow: "项目原始文档",
     docsTitle: "文档",
-    docsIntro: "浏览 README、HTTP API、存储架构和完整设计研究。页面直接读取仓库中的源文件。",
+    docsIntro: "浏览 README、HTTP API、存储架构、Console 指南和完整设计研究。页面直接读取仓库中的源文件；真正可交互的界面是 Topcoat 控制台。",
     groupProject: "项目说明",
+    groupConsole: "控制台",
     groupReference: "技术参考",
     groupResearch: "设计研究",
     sourceFile: "源文件",
@@ -123,16 +140,19 @@ const translations = {
     loadError: "无法读取文件。请从仓库根目录通过本地 HTTP 服务打开站点。",
     examplesEyebrow: "可运行的输入示例",
     examplesTitle: "示例",
-    examplesIntro: "查看仓库自带的采集请求和冒烟测试。选择文件即可阅读或复制。",
+    examplesIntro: "查看仓库自带的采集请求和两个 API-only 冒烟测试。选择文件即可阅读或复制；完整交互界面请打开 Console 指南。",
     exampleGuide: "使用说明",
     exampleSweep: "30 秒采样批次",
     exampleSmoke: "PowerShell 冒烟测试",
-    exampleGuideDesc: "请求顺序与接口约定",
+    exampleSmokeSh: "Bash 冒烟测试",
+    exampleGuideDesc: "运行顺序、数据目录与测试分工",
     exampleSweepDesc: "4 个实体、调用边和指标数组",
-    exampleSmokeDesc: "写入服务并验证时态查询",
+    exampleSmokeDesc: "就绪等待、写入与严格断言",
+    exampleSmokeShDesc: "bash + Python 3 的等价断言",
     copy: "复制",
     copied: "已复制到剪贴板",
     copyFailed: "剪贴板不可用",
+    consoleGuide: "Console 指南",
     footerText: "面向基础设施可观测性的时态图存储。",
     footerLicense: "Apache-2.0 许可证",
     canvasLayer: ["命名空间", "工作负载", "Pod", "容器"],
@@ -149,13 +169,15 @@ const documents = [
   { id: "research-synthesis", group: "research", path: "../docs/research/00-synthesis.md", title: { en: "Research synthesis", zh: "研究综合报告" }, hint: { en: "Design decisions", zh: "设计决策与经验" } },
   { id: "research-aeong", group: "research", path: "../docs/research/01-aeong.md", title: { en: "AeonG", zh: "AeonG 深度研究" }, hint: { en: "Storage architecture study", zh: "存储架构研究" } },
   { id: "research-aletheia", group: "research", path: "../docs/research/02-aletheiadb.md", title: { en: "AletheiaDB", zh: "AletheiaDB 深度研究" }, hint: { en: "Bitemporal graph study", zh: "双时态图研究" } },
-  { id: "research-vmware", group: "research", path: "../docs/research/03-vmware-temporal-graph.md", title: { en: "VMware temporal graph", zh: "VMware 时态图研究" }, hint: { en: "Domain model study", zh: "领域模型研究" } }
+  { id: "research-vmware", group: "research", path: "../docs/research/03-vmware-temporal-graph.md", title: { en: "VMware temporal graph", zh: "VMware 时态图研究" }, hint: { en: "Domain model study", zh: "领域模型研究" } },
+  { id: "console", group: "console", path: "../frontend/README.md", title: { en: "Console guide", zh: "Console 指南" }, hint: { en: "Topcoat console: start, pages, tests", zh: "Topcoat 控制台：启动、页面、测试" } }
 ];
 
 const examples = [
   { id: "guide", path: "../examples/README.md", format: "markdown", titleKey: "exampleGuide", hintKey: "exampleGuideDesc" },
   { id: "sweep", path: "../examples/sweep.json", format: "json", titleKey: "exampleSweep", hintKey: "exampleSweepDesc" },
-  { id: "smoke", path: "../examples/smoke.ps1", format: "powershell", titleKey: "exampleSmoke", hintKey: "exampleSmokeDesc" }
+  { id: "smoke", path: "../examples/smoke.ps1", format: "powershell", titleKey: "exampleSmoke", hintKey: "exampleSmokeDesc" },
+  { id: "smoke-sh", path: "../examples/smoke.sh", format: "bash", titleKey: "exampleSmokeSh", hintKey: "exampleSmokeShDesc" }
 ];
 
 const sourceCache = new Map();
@@ -200,6 +222,7 @@ function updateHeader(route) {
     <div class="footer-links">
       <a href="#docs/readme-en">README</a>
       <a href="#docs/api">${text("navDocs")}</a>
+      <a href="#docs/console">${text("consoleGuide")}</a>
       <span>${text("footerLicense")}</span>
     </div>`;
 }
@@ -211,6 +234,7 @@ function homeTemplate() {
     ? ["时刻快照", "窗口查询", "时态比较", "指标遍历", "代价路径"]
     : ["AS OF", "DURING", "DIFF", "TRAVERSE", "PATH"];
   const quickStart = "cargo build --release\n./target/release/netchronicle serve --data-dir ./nc-data --bind 127.0.0.1:8080";
+  const consoleQuickStart = "cd frontend\n./scripts/dev.sh\n# Console : http://127.0.0.1:<port>\n# Backend : http://127.0.0.1:<port>";
   return `
     <section class="home-hero" aria-labelledby="hero-title">
       <canvas class="hero-canvas" id="topology-canvas" aria-label="Interactive temporal graph showing Namespace, Workload, Pod and Container entities with changing call edges"></canvas>
@@ -221,6 +245,7 @@ function homeTemplate() {
         <p>${text("heroBody")}</p>
         <div class="hero-actions">
           <a class="button-primary" href="#docs/api">${text("heroDocs")} <span aria-hidden="true">-&gt;</span></a>
+          <a class="button-secondary" href="#docs/console">${text("heroConsole")} <span aria-hidden="true">-&gt;</span></a>
           <a class="button-secondary" href="#examples/sweep">${text("heroExamples")}</a>
         </div>
       </div>
@@ -281,11 +306,21 @@ function homeTemplate() {
           <span class="eyebrow"><span class="eyebrow-dot"></span>${text("startKicker")}</span>
           <h2 class="section-title">${text("startTitle")}</h2>
           <p>${text("startBody")}</p>
-          <a class="button-primary" href="#docs/api">${text("startDocs")} <span aria-hidden="true">-&gt;</span></a>
+          <div class="start-actions">
+            <a class="button-primary" href="#docs/api">${text("startDocs")} <span aria-hidden="true">-&gt;</span></a>
+            <a class="start-text-link" href="#docs/console">${text("startConsole")} <span aria-hidden="true">-&gt;</span></a>
+            <a class="start-text-link" href="#examples/smoke-sh">${text("startSmoke")} <span aria-hidden="true">-&gt;</span></a>
+          </div>
         </div>
-        <div class="terminal-block">
-          <div class="terminal-head"><span>${text("terminalLabel")}</span><span>Rust / CLI</span></div>
-          <pre><code>${escapeHtml(quickStart)}</code></pre>
+        <div class="terminal-stack">
+          <div class="terminal-block">
+            <div class="terminal-head"><span>${text("engineTerminalLabel")}</span><span>${text("engineTerminalTag")}</span></div>
+            <pre><code>${escapeHtml(quickStart)}</code></pre>
+          </div>
+          <div class="terminal-block">
+            <div class="terminal-head"><span>${text("consoleTerminalLabel")}</span><span>${text("consoleTerminalTag")}</span></div>
+            <pre><code>${escapeHtml(consoleQuickStart)}</code></pre>
+          </div>
         </div>
       </div>
     </section>`;
@@ -294,6 +329,7 @@ function homeTemplate() {
 function docsTemplate(selected) {
   const groups = [
     { key: "project", label: text("groupProject") },
+    { key: "console", label: text("groupConsole") },
     { key: "reference", label: text("groupReference") },
     { key: "research", label: text("groupResearch") }
   ];
@@ -454,6 +490,18 @@ function renderLink(label, rawHref, sourcePath) {
   return `<a href="${escapeHtml(url.href)}"${external ? ' target="_blank" rel="noopener noreferrer"' : ""}>${label}</a>`;
 }
 
+function renderImage(alt, rawHref, sourcePath) {
+  let url;
+  try {
+    url = new URL(rawHref.trim(), new URL(sourcePath, document.baseURI));
+  } catch (error) {
+    return escapeHtml(alt);
+  }
+  if (!["http:", "https:"].includes(url.protocol)) return escapeHtml(alt);
+  const source = escapeHtml(url.href);
+  return `<a href="${source}" target="_blank" rel="noopener"><img src="${source}" alt="${escapeHtml(alt)}" loading="lazy"></a>`;
+}
+
 function renderInline(raw, sourcePath) {
   const tokens = [];
   const preserve = (html) => {
@@ -461,6 +509,7 @@ function renderInline(raw, sourcePath) {
     return `\u0000${index}\u0000`;
   };
   let line = raw.replace(/`([^`]+)`/g, (_, code) => preserve(`<code>${escapeHtml(code)}</code>`));
+  line = line.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, href) => preserve(renderImage(alt, href, sourcePath)));
   line = escapeHtml(line);
   line = line.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, href) => preserve(renderLink(label, href, sourcePath)));
   line = line.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");

@@ -315,13 +315,13 @@ impl ApiClient {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let detail = self.job(job).await?;
-            if let Some(run) = detail.runs.into_iter().find(|run| run.id == run_id) {
-                if !matches!(
+            if let Some(run) = detail.runs.into_iter().find(|run| run.id == run_id)
+                && !matches!(
                     run.status.as_str(),
                     "queued" | "pending" | "running" | "claimed"
-                ) {
-                    return Ok(Some(run));
-                }
+                )
+            {
+                return Ok(Some(run));
             }
             if tokio::time::Instant::now() >= deadline {
                 return Ok(None);
@@ -380,11 +380,7 @@ impl ApiClient {
         &self,
         kind: &str,
         key: &str,
-        from: Option<&str>,
-        to: Option<&str>,
-        tx: Option<u64>,
-        cursor: Option<&str>,
-        limit: Option<usize>,
+        options: EntityHistoryQuery<'_>,
     ) -> Result<HistoryResponse, ApiError> {
         let path = format!(
             "/v1/entities/{}/{}/history",
@@ -392,19 +388,19 @@ impl ApiClient {
             encode_segment(key)
         );
         let mut query: Vec<(&str, String)> = Vec::new();
-        if let Some(from) = from.filter(|value| !value.trim().is_empty()) {
+        if let Some(from) = options.from.filter(|value| !value.trim().is_empty()) {
             query.push(("from", from.to_string()));
         }
-        if let Some(to) = to.filter(|value| !value.trim().is_empty()) {
+        if let Some(to) = options.to.filter(|value| !value.trim().is_empty()) {
             query.push(("to", to.to_string()));
         }
-        if let Some(tx) = tx {
+        if let Some(tx) = options.tx {
             query.push(("tx", tx.to_string()));
         }
-        if let Some(cursor) = cursor.filter(|value| !value.is_empty()) {
+        if let Some(cursor) = options.cursor.filter(|value| !value.is_empty()) {
             query.push(("cursor", cursor.to_string()));
         }
-        if let Some(limit) = limit {
+        if let Some(limit) = options.limit {
             query.push(("limit", limit.to_string()));
         }
         let value = self.get(&path, &query).await?;
@@ -488,6 +484,16 @@ struct ErrorBody {
     message: String,
 }
 
+/// Query options for `GET /v1/entities/{kind}/{key}/history`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EntityHistoryQuery<'a> {
+    pub from: Option<&'a str>,
+    pub to: Option<&'a str>,
+    pub tx: Option<u64>,
+    pub cursor: Option<&'a str>,
+    pub limit: Option<usize>,
+}
+
 /// Query parameters for `GET /v1/graph/as-of`.
 #[derive(Debug, Clone, Default)]
 pub struct AsOfQuery {
@@ -524,12 +530,12 @@ impl AsOfQuery {
         if let Some(cursor) = &self.cursor {
             pairs.push(("cursor", cursor.clone()));
         }
-        if self.metrics {
-            if let (Some(from), Some(to)) = (&self.from, &self.to) {
-                pairs.push(("metrics", "true".to_string()));
-                pairs.push(("from", from.clone()));
-                pairs.push(("to", to.clone()));
-            }
+        if self.metrics
+            && let (Some(from), Some(to)) = (&self.from, &self.to)
+        {
+            pairs.push(("metrics", "true".to_string()));
+            pairs.push(("from", from.clone()));
+            pairs.push(("to", to.clone()));
         }
         pairs
     }

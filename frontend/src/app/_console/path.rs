@@ -823,7 +823,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
     let state = context::<ConsoleState>(cx);
     let query = query_params::<PathQuery>(cx)?;
     let now = now_micros();
-    let (params, parse_error) = parse_params(&query, now);
+    let (params, parse_error) = parse_params(query, now);
     let has_selector = params.src.is_some() || params.dst.is_some();
     let loaded: Option<Result<PathLoaded, ApiError>> = if parse_error.is_some() || !has_selector {
         None

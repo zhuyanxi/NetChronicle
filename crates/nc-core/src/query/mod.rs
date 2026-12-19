@@ -1,8 +1,9 @@
 //! Query layer: AS OF, DURING, DIFF, TRAVERSE and PATH over the two planes.
 //!
 //! The engine is deliberately read-only and stateless: it borrows a
-//! [`GraphStore`] and a [`MetricStore`] for the duration of a query and owns no
-//! cache. That keeps concurrent readers from pinning memory, which is the
+//! [`crate::graph::store::GraphStore`] and a
+//! [`crate::metrics::store::MetricStore`] for the duration of a query and owns
+//! no cache. That keeps concurrent readers from pinning memory, which is the
 //! mistake that makes in-process temporal databases grow without bound after a
 //! few hours of incident investigation.
 

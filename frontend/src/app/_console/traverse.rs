@@ -448,15 +448,16 @@ fn parse_params(query: &TraverseQuery, now: i64) -> (TraverseParams, Option<Stri
                 None
             }
         };
-        if agg_ok && op_ok {
-            if let Some(value) = parsed_value {
-                predicate = Some(MetricPredicate {
-                    name: metric_input.clone(),
-                    agg: Some(agg_input.clone()),
-                    op: Some(op_input.clone()),
-                    value,
-                });
-            }
+        if agg_ok
+            && op_ok
+            && let Some(value) = parsed_value
+        {
+            predicate = Some(MetricPredicate {
+                name: metric_input.clone(),
+                agg: Some(agg_input.clone()),
+                op: Some(op_input.clone()),
+                value,
+            });
         }
     }
 
@@ -627,10 +628,10 @@ fn prepare_traverse(data: &TraverseLoaded, params: &TraverseParams) -> TraverseP
     for node in &response.nodes {
         if let Some(via) = node.via {
             via_child.entry(via).or_insert(node.id);
-            if node.path.len() >= 2 {
-                if let Some(parent) = node.path.get(node.path.len() - 2) {
-                    via_parent.entry(via).or_insert(*parent);
-                }
+            if node.path.len() >= 2
+                && let Some(parent) = node.path.get(node.path.len() - 2)
+            {
+                via_parent.entry(via).or_insert(*parent);
             }
         }
     }
@@ -657,7 +658,7 @@ fn prepare_traverse(data: &TraverseLoaded, params: &TraverseParams) -> TraverseP
                     .unwrap_or_else(|| format!("#{id}"))
             })
             .collect();
-        let via_href = node.via.map(|eid| edge_href(eid));
+        let via_href = node.via.map(edge_href);
         visited_rows.push(VisitedRow {
             id: node.id,
             depth: node.depth,
@@ -691,14 +692,10 @@ fn prepare_traverse(data: &TraverseLoaded, params: &TraverseParams) -> TraverseP
             edge_rows.push(TraversedEdgeRow {
                 id: eid,
                 rel_type: None,
-                from: parent
-                    .map(|id| label_of(id))
-                    .unwrap_or_else(|| "—".to_string()),
-                to: child
-                    .map(|id| label_of(id))
-                    .unwrap_or_else(|| "—".to_string()),
-                from_href: parent.and_then(|id| history_of(id)),
-                to_href: child.and_then(|id| history_of(id)),
+                from: parent.map(label_of).unwrap_or_else(|| "—".to_string()),
+                to: child.map(label_of).unwrap_or_else(|| "—".to_string()),
+                from_href: parent.and_then(history_of),
+                to_href: child.and_then(history_of),
                 metrics_href: edge_href(eid),
             });
         }
@@ -910,7 +907,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
     let state = context::<ConsoleState>(cx);
     let query = query_params::<TraverseQuery>(cx)?;
     let now = now_micros();
-    let (params, parse_error) = parse_params(&query, now);
+    let (params, parse_error) = parse_params(query, now);
     let has_start = params.start.is_some();
     let loaded: Option<Result<TraverseLoaded, ApiError>> = if parse_error.is_some() || !has_start {
         None

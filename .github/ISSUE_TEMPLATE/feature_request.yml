@@ -1,0 +1,61 @@
+name: Feature request
+description: Propose a new capability or an improvement to NetChronicle.
+title: "feat: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea. Describe the problem first — a concrete use case is more
+        useful than a preselected implementation. Remediation work uses NC-xxx ids
+        from `docs/remediation-tasks.md`.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what is missing or awkward today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: The behaviour or API you would like to see. Keep it concrete (commands, endpoints, examples).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you tried or other designs you considered.
+    validations:
+      required: false
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - nc-core (engine, storage, query)
+        - nc-meta (jobs, scheduler)
+        - nc-server (HTTP API, CLI)
+        - frontend console
+        - docs, website, examples
+        - CI, scripts, tooling
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Links, sketches, related tasks or issues. Do not include secrets or private data.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and docs before filing this request.
+          required: true
+        - label: This request contains no secrets, credentials, or private data.
+          required: true

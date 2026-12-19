@@ -95,7 +95,7 @@ cargo clippy -p nc-core --examples -- -D warnings
 ```
 
 The benchmark is **not** part of `cargo test`. `full` is a manual, deliberate run; `smoke` is the
-short manual/CI gate. Neither is wired into a CI workflow yet (NC-019 owns CI).
+short gate and runs in the CI `benchmark-smoke` job (NC-019, `.github/workflows/ci.yml`).
 
 ---
 
@@ -827,8 +827,10 @@ change was made apart from the liveness-only endpoint helper.
   debug `bundle.sh` asset bundle. Page *rendering* numbers are therefore pessimistic; the 9.06 s
   backend overlay and 54 MB `/metrics` picker are the real findings. The 15 s client timeout is a
   console-side setting (`frontend/src/client/mod.rs:142`).
-- **No CI wiring yet** (NC-019). `smoke` is a manual gate; `full` is manual only. The benchmark
-  adds no dependencies and does not touch `cargo test` semantics (it is an example target).
+- **CI wiring** (NC-019): the `benchmark-smoke` job runs `./scripts/bench.sh --profile smoke` on
+  every push/PR after a locked release example build; `full` stays manual only (refresh
+  `docs/performance-baseline.json` deliberately). The benchmark adds no dependencies and does
+  not touch `cargo test` semantics (it is an example target).
 
 ---
 
@@ -859,7 +861,7 @@ The lead synced the follow-up documentation after the baseline run:
   (10,050 entities / 100,000 relations / 218,050 versions; AS OF 106–134 ms, DURING 104 ms,
   overlay hotspot 612 ms engine / 9.06 s HTTP) and point at this page.
 - `docs/testing.md` adds the benchmark layer/entry points (`scripts/bench.sh --profile smoke|full`)
-  and the NC-015 regression record; CI wiring is still NC-019.
+  and the NC-015 regression record; CI wiring is in `.github/workflows/ci.yml` (`benchmark-smoke`).
 - `docs/remediation-tasks.md` NC-015 is marked completed with the baseline, 116/116 sanity count,
   console verdict and NC-016 thresholds.
 - No README/API/frontend contract changed by NC-015.

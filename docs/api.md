@@ -843,7 +843,10 @@ because they are derived from the persisted version bodies.
 
 Machine readable description of the surface: supported queries, endpoint groups, documentation
 resources, time unit and interval semantics. Also the socket smoke test
-(`curl .../v1/capabilities`).
+(`curl .../v1/capabilities`). For a complete API-only smoke run, use
+`examples/smoke.sh` (bash + Python 3) or `examples/smoke.ps1`; they seed
+`examples/sweep.json` from a fresh data directory and assert all five queries — see
+[examples/README.md](../examples/README.md).
 
 ```json
 {

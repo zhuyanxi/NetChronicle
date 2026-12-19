@@ -16,7 +16,9 @@ use topcoat::{
 use crate::client::models::{
     AsOfResponse, HistoryResponse, Node, PageMeta as PageInfo, PropChange, Props,
 };
-use crate::client::{ApiClient, ApiError, AsOfQuery, ConsoleState, encode_segment};
+use crate::client::{
+    ApiClient, ApiError, AsOfQuery, ConsoleState, EntityHistoryQuery, encode_segment,
+};
 use crate::components::{
     backend_error, error_status, kind_badge, page_header, prop_changes, prop_tags,
 };
@@ -115,7 +117,7 @@ struct TimelineData {
 
 enum HistoryPrepared {
     Picker(PickerData),
-    Timeline(TimelineData),
+    Timeline(Box<TimelineData>),
 }
 
 fn enc(value: &str) -> String {
@@ -268,15 +270,19 @@ fn parse_params(query: &HistoryQuery, now: i64) -> (HistoryParams, Option<String
 async fn load_history(api: &ApiClient, params: &HistoryParams) -> Result<HistoryLoaded, ApiError> {
     let kind = params.kind.clone().unwrap_or_default();
     let key = params.key.clone().unwrap_or_default();
+    let from = format_rfc3339(params.from_us);
+    let to = format_rfc3339(params.to_us);
     let response = api
         .entity_history(
             &kind,
             &key,
-            Some(&format_rfc3339(params.from_us)),
-            Some(&format_rfc3339(params.to_us)),
-            params.tx,
-            Some(params.cursor.as_str()),
-            params.limit,
+            EntityHistoryQuery {
+                from: Some(&from),
+                to: Some(&to),
+                tx: params.tx,
+                cursor: Some(params.cursor.as_str()),
+                limit: params.limit,
+            },
         )
         .await?;
     Ok(HistoryLoaded::History(response))
@@ -414,7 +420,7 @@ fn prepare_history(data: &HistoryLoaded, params: &HistoryParams, now: i64) -> Hi
                 });
             }
 
-            HistoryPrepared::Timeline(TimelineData {
+            HistoryPrepared::Timeline(Box::new(TimelineData {
                 kind,
                 key,
                 window_label,
@@ -431,7 +437,7 @@ fn prepare_history(data: &HistoryLoaded, params: &HistoryParams, now: i64) -> Hi
                 pager_first,
                 pager_previous,
                 pager_next,
-            })
+            }))
         }
     }
 }
@@ -441,7 +447,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
     let state = context::<ConsoleState>(cx);
     let query = query_params::<HistoryQuery>(cx)?;
     let now = now_micros();
-    let (params, parse_error) = parse_params(&query, now);
+    let (params, parse_error) = parse_params(query, now);
     let identity_ready = params.kind.is_some() && params.key.is_some();
     let loaded: Option<Result<HistoryLoaded, ApiError>> = if parse_error.is_some() {
         None

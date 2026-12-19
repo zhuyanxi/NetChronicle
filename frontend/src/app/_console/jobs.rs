@@ -198,7 +198,7 @@ async fn jobs_screen(
     now: i64,
 ) -> Result<impl View> {
     let mut runs = jobs.recent_runs.clone();
-    runs.sort_by(|left, right| right.id.cmp(&left.id));
+    runs.sort_by_key(|left| std::cmp::Reverse(left.id));
 
     let flash_timeout = flash.timeout;
     let flash_ran = flash.ran.clone().unwrap_or_default();

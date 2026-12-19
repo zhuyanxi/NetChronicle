@@ -508,7 +508,7 @@ impl Scheduler {
 
     /// Returns runs whose lease expired beyond the attempt budget to a failed
     /// terminal state. Runs that still have attempts left are simply claimable
-    /// again by [`claim`].
+    /// again by [`Self::claim`].
     pub fn reap_exhausted(&self, now_ms: i64, max_attempts: i64) -> NcResult<usize> {
         self.with_conn(|c| {
             let n = c

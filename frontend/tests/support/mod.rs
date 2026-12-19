@@ -333,17 +333,16 @@ pub fn start_mock(
                             break;
                         }
                         buffer.extend_from_slice(&chunk[..read]);
-                        if header_end.is_none() {
-                            if let Some(position) = find_header_end(&buffer) {
-                                header_end = Some(position);
-                                let text = String::from_utf8_lossy(&buffer[..position]);
-                                for line in text.lines() {
-                                    if let Some((name, value)) = line.split_once(':') {
-                                        if name.eq_ignore_ascii_case("content-length") {
-                                            content_length =
-                                                value.trim().parse::<usize>().unwrap_or(0);
-                                        }
-                                    }
+                        if header_end.is_none()
+                            && let Some(position) = find_header_end(&buffer)
+                        {
+                            header_end = Some(position);
+                            let text = String::from_utf8_lossy(&buffer[..position]);
+                            for line in text.lines() {
+                                if let Some((name, value)) = line.split_once(':')
+                                    && name.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_length = value.trim().parse::<usize>().unwrap_or(0);
                                 }
                             }
                         }
@@ -394,7 +393,7 @@ pub fn start_mock(
                         response.status,
                         reason,
                         response.content_type,
-                        response.body.as_bytes().len(),
+                        response.body.len(),
                         response.body
                     );
                     let _ = stream.write_all(payload.as_bytes()).await;

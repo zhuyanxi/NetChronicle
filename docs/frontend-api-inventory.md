@@ -52,6 +52,8 @@ Sources read: [README.md](../README.md), [docs/api.md](api.md), [docs/architectu
 > NC-016 (2026-12-18) added node→type adjacency indexes, O(1) symbol lookups, a bounded decoded
 > segment cache and page-local HTTP metric overlays. It changes performance only, not the API
 > contract or field shapes; the measured post-NC-016 results are in `docs/performance.md`.
+> NC-019/NC-020 (2026-12-19) changed CI/tooling, the static website and examples smoke only; the
+> console API surface and fixtures below are unchanged.
 
 ---
 

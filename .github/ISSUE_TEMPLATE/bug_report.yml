@@ -1,0 +1,82 @@
+name: Bug report
+description: Report a reproducible defect in the engine, console, docs, or tooling.
+title: "bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. A minimal reproduction and the exact commands/results
+        make fixes much faster. Please do not include secrets, credentials, or private data.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the defect.
+      placeholder: When I run ..., ... happens instead of ...
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, request bodies, or UI steps, including the data/seed setup.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen, and why (contract, docs, or invariant)?
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - nc-core (engine, storage, query)
+        - nc-meta (jobs, scheduler)
+        - nc-server (HTTP API, CLI)
+        - frontend console
+        - docs, website, examples
+        - CI, scripts, tooling
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Commit SHA or tag, e.g. output of `git rev-parse --short HEAD`.
+      placeholder: "747b1ad"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS/arch and toolchains (backend 1.88.0/1.99.1, frontend 1.99.1, Node 24, Chrome version for UI bugs).
+      placeholder: "macOS 15 arm64, rustc 1.99.1, Node 24.14, Chrome 143"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / output
+      description: Relevant test output, server logs, or screenshots. Redact secrets and private data.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and the testing docs before filing this report.
+          required: true
+        - label: This report contains no secrets, credentials, or private data.
+          required: true

@@ -216,8 +216,8 @@ enum GraphData {
     },
     Diff {
         response: DiffResponse,
-        before: AsOfResponse,
-        after: AsOfResponse,
+        before: Box<AsOfResponse>,
+        after: Box<AsOfResponse>,
     },
 }
 
@@ -300,8 +300,8 @@ async fn load_graph(api: &ApiClient, params: &GraphParams) -> Result<GraphData, 
             after.edges.sort_by_key(|edge| edge.id);
             Ok(GraphData::Diff {
                 response,
-                before,
-                after,
+                before: Box::new(before),
+                after: Box::new(after),
             })
         }
     }
@@ -502,16 +502,19 @@ fn overlay_edge_label(edge: &Edge, overlay: bool) -> String {
     edge.rel_type.clone()
 }
 
-fn as_of_graph(
-    response: &AsOfResponse,
-    params: &GraphParams,
-    refs: &HashMap<u64, NodeRef>,
-) -> (
+/// The node, edge, legend and empty-state inputs shared by every graph mode.
+type GraphInputs = (
     Vec<GraphNodeInput>,
     Vec<GraphEdgeInput>,
     Vec<LegendItem>,
     String,
-) {
+);
+
+fn as_of_graph(
+    response: &AsOfResponse,
+    params: &GraphParams,
+    refs: &HashMap<u64, NodeRef>,
+) -> GraphInputs {
     let at = format_rfc3339(response.as_of);
     let (from, to) = if params.overlay_active {
         (Some(params.mfrom.as_str()), Some(params.mto.as_str()))
@@ -529,7 +532,7 @@ fn as_of_graph(
     let edges: Vec<GraphEdgeInput> = response
         .edges
         .iter()
-        .filter_map(|edge| {
+        .map(|edge| {
             let src = refs.get(&edge.src);
             let dst = refs.get(&edge.dst);
             let tone =
@@ -541,15 +544,13 @@ fn as_of_graph(
             let label = overlay_edge_label(edge, params.overlay_active);
             let src_key = src.map(|n| n.key.as_str()).unwrap_or("?");
             let dst_key = dst.map(|n| n.key.as_str()).unwrap_or("?");
-            Some(
-                GraphEdgeInput::from_edge(edge, metrics_href(edge, src, dst, from, to))
-                    .with_label(label)
-                    .with_tone(tone)
-                    .with_aria(format!(
-                        "{} edge from {} to {}, open relation metrics",
-                        edge.rel_type, src_key, dst_key
-                    )),
-            )
+            GraphEdgeInput::from_edge(edge, metrics_href(edge, src, dst, from, to))
+                .with_label(label)
+                .with_tone(tone)
+                .with_aria(format!(
+                    "{} edge from {} to {}, open relation metrics",
+                    edge.rel_type, src_key, dst_key
+                ))
         })
         .collect();
     let legend = kind_legend(&response.nodes);
@@ -570,12 +571,7 @@ fn during_graph(
     response: &DuringResponse,
     refs: &HashMap<u64, NodeRef>,
     tx: Option<u64>,
-) -> (
-    Vec<GraphNodeInput>,
-    Vec<GraphEdgeInput>,
-    Vec<LegendItem>,
-    String,
-) {
+) -> GraphInputs {
     let at = format_rfc3339(response.window.to);
     let from = format_rfc3339(response.window.from);
     let to = format_rfc3339(response.window.to);
@@ -590,21 +586,16 @@ fn during_graph(
     let edges: Vec<GraphEdgeInput> = response
         .edges
         .iter()
-        .filter_map(|edge| {
+        .map(|edge| {
             let src = refs.get(&edge.src);
             let dst = refs.get(&edge.dst);
             let src_key = src.map(|n| n.key.as_str()).unwrap_or("?");
             let dst_key = dst.map(|n| n.key.as_str()).unwrap_or("?");
-            Some(
-                GraphEdgeInput::from_edge(
-                    edge,
-                    metrics_href(edge, src, dst, Some(&from), Some(&to)),
-                )
+            GraphEdgeInput::from_edge(edge, metrics_href(edge, src, dst, Some(&from), Some(&to)))
                 .with_aria(format!(
                     "{} edge from {} to {}, open relation metrics",
                     edge.rel_type, src_key, dst_key
-                )),
-            )
+                ))
         })
         .collect();
     let legend = kind_legend(&response.nodes);
@@ -627,13 +618,7 @@ fn diff_graph(
     before: &AsOfResponse,
     after: &AsOfResponse,
     tx: Option<u64>,
-) -> (
-    Vec<GraphNodeInput>,
-    Vec<GraphEdgeInput>,
-    Vec<LegendItem>,
-    String,
-    BTreeMap<u64, NodeRef>,
-) {
+) -> (GraphInputs, BTreeMap<u64, NodeRef>) {
     let t1 = format_rfc3339(response.t1);
     let t2 = format_rfc3339(response.t2);
 
@@ -793,7 +778,7 @@ fn diff_graph(
     } else {
         String::new()
     };
-    (nodes, edges, legend, empty, refs)
+    ((nodes, edges, legend, empty), refs)
 }
 
 /// Builds a `/graph` URL for `mode` with all filters, optionally carrying a
@@ -943,7 +928,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
     let state = context::<ConsoleState>(cx);
     let query = query_params::<GraphQuery>(cx)?;
     let now = now_micros();
-    let (params, parse_error) = parse_params(&query, now);
+    let (params, parse_error) = parse_params(query, now);
     let loaded: Option<Result<GraphData, ApiError>> = if parse_error.is_some() {
         None
     } else {
@@ -1571,7 +1556,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
 
                         }
                         GraphData::Diff { response, before, after } => {
-                            let (nodes, edges, legend, empty_message, refs) =
+                            let ((nodes, edges, legend, empty_message), refs) =
                                 diff_graph(response, before, after, response.tx);
                             let t1 = format_rfc3339(response.t1);
                             let t2 = format_rfc3339(response.t2);

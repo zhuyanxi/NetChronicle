@@ -2,6 +2,9 @@
 
 [简体中文](README.zh-CN.md)
 
+[![CI](https://github.com/zhuyanxi/NetChronicle/actions/workflows/ci.yml/badge.svg)](https://github.com/zhuyanxi/NetChronicle/actions/workflows/ci.yml)
+[![E2E (weekly)](https://github.com/zhuyanxi/NetChronicle/actions/workflows/e2e.yml/badge.svg)](https://github.com/zhuyanxi/NetChronicle/actions/workflows/e2e.yml)
+
 **A temporal property graph database built for infrastructure observability.**
 
 NetChronicle stores three things that most systems keep apart — *when an entity existed*,
@@ -356,14 +359,24 @@ docs/
   api.md, architecture.md
   research/    the design research this engine is based on
 frontend/      NetChronicle Console: Topcoat v0.12.1 SSR frontend (see frontend/README.md)
+examples/      API-only sweep fixture and smoke scripts (examples/README.md)
+website/       static documentation/explainer site (website/README.md)
+scripts/       benchmark, link checker and reproduction runner
+.github/       CI workflows, PR template and issue forms
 ```
 
 ```bash
-cargo test          # 203 tests: unit, engine integration, scheduler, HTTP, CLI
-cargo test --workspace --all-features   # 276 tests incl. durability/crash recovery/concurrency
-cargo clippy --all-targets -- -D warnings
+# backend needs Rust 1.88+ (MSRV; CI also runs 1.99.1); frontend needs 1.99.1 + Node 24
+cargo test --locked                    # 203 tests: unit, engine integration, scheduler, HTTP, CLI
+cargo test --workspace --all-features --locked   # 276 tests incl. durability/crash recovery/concurrency
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ./scripts/bench.sh --profile smoke     # short NC-015 performance gate (full: --profile full)
+python3 scripts/check-links.py         # README/docs/website/examples relative links
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the toolchain policy, CI gates, fixture gate and PR
+conventions.
 
 ---
 
@@ -390,6 +403,65 @@ shortcut links.
 
 Research behind the console: [docs/research/topcoat-core.md](docs/research/topcoat-core.md) and
 [docs/research/topcoat-runtime.md](docs/research/topcoat-runtime.md).
+
+---
+
+## Website, examples and smoke layers
+
+The **static website** in [website/](website/README.md) is a dependency-free docs/explainer page.
+It reads repository Markdown and draws an illustrative canvas/timeline; it does not call the API.
+Run it from the repository root (the relative `../README.md` fetches require that root):
+
+```bash
+python3 -m http.server 8000
+# open http://127.0.0.1:8000/website/
+```
+
+The complete interactive UI is the Topcoat console above, not a second UI in `website/`; the site's
+Console guide (`#docs/console`) links to [frontend/README.md](frontend/README.md).
+
+The **API-only examples** in [examples/README.md](examples/README.md) are independent of the
+console's canonical 2024 scenario:
+
+```bash
+# fresh server first; NC_RETENTION_DAYS=0 keeps the 2023 sweep metrics alive
+NC_RETENTION_DAYS=0 ./target/release/netchronicle serve --data-dir /tmp/nc-smoke-data \
+  --bind 127.0.0.1:8080 --no-workers
+BASE_URL=http://127.0.0.1:8080 examples/smoke.sh   # bash + Python 3; 58 assertions
+pwsh -File examples/smoke.ps1 -Base http://127.0.0.1:8080   # PowerShell 7 equivalent
+```
+
+Smoke layers, from narrowest to broadest: `examples/smoke.*` (58 API-only assertions, one sweep
+with a metric traversal that actually crosses an edge — `rps avg >= 130` from api-7d9), the console
+`frontend/scripts/smoke.sh` (214 HTTP checks across every page/stack integration) and
+`frontend/scripts/e2e.sh` (47 Playwright browser tests, scheduled/manual in CI). The console's
+canonical seed is `frontend/scripts/seed-canonical.py --verify`; see
+[examples/README.md](examples/README.md#smoke-test-layers) for the layer comparison.
+
+---
+
+## Development and CI
+
+The root backend workspace (edition 2021, **MSRV 1.88**) and the separate frontend workspace
+(Rust **1.99.1**, edition 2024, Node 24 for Playwright) are both covered by GitHub Actions:
+
+* [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every push/PR: backend tests on
+  Rust **1.88.0** and **1.99.1** (default + `--all-features`, `--locked`), fmt/clippy
+  (`-D warnings`) and rustdoc (`-D warnings`), frontend fmt/clippy/tests + asset bundle + the
+  214-check smoke stack, the 116-check benchmark smoke profile, and the repo link checker.
+  Required gates roll up into the `CI summary` job.
+* [.github/workflows/e2e.yml](.github/workflows/e2e.yml) runs the 47-test Playwright suite weekly
+  (Sunday 04:00 UTC) and on demand; Playwright is not a per-PR gate because it needs Node 24 and
+  system Chrome. Run it locally with `cd frontend && ./scripts/e2e.sh`.
+* [CONTRIBUTING.md](CONTRIBUTING.md) documents the dual-toolchain policy, local commands, PR
+  template, commit conventions and the fixture gate; see
+  [frontend/docs/fixture-refresh.md](frontend/docs/fixture-refresh.md) for the fixture refresh
+  workflow.
+
+There is deliberately no root `rust-toolchain.toml` pinning 1.99: use `cargo +1.88.0 …` for the
+backend MSRV and the frontend workflow for Rust 1.99.1. The repository history uses small,
+topic-focused commits (Conventional Commit style) with task references; see
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
@@ -421,4 +493,4 @@ back to AeonG, AletheiaDB and VMware's temporal graph.
 
 ## License
 
-Apache-2.0.
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

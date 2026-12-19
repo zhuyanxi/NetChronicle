@@ -132,10 +132,10 @@ pub fn prop_diff(before: &Props, after: &Props) -> Vec<PropChange> {
 }
 
 /// Finds the previous version that was actually present, for timeline diffs.
-pub fn find_previous_present<'a>(
-    versions: &'a [crate::client::models::EntityVersion],
+pub fn find_previous_present(
+    versions: &[crate::client::models::EntityVersion],
     index: usize,
-) -> Option<&'a crate::client::models::EntityVersion> {
+) -> Option<&crate::client::models::EntityVersion> {
     versions[..index]
         .iter()
         .rev()

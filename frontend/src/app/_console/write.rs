@@ -618,7 +618,7 @@ async fn write_screen(cx: &Cx, model: WriteModel) -> Result<impl View> {
 async fn page(cx: &Cx) -> Result<impl View> {
     let query = query_params::<WriteQuery>(cx)?;
     let tab = WriteTab::parse(query.tab.as_deref());
-    let flash = flash_from_query(&query);
+    let flash = flash_from_query(query);
     let model = WriteModel {
         tab,
         draft: tab.sample().to_string(),

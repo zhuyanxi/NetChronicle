@@ -135,7 +135,7 @@ struct SeriesData {
 
 enum MetricsPrepared {
     Picker(PickerData),
-    Series(SeriesData),
+    Series(Box<SeriesData>),
 }
 
 /// One metric-name chip link, preserving window, step and context.
@@ -537,7 +537,7 @@ fn prepare_metrics(data: &MetricsLoaded, params: &MetricsParams) -> MetricsPrepa
             let step_badge = params
                 .step
                 .map(|step| format!("step {step} µs ({})", format_span_us(step)));
-            MetricsPrepared::Series(SeriesData {
+            MetricsPrepared::Series(Box::new(SeriesData {
                 relation_id: response.relation_id,
                 metric: response.metric.clone(),
                 window_label,
@@ -553,7 +553,7 @@ fn prepare_metrics(data: &MetricsLoaded, params: &MetricsParams) -> MetricsPrepa
                 dst_end,
                 type_label,
                 has_context,
-            })
+            }))
         }
     }
 }
@@ -563,7 +563,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
     let state = context::<ConsoleState>(cx);
     let query = query_params::<MetricsQuery>(cx)?;
     let now = now_micros();
-    let (params, parse_error) = parse_params(&query, now);
+    let (params, parse_error) = parse_params(query, now);
     let loaded: Option<Result<MetricsLoaded, ApiError>> = if parse_error.is_some() {
         None
     } else {

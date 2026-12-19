@@ -99,10 +99,10 @@ pub fn parse_time(input: &str) -> Result<i64, String> {
             return Ok(Utc.from_utc_datetime(&naive).timestamp_micros());
         }
     }
-    if let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
-        if let Some(naive) = date.and_hms_opt(0, 0, 0) {
-            return Ok(Utc.from_utc_datetime(&naive).timestamp_micros());
-        }
+    if let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        && let Some(naive) = date.and_hms_opt(0, 0, 0)
+    {
+        return Ok(Utc.from_utc_datetime(&naive).timestamp_micros());
     }
     Err(format!(
         "cannot parse timestamp {text:?} — use RFC 3339 (2024-01-15T10:30:00Z), epoch microseconds, or now"

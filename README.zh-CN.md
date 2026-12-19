@@ -2,6 +2,9 @@
 
 [English](README.md) | 简体中文
 
+[![CI](https://github.com/zhuyanxi/NetChronicle/actions/workflows/ci.yml/badge.svg)](https://github.com/zhuyanxi/NetChronicle/actions/workflows/ci.yml)
+[![E2E (weekly)](https://github.com/zhuyanxi/NetChronicle/actions/workflows/e2e.yml/badge.svg)](https://github.com/zhuyanxi/NetChronicle/actions/workflows/e2e.yml)
+
 **面向基础设施可观测性的时态属性图数据库。**
 
 NetChronicle 将通常分散存储的三类信息——实体何时存在、关系何时存在，以及关系每 30 秒测得的指标——统一存储在一个引擎中，并回答跨越这三类信息的问题：
@@ -302,14 +305,92 @@ crates/
 docs/
   api.md, architecture.md
   research/    本引擎设计所依据的研究资料
+frontend/      NetChronicle Console：Topcoat v0.12.1 SSR 控制台（见 frontend/README.md）
+examples/      API-only 采样夹具与冒烟脚本（examples/README.md）
+website/       纯静态文档/解释网站（website/README.md）
+scripts/       基准、链接检查与复现脚本
+.github/       CI workflows、PR 模板与 issue forms
 ```
 
 ```bash
-cargo test          # 203 个测试：单元、引擎集成、调度器、HTTP、CLI
-cargo test --workspace --all-features   # 276 个测试，含 durability/crash recovery/concurrency
-cargo clippy --all-targets -- -D warnings
+# 后端需要 Rust 1.88+（MSRV；CI 同时跑 1.99.1）；前端需要 1.99.1 + Node 24
+cargo test --locked                    # 203 个测试：单元、引擎集成、调度器、HTTP、CLI
+cargo test --workspace --all-features --locked   # 276 个测试，含 durability/crash recovery/concurrency
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ./scripts/bench.sh --profile smoke     # NC-015 短时性能门禁（full 用 --profile full）
+python3 scripts/check-links.py         # README/docs/website/examples 相对链接
 ```
+
+工具链策略、CI 门禁、fixture 门禁与 PR 约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+---
+
+## Web 控制台（`frontend/`）
+
+服务端渲染的 **Topcoat v0.12.1** 控制台位于 [frontend/](frontend/README.md)，覆盖全部 API：AS OF /
+DURING / DIFF 图探索、traverse、path、实体历史、关系指标、change feed、写入工作室（含一键 canonical
+seed）、任务与 API 参考。每个页面都是可分享的 URL；浏览器只与 console 通信，由 console 在服务端代理后端。
+
+```bash
+cd frontend
+./scripts/dev.sh        # 构建 + 种子 + 使用空闲端口启动；Ctrl+C 同时停止
+# 或: ./scripts/stack.sh up | status | down
+```
+
+控制台的快捷入口针对确定性的 2024 canonical 场景（见 [docs/frontend-api-inventory.md](docs/frontend-api-inventory.md)）。
+在启用 workers 时服务该固定时间数据需设置 `NC_RETENTION_DAYS=0`，否则 `retention.gc` 会删除旧的指标
+segment。旧 `netchronicle demo`（2023 数据）仍可运行、console 也能浏览，但只有 canonical 拓扑会触发
+快捷入口。控制台设计与调研见 [docs/research/topcoat-core.md](docs/research/topcoat-core.md) 与
+[docs/research/topcoat-runtime.md](docs/research/topcoat-runtime.md)。
+
+## 网站、示例与冒烟测试分层
+
+[website/](website/README.md) 是一个零依赖的**纯静态**文档/解释网站：读取仓库 Markdown 并绘制示意性
+canvas/时间轴，**不调用 API**。必须从仓库根目录启动（相对路径的 `../README.md` 依赖该根）：
+
+```bash
+python3 -m http.server 8000
+# 打开 http://127.0.0.1:8000/website/
+```
+
+完整可交互界面是上面的 Topcoat console，网站不另造第二套 UI；网站的 Console 指南（`#docs/console`）
+链接到 [frontend/README.md](frontend/README.md)。
+
+[examples/README.md](examples/README.md) 是独立于 console canonical 场景的 **API-only 示例**：
+
+```bash
+# 先启动全新 server；NC_RETENTION_DAYS=0 保留 2023 sweep 的指标
+NC_RETENTION_DAYS=0 ./target/release/netchronicle serve --data-dir /tmp/nc-smoke-data \
+  --bind 127.0.0.1:8080 --no-workers
+BASE_URL=http://127.0.0.1:8080 examples/smoke.sh   # bash + Python 3；58 条断言
+pwsh -File examples/smoke.ps1 -Base http://127.0.0.1:8080   # PowerShell 7 等价脚本
+```
+
+冒烟分层（从窄到宽）：`examples/smoke.*`（58 条 API-only 断言，含真正跨边的 metric TRAVERSE：
+api-7d9 出发 `rps avg >= 130`）、console 的 `frontend/scripts/smoke.sh`（214 条 HTTP 检查，覆盖全部页面/
+集成）与 `frontend/scripts/e2e.sh`（47 个 Playwright 浏览器测试，CI 中定时/手动）。console 的 canonical
+seed 是 `frontend/scripts/seed-canonical.py --verify`；分层对照见
+[examples/README.md](examples/README.md#smoke-test-layers)。
+
+## 开发与 CI
+
+根后端 workspace（edition 2021，**MSRV 1.88**）与独立前端 workspace（Rust **1.99.1**，edition 2024，
+Playwright 需要 Node 24）都由 GitHub Actions 覆盖：
+
+* [.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次 push/PR 运行：后端在 Rust **1.88.0** 与
+  **1.99.1** 上测试（默认 + `--all-features`，`--locked`）、fmt/clippy（`-D warnings`）与 rustdoc
+  （`-D warnings`）；前端 fmt/clippy/test + asset bundle + 214 项 smoke stack；116 项 benchmark smoke；
+  以及仓库链接检查器。必需门禁汇总到 `CI summary` job。
+* [.github/workflows/e2e.yml](.github/workflows/e2e.yml) 每周日 04:00 UTC 定时运行并按需手动触发 47 个
+  Playwright 测试；由于需要 Node 24 与系统 Chrome，Playwright 不作为逐 PR 门禁。本地运行：
+  `cd frontend && ./scripts/e2e.sh`。
+* [CONTRIBUTING.md](CONTRIBUTING.md) 记录双工具链策略、本地命令、PR 模板、提交规范与 fixture 门禁；
+  fixture 刷新流程见 [frontend/docs/fixture-refresh.md](frontend/docs/fixture-refresh.md)。
+
+根目录刻意不设把版本钉死在 1.99 的 `rust-toolchain.toml`：后端 MSRV 用 `cargo +1.88.0 …`，前端使用
+Rust 1.99.1。仓库历史使用小而聚焦的提交（建议 Conventional Commits 风格）并引用任务编号，见
+[CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ---
 
@@ -328,4 +409,4 @@ cargo clippy --all-targets -- -D warnings
 
 ## 许可证
 
-Apache-2.0。
+Apache-2.0。见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。

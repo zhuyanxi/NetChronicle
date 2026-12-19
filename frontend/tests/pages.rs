@@ -441,7 +441,7 @@ async fn history_renders_present_absent_timeline_and_property_changes() {
         history_request.query,
         history_request.target
     );
-    assert_eq!(history_request.query("to"), Some("2024-01-15T10:40:00Z"));
+    assert_eq!(history_request.query("to"), Some(K20));
 }
 
 #[tokio::test]
@@ -552,7 +552,7 @@ async fn metrics_renders_chart_summary_and_accessible_table() {
         metric_request.query,
         metric_request.target
     );
-    assert_eq!(metric_request.query("to"), Some("2024-01-15T10:40:00Z"));
+    assert_eq!(metric_request.query("to"), Some(K20));
     assert_eq!(metric_request.query("step"), None);
 }
 

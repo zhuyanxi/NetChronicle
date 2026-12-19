@@ -5,9 +5,10 @@ members = ["crates/nc-core", "crates/nc-meta", "crates/nc-server"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.88"
 license = "Apache-2.0"
-repository = "https://github.com/netchronicle/netchronicle"
+authors = ["NetChronicle contributors"]
+repository = "https://github.com/zhuyanxi/NetChronicle"
 description = "Temporal Property Graph Database for Infrastructure Observability"
 
 [workspace.dependencies]

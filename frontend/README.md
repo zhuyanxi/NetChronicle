@@ -8,6 +8,10 @@ progressive-enhancement script adds graph pan/zoom, chart hover readouts, dialog
 feedback and copy buttons. All pages are plain URLs, so every view is shareable, reloadable and
 testable with HTTP.
 
+This console is the full interactive UI. The separate [website/](../website/README.md) is a
+pure-static docs/explainer site (no API calls), and the API-only smoke fixture lives in
+[examples/](../examples/README.md); the console's canonical seed and tests are not shared with it.
+
 ![Operations overview](docs/screenshots/home-light.png)
 
 ## What it does
@@ -280,6 +284,9 @@ cd frontend
 ### Rust tests (`cargo test`)
 
 Rust total: **80 tests** (29 unit + 17 route + 34 page).
+CI (`.github/workflows/ci.yml`) runs fmt, `cargo clippy --all-targets -- -D warnings`, these tests
+and `scripts/smoke.sh` on every push/PR; Playwright e2e runs weekly/manual. The fixture contract and
+refresh steps are in [docs/fixture-refresh.md](docs/fixture-refresh.md).
 
 * **Unit (29):** time parsing/formatting, query-value parsing, property formatting/diffing, graph
   layout invariants (determinism, bounds, component separation), chart geometry (ticks, single point,
@@ -341,7 +348,7 @@ real stack. Specs:
   clipboard copy; direct backend assertions that malformed JSON / wrong shape / missing content type
   / missing query / bad path / wrong method / window validation all share one JSON error envelope.
 
-Latest run: **47/47 tests passed** (30.6 s) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
+Latest run: **47/47 tests passed** (25.4 s; NC-019 rerun) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
 
 ### Screenshots
 
@@ -397,11 +404,12 @@ frontend/
   rows by id for stable rendering and follows the backend's deterministic pager (nodes then edges);
   changing a form value intentionally resets to page 0. PATH is one deterministic route and has no
   pager.
-* No automated page-load performance gate exists in the frontend workspace yet (CI wiring is NC-019). The NC-015/NC-016
-  full-fixture scale check ([docs/performance.md](../docs/performance.md)) reports the metric
-  overlay page at 0.39 s after NC-016 (was 9.3 s); traverse/path pages are ~0.72 s because the BFF
-  resolves a full snapshot for labels, and `/metrics` picker is 1.76 s / 54 MB. All key pages
-  return HTTP 200 without timeout.
+* CI gates fmt, clippy, Rust tests and the 214-check HTTP smoke on every PR; there is no automated
+  page-load performance gate or per-PR Playwright job yet (Playwright runs weekly/manual). The
+  NC-015/NC-016 full-fixture scale check ([docs/performance.md](../docs/performance.md)) reports
+  the metric overlay page at 0.39 s after NC-016 (was 9.3 s); traverse/path pages are ~0.72 s
+  because the BFF resolves a full snapshot for labels, and `/metrics` picker is 1.76 s / 54 MB.
+  All key pages return HTTP 200 without timeout.
 * Relation id lookup does not exist in the API; `/metrics` gets relation context from query
   parameters when navigated from the graph, otherwise it shows `Relation #id` and offers a picker.
 * Metric names are discovered from AS OF `metrics=true` keys or the `names` query parameter; there is

@@ -569,6 +569,32 @@ input:focus-visible {
   color: var(--muted);
 }
 
+.start-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px 22px;
+  margin-top: 26px;
+}
+
+.start-text-link {
+  color: #426d5b;
+  font-size: 13px;
+  font-weight: 700;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+}
+
+.start-text-link:hover {
+  color: var(--ink);
+}
+
+.terminal-stack {
+  display: grid;
+  min-width: 0;
+  gap: 14px;
+}
+
 .terminal-block {
   overflow: hidden;
   border-radius: 5px;
@@ -820,6 +846,15 @@ input:focus-visible {
   color: #316a55;
   text-decoration-thickness: 1px;
   text-underline-offset: 3px;
+}
+
+.markdown-body img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 6px 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
 }
 
 .markdown-body ul,

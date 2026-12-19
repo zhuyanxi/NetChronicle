@@ -7,12 +7,13 @@
 | 层 | 位置 | 运行方式 | 说明 |
 |---|---|---|---|
 | 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs`、`regressions.rs`、`cli.rs` | `cargo test --workspace` | 当前默认 203 passed + 0 ignored；`--all-features` 276 passed + 0 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录/调度租约/PATH/DURING/tx/changes/分页/错误信封/CLI 配置/统计/OpenAPI/NC-016 索引与缓存回归已计入） |
-| 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 80 Rust tests + 214 smoke checks + 47 Playwright tests；详见 `frontend/docs/testing.md`，CI 接入见 NC-019 |
-| 性能基准 | `crates/nc-core/examples/bench.rs`、`scripts/bench.sh` | `./scripts/bench.sh --profile smoke`（短门禁）；`--profile full`（手动基线） | NC-015：35 项测量、116 条断言、15 个校验和；smoke 约 0.2 s，full 从约 2.3 s 降至 NC-016 后约 1.1 s（10,050 实体/100,000 关系/218,050 版本）；基线 `docs/performance-baseline.json`、NC-016 结果 `docs/performance-nc016.json` 与 `docs/performance.md` |
+| 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 80 Rust tests + 214 smoke checks + 47 Playwright tests；详见 `frontend/docs/testing.md`，CI 门禁见 §7 |
+| 性能基准 | `crates/nc-core/examples/bench.rs`、`scripts/bench.sh` | `./scripts/bench.sh --profile smoke`（CI 短门禁）；`--profile full`（手动基线） | NC-015：35 项测量、116 条断言、15 个校验和；smoke 约 0.2 s，full 从约 2.3 s 降至 NC-016 后约 1.1 s（10,050 实体/100,000 关系/218,050 版本）；基线 `docs/performance-baseline.json`、NC-016 结果 `docs/performance-nc016.json` 与 `docs/performance.md` |
 | 查询/API 缺陷复现 | `crates/nc-server/tests/regressions.rs` | `cargo test -p nc-server --test regressions` | 原 9 个 P1 复现已全部修复并取消 `#[ignore]`（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；随默认套件运行 |
 | 崩溃/恢复复现 | `crates/nc-core/tests/durability.rs`、`crates/nc-server/tests/crash_recovery.rs` | 需要 `test-failpoints` feature，见下 | 写 WAL、快照、提交、目录与子进程崩溃 |
 | 并发/可见性复现 | `crates/nc-core/tests/concurrency.rs` | 需要 `test-failpoints` feature | checkpoint/flush/GC 并发与失败注入 |
 | 测试辅助模块 | `crates/nc-core/tests/support/mod.rs`、`crates/nc-server/tests/support/mod.rs` | 由上述测试引用 | 临时目录、`AppHarness`、`ServerProcess`、最小 HTTP 客户端 |
+| CI / 工具链 | `.github/workflows/{ci,e2e}.yml`、`CONTRIBUTING.md`、`scripts/check-links.py` | GitHub Actions push/PR（e2e 每周/手动）；本地见 §7 | 后端 1.88.0 MSRV + 1.99.1，前端 1.99.1；fmt/clippy/rustdoc/test/smoke/benchmark/link 门禁 |
 
 `nc-core` 的 `durability` / `concurrency` 与 `nc-server` 的 `crash_recovery` 在 `Cargo.toml` 中配置了 `required-features = ["test-failpoints"]`，默认构建不会编译它们。`regressions.rs` 不需要故障注入，默认会编译并运行全部回归。
 
@@ -39,11 +40,11 @@ cargo test -p nc-server --test regressions -- --ignored --test-threads=1
 
 ## 3. 已知缺陷复现矩阵
 
-截至 2026-12-18，NC-002–NC-018 已修复（NC-019–NC-022 仍待办），原有 9 个 P1 复现全部取消 `#[ignore]` 并转为回归（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；NC-012 新增 DURING/DIFF `tx`、指标时间边界，NC-013/014 新增查询结果分页/确定性/存在性契约、统一 JSON 错误信封与校验，NC-015 建立性能基准，NC-016 完成索引/缓存/按页 overlay 优化，NC-017 修正 CLI/配置一致性，NC-018 修正 anchors 统计、OpenAPI schema、history 默认窗口与 capabilities。当前 **0 个** `#[ignore]` 复现。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **276 passed / 0 ignored / 0 failed**，默认套件为 **203 passed / 0 ignored / 0 failed**；前端见 `frontend/docs/testing.md`（80 Rust tests + 214 smoke checks + 47 e2e / 30.6 s）。
+截至 2026-12-19，NC-002–NC-020 已修复（NC-021–NC-022 仍待办），原有 9 个 P1 复现全部取消 `#[ignore]` 并转为回归（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；NC-012 新增 DURING/DIFF `tx`、指标时间边界，NC-013/014 新增查询结果分页/确定性/存在性契约、统一 JSON 错误信封与校验，NC-015 建立性能基准，NC-016 完成索引/缓存/按页 overlay 优化，NC-017 修正 CLI/配置一致性，NC-018 修正 anchors 统计、OpenAPI schema、history 默认窗口与 capabilities，NC-019 建立 CI/工具链/fixture 门禁，NC-020 修复 website 定位与 examples smoke。当前 **0 个** `#[ignore]` 复现。已修复回归见 3.1，通过的基线用例见 3.2。当前 `cargo test --workspace --all-features` 为 **276 passed / 0 ignored / 0 failed**，默认套件为 **203 passed / 0 ignored / 0 failed**；前端见 `frontend/docs/testing.md`（80 Rust tests + 214 smoke checks + 47 e2e / 25.4 s）。
 
 当前已知缺陷复现矩阵为空；后续任务（NC-012–NC-022）新增复现时再按同样格式登记。
 
-### 3.1 已修复回归（NC-002–NC-018）
+### 3.1 已修复回归（NC-002–NC-020）
 
 以下用例已取消 `#[ignore]` 并进入常规 feature-gated 套件，验证 WAL 重开追加、torn-tail 截断与损坏策略：
 
@@ -225,6 +226,23 @@ NC-016 回归（邻接/identity/series 索引、decoded cache 与按页 metric o
 - **测试**：16 个新回归（graph store 3、snapshot 1、engine unit 2、engine integration 2、metrics store 7、HTTP 1）；默认 **203 passed / 0 ignored**，`--all-features` **276 passed / 0 ignored**；clippy/fmt 通过。前端无代码改动，回归 `cargo test` 80、smoke 214/214、e2e 47/47（30.6 s）；截图未变（e2e 生成后回退）。
 - **文档**：`docs/performance.md` 新增 NC-016 结果/阈值对照/console 复验/边界记录；`docs/architecture.md` §2.3/§3.4/不变式 20–22；`docs/remediation-tasks.md` NC-016 完成记录；README/zh、frontend docs、inventory post-audit 同步；`docs/performance-baseline.json` 保留为 NC-015 对比基线。
 
+NC-019 回归（CI、双工具链、rustdoc、前端 clippy 与 fixture 门禁）：
+
+- **CI**：新增 `.github/workflows/ci.yml`（push main/PR/workflow_dispatch，只读权限、concurrency、timeout）：
+  `backend` matrix 1.88.0 MSRV 与 1.99.1（两者 `cargo test --workspace --locked` + `--all-features --locked`；1.99.1 另跑 fmt、`clippy --workspace --all-targets --all-features --locked -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`）；`frontend`（Rust1.99.1/Node24/Python3.12：fmt、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked`、bundle、release backend、`smoke.sh` 214）；`benchmark-smoke`（bench smoke 116）；`links`（`python3 scripts/check-links.py`）；`summary` 汇总必需门禁。workflow 由 actionlint 1.7.12 + shellcheck 0.10.0 静态校验通过（无 GitHub runner 实跑）。`.github/workflows/e2e.yml`（每周日 04:00 UTC + workflow_dispatch）：Node24、Chrome guard、`npm ci`、release backend、bundle、47 Playwright、失败上传 test-results/stack logs；Playwright 非逐 PR 门禁（PR 由 Rust 测试 + frontend smoke 覆盖）。另新增 PR 模板、bug/feature issue forms、`CONTRIBUTING.md`（双工具链/命令/门禁/提交规范/fixture 流程）。
+- **MSRV 决策**：实测 Rust 1.82.0 无法解析当前 `Cargo.lock`（`block-buffer 0.12.1` 的 edition2024；icu 2.4/sha2 0.11/zopfli 等要求最高 **1.88**）；1.82 声称不成立。已将根 `Cargo.toml` `rust-version` 上调为 **1.88**（并补 `authors=["NetChronicle contributors"]`、repository 修正为实际远端 `https://github.com/zhuyanxi/NetChronicle`，crates/frontend 继承/补齐）；Rust1.88.0 安装后 `cargo +1.88.0 test --workspace --locked`（203）与 `--all-features --locked`（276）通过；1.99.1 同样通过。不设根 `rust-toolchain.toml`（前端1.99.1/Node24 单独 job）。CI matrix 固定 1.88.0/1.99.1。
+- **rustdoc/clippy**：`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` 清零 4 个警告（`GraphStore`/`MetricStore` 链接、`Self::claim`、`VersionBody::is_anchor`）；修复后通过。前端 `cargo clippy --all-targets --locked -- -D warnings` 从 27 lib + 4 test-target lint 清零（collapsible_if、needless_borrow、redundant_closure、large_enum_variant→Box、type 别名、too_many_arguments→参数结构体、sort_by_key 等；未加 `#[allow]`、未删测试），`cargo test --locked` 仍 **80 passed**。
+- **License/metadata**：审计发现根 `LICENSE` 文本实际是 MIT（Copyright 2026 zhuyanxi），与全部 manifests/README/website 声明的 Apache-2.0 不一致；已统一：以标准 Apache-2.0 全文替换 LICENSE（Copyright 2026 zhuyanxi），新增 NOTICE，metadata/README/website 保持 Apache-2.0。若有其他授权意图需 owner 复核。
+- **fixture 门禁**：新增 [frontend/docs/fixture-refresh.md](../frontend/docs/fixture-refresh.md)（何时刷新、从 canonical seed 捕获、端点→fixture 映射、必跑命令、diff 审阅、CI 覆盖与已知缺口）；PR 模板填 fixture/contract 勾选；CI frontend job 的 `cargo test`（含 `fixture_sanity_check_matches_the_canonical_scenario`）与 214 smoke 共同防漂移；`scripts/check-links.py` 扫描 README/docs/frontend docs/examples/website 的相对链接、HTML 资源、website JS 文档/示例路径与 hash id（当前 169 targets OK）。
+- **验证**：后端 203/276（1.88.0 与 1.99.1），前端80、smoke214、e2e47（25.4 s）、benchmark smoke116/116 均通过；README/zh 计数与工具链更新；`RUSTDOCFLAGS=-D warnings` doc 通过；`cargo fmt --check`、clippy 通过。
+
+NC-020 回归（website 定位、console 入口与 examples smoke）：
+
+- **website**：新增 `website/README.md`（纯静态文档/解释站：不调用 API，canvas/时间轴是硬编码演示帧；完整交互 UI 是 frontend Topcoat console；从仓库根 `python3 -m http.server 8000` → `http://127.0.0.1:8000/website/`；hash 路由表/文件表/更新说明/限制）。`website/app.js` 中英文文案更新：hero/start 明确静态站和 console 的关系，新增 console CTA、`CONSOLE` 文档组与 `#docs/console`（→ `../frontend/README.md`）、console quick-start（`cd frontend && ./scripts/dev.sh`）、`#examples/smoke-sh`、footer Console guide、Markdown 图片渲染；`index.html` favicon + `favicon.svg` + CSS；修复浏览器 `/favicon.ico` 404 后，Playwright 实测 24 项（home、9 个 docs 路由、4 个 examples 路由、zh、CTA、图片、375px、无 console/page error/失败请求）全通过。
+- **examples smoke**：重写 `examples/smoke.ps1`（`-Base`/`-TimeoutSeconds 30`、health 就绪等待、fresh 数据检查、整套 ingest/AS OF/DURING/DIFF/TRAVERSE（metric≥130 与非过滤对比）/PATH/stats 断言、失败 exit1）；新增等价 `examples/smoke.sh`（bash + Python3 stdlib，`BASE_URL`/`TIMEOUT_SECONDS`，同 58 assertions，可执行）。实测两脚本都 **58/58 PASS**（fresh release server、`NC_RETENTION_DAYS=0`、`--no-workers`；pwsh7.7.1 通过 portable 安装实跑）：`rps avg >=130` 从 api-7d9 只剩 edge2（133.0）→ nodes[1,4]/edges[2]/examined2；无过滤 nodes[1,3,4]/edges[1,2]；PATH found/hops1/nodes[1,3]/edges[1]；stats 4/4/8/commit2/series16（16 = 4×4 metrics，修正了任务描述中的 series=4）。也验证了非 fresh 目录与不可达 health 的 exit1/超时路径。
+- **文档/链接**：`examples/README.md` 重写（用法、阈值计算、58 assertions 对照表、记录运行、smoke 层分工：examples 58 vs console smoke 214 vs e2e47 vs canonical seed）；README/zh 新增 Website/examples/smoke 分层与开发/CI 章节、项目布局/计数/工具链；frontend README 增 website/examples/fixture 链接与 CI 说明；docs/api 引到 examples smoke；`scripts/check-links.py` 169 targets OK。console 业务代码未因 NC-020 改动；frontend smoke/e2e 回归通过。
+- **验证**：首页/文档/示例网站浏览器验证 24 项；`examples/smoke.sh`/`smoke.ps1` 58/58；`bash -n examples/smoke.sh`、`node --check website/app.js`、PS parser、`python3 scripts/check-links.py`、`git diff --check` 通过；前端 80/214/47（25.4 s，NC-019 重跑）。
+
 ### 3.2 通过的基线用例
 
 这些用例与故障注入/子进程 helper 一起验证测试基座本身：
@@ -323,8 +341,25 @@ checkpoint 期间的 `wal.detach.*`、`wal.truncate.*` 与 `wal.attach.*` 均在
 5. 更新 `docs/remediation-tasks.md` 中任务状态，并同步 `docs/api.md` / `README.md` 等契约文档。
 6. 若新增 hook，更新 4.3 表格与复现矩阵。
 
-## 7. CI 建议
+## 7. CI、工具链与 fixture 门禁
 
-- 默认门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace`。
-- 故障注入/崩溃套件：`cargo test --workspace --all-features` 已纳入必过门禁（含已转绿的 NC-002–NC-011 全部回归）；当前无 `#[ignore]` 复现，`./scripts/run-repro-tests.sh` 保留用于未来新增。
-- 子进程测试仅依赖本机空闲端口与 `netchronicle` 二进制，不需要外部服务；在 Linux/macOS 上通过 `kill -TERM` 验证优雅退出，非 Unix 平台由 helper 回退为强杀。
+CI 已由 NC-019 落地（`.github/workflows/ci.yml`、`e2e.yml`；约定见 [CONTRIBUTING.md](../CONTRIBUTING.md)）：
+
+| 触发 / job | 工具链 | 执行内容 |
+|---|---|---|
+| `ci.yml` push main / PR / workflow_dispatch | — | 只读权限、concurrency cancel、40m timeout；`CI summary` 汇总必需门禁 |
+| backend (MSRV, Rust 1.88.0) | 1.88.0 | `cargo test --workspace --locked`；`cargo test --workspace --all-features --locked` |
+| backend (current, Rust 1.99.1) | 1.99.1 | 同上两套测试 + `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` + `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` |
+| frontend (Rust 1.99.1, Node 24) | 1.99.1 / Node24 / Python3.12 | `cargo fmt --all -- --check`；`cargo clippy --all-targets --locked -- -D warnings`；`cargo test --locked`（80）；locked release backend；`scripts/bundle.sh`；`scripts/smoke.sh`（214） |
+| benchmark-smoke | 1.99.1 | locked release example build；`./scripts/bench.sh --profile smoke`（116/116）并上传报告 |
+| links | Python3.12 | `python3 scripts/check-links.py`（README/docs/frontend docs/examples/website 相对链接、HTML 资源、website JS 路由/路径） |
+| e2e.yml schedule（周日 04:00 UTC）/ workflow_dispatch | 1.99.1 / Node24 / Chrome | `npm ci`；locked metadata；release backend；bundle；47 Playwright；失败上传 `frontend/e2e/test-results` 与 stack logs。**不逐 PR 阻塞**（PR 由 Rust 测试 + 214 smoke 覆盖）；本地 `cd frontend && ./scripts/e2e.sh`。 |
+
+工具链结论（与早先“后端 1.82”不同，已记录证据）：
+
+- 实测 Rust **1.82.0** 无法解析当前 `Cargo.lock`（`block-buffer 0.12.1` 需 edition2024；`icu_* 2.4`/`sha2 0.11`/`zopfli 0.8.4` 等要求最高 **1.88**）。根 `Cargo.toml` 的 `rust-version` 已改为 **1.88**；`cargo +1.88.0 test --workspace --locked`（203）与 `--all-features --locked`（276）通过，1.99.1 同时作为当前工具链在 CI 再跑一遍。
+- 前端是独立 workspace：`rust-version = "1.99"`（edition 2024；CI 用 1.99.1），e2e 需 Node24 + 系统 Chrome。根目录**不设** `rust-toolchain.toml`，避免把前端 1.99 强加给后端 MSRV。
+- `cargo fmt`/clippy/rustdoc 只在 1.99.1 执行一次；测试在两条工具链都跑。直接 cargo 命令全部 `--locked`；`scripts/bench.sh`/`bundle.sh` 内部 cargo 未带 `--locked`，CI 用前置 locked build/metadata 补偿。
+- GitHub Actions 仅做 actionlint 1.7.12 + shellcheck 0.10.0 静态校验与本地等价命令验证，未在真实 runner 上执行。1.88.0/1.99.1 下载、Ubuntu runner 自带 Google Chrome 为环境假设；e2e workflow 有 Chrome 缺失时 fail-fast 提示。
+
+Fixture 门禁：见 [frontend/docs/fixture-refresh.md](../frontend/docs/fixture-refresh.md)。契约变化 PR 必须同步 fixtures；CI frontend job 的 `cargo test`（含 `fixture_sanity_check_matches_the_canonical_scenario`）与 214 smoke 防漂移；PR 模板要求填写契约/fixture/截图勾选。`scripts/check-links.py` 由 `links` job 执行。故障注入/崩溃套件在 `--all-features` 中；当前 0 个 `#[ignore]`，`./scripts/run-repro-tests.sh` 保留给未来新增复现。子进程测试只用本机空闲端口与 `netchronicle` 二进制，无需外部服务。
