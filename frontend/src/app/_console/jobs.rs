@@ -2,14 +2,13 @@
 //!
 //! Four periodic jobs run on the backend's lease-backed scheduler. With
 //! background workers enabled, manual runs are queued through
-//! `POST /v1/jobs/{name}/run` and polled for up to five seconds; with
+//! `POST /v1/jobs/{name}/run` and polled for the configured job wait
+//! (`NC_JOB_WAIT_MS`, default five seconds); with
 //! `--no-workers` the backend executes the job synchronously and returns the
 //! terminal result in that response. Both paths end in the reload-safe PRG
 //! flash. All job timestamps are epoch milliseconds; every other timestamp in
 //! the API is microseconds, so formatting uses `format_ts_ms` and multiplies
 //! by 1000 for relative wording.
-
-use std::time::Duration;
 
 use serde::Deserialize;
 use topcoat::{
@@ -196,6 +195,7 @@ async fn jobs_screen(
     flash: JobsFlash,
     form_error: Option<FormError>,
     now: i64,
+    wait_secs: u64,
 ) -> Result<impl View> {
     let mut runs = jobs.recent_runs.clone();
     runs.sort_by_key(|left| std::cmp::Reverse(left.id));
@@ -250,7 +250,7 @@ async fn jobs_screen(
                 <div class="alert alert-warn" role="status">
                     (icon(Icon::Alert))
                     <div class="alert-body">
-                        <p class="alert-title">"Manual run timed out after 5 s"</p>
+                        <p class="alert-title">"Manual run timed out after "(wait_secs)" s"</p>
                         <p>
                             if has_ran {
                                 "The run for job "
@@ -258,9 +258,9 @@ async fn jobs_screen(
                                 if let Some(run) = flash_run {
                                     " (run #"(run)")"
                                 }
-                                " was queued but did not reach a terminal status within 5 seconds. It may still be pending or running; reload or inspect the run history below."
+                                " was queued but did not reach a terminal status within "(wait_secs)" seconds. It may still be pending or running; reload or inspect the run history below."
                             } else {
-                                "The manual run was queued but did not reach a terminal status within 5 seconds. Reload or inspect the run history below."
+                                "The manual run was queued but did not reach a terminal status within "(wait_secs)" seconds. Reload or inspect the run history below."
                             }
                         </p>
                         if !health.workers_enabled {
@@ -363,7 +363,7 @@ async fn jobs_screen(
                     <div class="row wrap between">
                         <div class="card-head-text">
                             <h2 class="card-title" id="jobs-title">"Scheduled jobs"</h2>
-                            <p class="card-desc">"Four periodic jobs run on a lease-backed scheduler. With workers enabled, Run now queues a run and polls up to five seconds; with workers disabled it executes synchronously and reports the result immediately."</p>
+                            <p class="card-desc">"Four periodic jobs run on a lease-backed scheduler. With workers enabled, Run now queues a run and polls for up to "(wait_secs)" seconds; with workers disabled it executes synchronously and reports the result immediately."</p>
                         </div>
                         <span class="badge badge-neutral">(jobs.jobs.len())" jobs"</span>
                     </div>
@@ -493,6 +493,7 @@ async fn jobs_screen(
 #[page(with(PageMeta::jobs()))]
 async fn page(cx: &Cx) -> Result<impl View> {
     let state = context::<ConsoleState>(cx);
+    let wait_secs = state.api.job_wait_timeout().as_secs().max(1);
     let query = query_params::<JobsQuery>(cx)?;
     let flash = flash_from_query(query);
     let now = now_micros();
@@ -512,6 +513,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                     flash: flash,
                     form_error: None,
                     now: now,
+                    wait_secs: wait_secs,
                 )
             }
             Err(error) => {
@@ -524,6 +526,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
 #[page(POST, with(PageMeta::jobs()))]
 async fn submit(cx: &Cx, Form(form): Form<JobForm>) -> Result<impl View> {
     let state = context::<ConsoleState>(cx);
+    let wait_secs = state.api.job_wait_timeout().as_secs().max(1);
     let now = now_micros();
     let job = form.job.trim().to_string();
 
@@ -548,6 +551,7 @@ async fn submit(cx: &Cx, Form(form): Form<JobForm>) -> Result<impl View> {
                         flash: JobsFlash::default(),
                         form_error: Some(form_error),
                         now: now,
+                        wait_secs: wait_secs,
                     )
                 }
                 Err(error) => {
@@ -588,7 +592,7 @@ async fn submit(cx: &Cx, Form(form): Form<JobForm>) -> Result<impl View> {
 
     let wait_result = state
         .api
-        .wait_for_run(&job, queued.run_id, Duration::from_secs(5))
+        .wait_for_run(&job, queued.run_id, state.api.job_wait_timeout())
         .await;
 
     match wait_result {

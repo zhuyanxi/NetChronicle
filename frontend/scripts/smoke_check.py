@@ -6,6 +6,11 @@ and verifies that every console page renders against the seeded canonical
 scenario, that the write and job flows work end-to-end through the frontend,
 and that the theme cookie and error handling behave.
 
+If NC_API_TOKEN is set, every request (including direct backend calls) carries
+Authorization: Bearer <token>, and extra auth-mode checks assert that the
+backend refuses unauthenticated requests with the unified 401 envelope while
+the health probes stay public. The token is never printed.
+
 Stdlib only. Exits non-zero on the first failure.
 """
 
@@ -21,12 +26,15 @@ import urllib.request
 
 FAILURES = []
 CHECKS = 0
+AUTH_TOKEN = os.environ.get("NC_API_TOKEN", "").strip()
 
 
-def request(base, path, method="GET", body=None, headers=None):
+def request(base, path, method="GET", body=None, headers=None, include_auth=True):
     url = base.rstrip("/") + path
     data = None
     hdrs = {"accept": "text/html,application/json"}
+    if include_auth and AUTH_TOKEN:
+        hdrs["authorization"] = "Bearer " + AUTH_TOKEN
     if headers:
         hdrs.update(headers)
     if body is not None:
@@ -48,11 +56,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def request_no_redirect(base, path, body=None, headers=None):
+def request_no_redirect(base, path, body=None, headers=None, include_auth=True):
     opener = urllib.request.build_opener(NoRedirect)
     url = base.rstrip("/") + path
     data = body.encode() if body is not None else None
     hdrs = {"accept": "text/html"}
+    if include_auth and AUTH_TOKEN:
+        hdrs["authorization"] = "Bearer " + AUTH_TOKEN
     if headers:
         hdrs.update(headers)
     if body is not None:
@@ -135,6 +145,8 @@ def main():
         "While api-7d9 is gone", "After restart and failover", "Metric series",
         "Engine ok", "metrics.flush",
         "14 anchors · 70.0% full snapshots · 4 absent markers",
+        "Liveness", "Readiness", "Storage check", "Shutting down",
+        "snapshot absent", "WAL", "missing segments: none",
     ])
     page_check(base, "/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z&metrics=1&mfrom=2024-01-15T10%3A30%3A00Z&mto=2024-01-15T10%3A40%3A00Z", [
         "Graph explorer", "AS OF 2024-01-15 10:32:30 UTC", "5 nodes · 6 edges",
@@ -227,13 +239,21 @@ def main():
         "docker://api-7d9",
     ], name="GET /write")
 
-    page_check(base, "/api", [
+    api_needles = [
         "API reference", "Capabilities", "Swagger", "OpenAPI", "/v1/query/traverse",
-        "Endpoint reference", "17 endpoints", "Single writer", "Metric windows",
+        "Endpoint reference", "19 endpoints", "Single writer", "Metric windows",
         "DURING and history", "Change feed cursor and gaps", "Topology tx and metric time",
         "no tx parameter", "Query pagination and ordering", "Errors and validation",
         "Job endpoints", "Docs endpoints", "typed component schemas", "ErrorEnvelope",
-    ], name="GET /api")
+        "Security and limits", "CORS is disabled", "NC_API_TOKEN", "Console credential",
+        "Request body limit", "Request timeout", "Rate limit", "Max in flight",
+        "Health probes", "Prometheus metrics", "GET /metrics",
+        "/v1/health/live", "/v1/health/ready", "x-request-id", "Retry-After",
+        "401 unauthorized", "403 cors_origin_denied", "408 request_timeout",
+        "429 rate_limited", "503 unavailable or overloaded", "19 JSON endpoints",
+        "Bearer authentication is enabled" if AUTH_TOKEN else "Bearer authentication is disabled",
+    ]
+    page_check(base, "/api", api_needles, name="GET /api")
 
     # Unified JSON error envelopes across extractor rejections and validation.
     json_header = {"content-type": "application/json", "accept": "application/json"}
@@ -311,6 +331,106 @@ def main():
     stats_json = json.loads(stats)
     check("backend has canonical topology", stats_json["graph"]["entities"] >= 5 and stats_json["graph"]["relations"] == 7, str(stats_json.get("graph")))
     check("backend serves metric series", stats_json["metrics"]["series"] >= 21, str(stats_json.get("metrics")))
+
+    # 7. NC-021 health probes, security mode, Prometheus metrics and auth mode.
+    code, headers, live_raw = request(backend, "/v1/health/live", include_auth=False)
+    live = json.loads(live_raw) if code == 200 else {}
+    check("GET /v1/health/live -> 200 (public)", code == 200, f"got {code}")
+    check(
+        "liveness payload has status/live/shutting_down/version/worker_id/started_at/uptime_seconds",
+        live.get("status") == "ok"
+        and live.get("live") is True
+        and live.get("shutting_down") is False
+        and all(k in live for k in ("version", "worker_id", "started_at", "uptime_seconds")),
+        str(live)[:240],
+    )
+    check("x-request-id header on health response", bool(headers.get("x-request-id")),
+          str(headers)[:200])
+
+    code, _, ready_raw = request(backend, "/v1/health/ready", include_auth=False)
+    ready = json.loads(ready_raw) if code == 200 else {}
+    check("GET /v1/health/ready -> 200 (public)", code == 200, f"got {code}")
+    check(
+        "readiness payload is the full health payload with status ready",
+        ready.get("status") == "ready"
+        and ready.get("ready") is True
+        and all(k in ready for k in ("storage", "security", "limits", "checks",
+                                      "metadata_ok", "commit_seq", "warnings")),
+        str(ready)[:240],
+    )
+
+    check(
+        "health carries NC-021 liveness/readiness/storage/security/limits/checks fields",
+        health_json.get("status") == "ok"
+        and health_json.get("live") is True
+        and health_json.get("ready") is True
+        and health_json.get("storage_ok") is True
+        and health_json.get("shutting_down") is False
+        and isinstance(health_json.get("storage"), dict)
+        and "issues" in health_json["storage"]
+        and isinstance(health_json.get("security"), dict)
+        and "bearer_token_required" in health_json["security"]
+        and isinstance(health_json.get("limits"), dict)
+        and "max_body_bytes" in health_json["limits"]
+        and isinstance(health_json.get("checks"), dict)
+        and health_json["checks"].get("liveness") is True,
+        str(health_json)[:300],
+    )
+    check(
+        "health reports the live auth mode",
+        health_json.get("security", {}).get("bearer_token_required") is bool(AUTH_TOKEN),
+        str(health_json.get("security"))[:200],
+    )
+
+    metrics_code, metrics_headers, metrics_body = request(backend, "/metrics", include_auth=False)
+    if AUTH_TOKEN:
+        check("/metrics without token -> 401 when auth is enabled", metrics_code == 401,
+              f"got {metrics_code}")
+        metrics_code, metrics_headers, metrics_body = request(backend, "/metrics")
+        check("/metrics with bearer token -> 200", metrics_code == 200, f"got {metrics_code}")
+    else:
+        check("/metrics -> 200 (public by default)", metrics_code == 200, f"got {metrics_code}")
+    check(
+        "/metrics is Prometheus text",
+        metrics_headers.get("content-type", "").startswith("text/plain")
+        and "netchronicle_" in metrics_body,
+        f"{metrics_headers.get('content-type')} {metrics_body[:120]}",
+    )
+
+    if AUTH_TOKEN:
+        status, hdrs, text = request(backend, "/v1/stats", include_auth=False)
+        try:
+            payload = json.loads(text)
+        except Exception:
+            payload = {}
+        error = payload.get("error", {}) if isinstance(payload, dict) else {}
+        check(
+            "direct backend /v1/stats without token -> 401 JSON envelope",
+            status == 401
+            and hdrs.get("content-type", "").startswith("application/json")
+            and error.get("code") in ("unauthorized", "invalid_token")
+            and bool(error.get("message")),
+            f"got {status} {text[:240]}",
+        )
+        check(
+            "401 response carries WWW-Authenticate: Bearer",
+            "bearer" in hdrs.get("www-authenticate", "").lower(),
+            str(hdrs.get("www-authenticate")),
+        )
+        status, _, _ = request(backend, "/v1/capabilities", include_auth=False)
+        check("direct backend /v1/capabilities without token -> 401", status == 401,
+              f"got {status}")
+        status, _, _ = request(backend, "/v1/stats")
+        check("direct backend /v1/stats with bearer token -> 200", status == 200,
+              f"got {status}")
+        for public_path in ("/v1/health", "/v1/health/live", "/v1/health/ready"):
+            status, _, _ = request(backend, public_path, include_auth=False)
+            check(f"{public_path} stays public with auth enabled", status == 200,
+                  f"got {status}")
+    else:
+        status, _, _ = request(backend, "/v1/stats", include_auth=False)
+        check("direct backend /v1/stats stays open without a token (default)", status == 200,
+              f"got {status}")
 
     print(f"\n{CHECKS - len(FAILURES)}/{CHECKS} smoke checks passed")
     if FAILURES:

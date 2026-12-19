@@ -296,7 +296,7 @@ test.describe("jobs and workers", () => {
 });
 
 test.describe("API reference", () => {
-  test("shows capabilities, 17 endpoints, Swagger/OpenAPI links and caveats", async ({ page }) => {
+  test("shows capabilities, 19 endpoints, dynamic security, Swagger/OpenAPI links and caveats", async ({ page }) => {
     const response = await page.goto("/api");
     expect(response.status()).toBe(200);
     await expect(page.locator("h1")).toHaveText("API reference");
@@ -324,6 +324,30 @@ test.describe("API reference", () => {
     await expect(page.locator("main")).toContainText("Metric windows");
     await expect(page.locator("main")).toContainText("retention.gc");
     await expect(page.locator("main")).toContainText("NC_RETENTION_DAYS=0");
+    // NC-021: security/limits are derived from GET /v1/health, never static.
+    await expect(page.locator("main")).toContainText("Security and limits");
+    await expect(page.locator("main")).toContainText("Console credential");
+    await expect(page.locator("main")).toContainText("Request body limit");
+    await expect(page.locator("main")).toContainText("Request timeout");
+    await expect(page.locator("main")).toContainText("Rate limit");
+    await expect(page.locator("main")).toContainText("Max in flight");
+    await expect(page.locator("main")).toContainText("Health probes");
+    await expect(page.locator("main")).toContainText("Prometheus metrics");
+    await expect(page.locator("main")).toContainText("GET /metrics");
+    await expect(page.locator("main")).toContainText("x-request-id");
+    await expect(page.locator("main")).toContainText("Retry-After");
+    await expect(page.locator("main")).toContainText("/v1/health/live");
+    await expect(page.locator("main")).toContainText("/v1/health/ready");
+    const authEnabled = Boolean(process.env.NC_API_TOKEN);
+    await expect(page.locator("main")).toContainText(
+      authEnabled ? "Bearer authentication is enabled" : "Bearer authentication is disabled",
+    );
+    await expect(page.locator("main")).toContainText(
+      authEnabled ? "configured (server-side)" : "not configured",
+    );
+    await expect(page.locator("main")).toContainText("CORS is disabled");
+    await expect(page.locator("main")).not.toContainText("are unauthenticated and send no CORS headers");
+    await expect(page.locator("main")).not.toContainText("No CORS");
 
     const swagger = page.getByRole("link", { name: /Open Swagger UI/ });
     await expect(swagger).toHaveAttribute("href", `${backend}/swagger`);
@@ -331,11 +355,13 @@ test.describe("API reference", () => {
     await expect(openapi).toHaveAttribute("href", `${backend}/api-doc/openapi.json`);
 
     const table = page.getByRole("region", { name: "Endpoint reference table" });
-    await expect(table.locator("tbody tr")).toHaveCount(17);
+    await expect(table.locator("tbody tr")).toHaveCount(19);
     await expect(table.locator("tbody")).toContainText("/v1/graph/as-of");
     await expect(table.locator("tbody")).toContainText("/v1/query/traverse");
     await expect(table.locator("tbody")).toContainText("/v1/entities/{kind}/{key}/history");
     await expect(table.locator("tbody")).toContainText("/v1/changes");
+    await expect(table.locator("tbody")).toContainText("/v1/health/live");
+    await expect(table.locator("tbody")).toContainText("/v1/health/ready");
   });
 
   test("copy buttons copy the OpenAPI URL and announce the result", async ({ page, context }) => {
@@ -408,5 +434,50 @@ test.describe("API reference", () => {
       expect(body.error?.code, item.name).toBe(item.code);
       expect(body.error?.message, item.name).toBeTruthy();
     }
+  });
+
+  test("console rejects cross-origin and cross-site state-changing posts", async ({ request, baseURL }) => {
+    const origin = new URL(baseURL).origin;
+    const crossOrigin = await request.post("/theme", {
+      headers: { origin: "https://evil.example" },
+      form: { theme: "dark", return_to: "/" },
+    });
+    expect(crossOrigin.status()).toBe(403);
+    const crossOriginBody = await crossOrigin.text();
+    expect(crossOriginBody).toContain("Request blocked");
+    expect(crossOriginBody).toContain("No state was changed");
+    expect(crossOrigin.headers()["set-cookie"]).toBeUndefined();
+
+    const crossSite = await request.post("/theme", {
+      headers: { origin, "sec-fetch-site": "cross-site" },
+      form: { theme: "dark", return_to: "/" },
+    });
+    expect(crossSite.status()).toBe(403);
+    expect(await crossSite.text()).toContain("Sec-Fetch-Site: cross-site");
+    expect(crossSite.headers()["set-cookie"]).toBeUndefined();
+
+    const crossOriginWrite = await request.post("/write", {
+      headers: { origin: "https://evil.example" },
+      form: { action: "entities", tab: "entities", payload: "{}" },
+    });
+    expect(crossOriginWrite.status()).toBe(403);
+  });
+
+  test("auth-enabled stack refuses anonymous backend calls while the console stays usable", async ({ page }) => {
+    test.skip(!process.env.NC_API_TOKEN, "requires NC_API_TOKEN");
+    // Plain fetch does not inherit the config's extraHTTPHeaders, so these
+    // requests really are anonymous (unlike the `request` fixture).
+    const denied = await fetch(`${backend}/v1/stats`);
+    expect(denied.status).toBe(401);
+    const body = await denied.json();
+    expect(["unauthorized", "invalid_token"]).toContain(body.error?.code);
+    expect(denied.headers.get("www-authenticate")).toMatch(/Bearer/i);
+    expect((await fetch(`${backend}/metrics`)).status).toBe(401);
+    for (const path of ["/v1/health", "/v1/health/live", "/v1/health/ready"]) {
+      expect((await fetch(`${backend}${path}`)).status, path).toBe(200);
+    }
+    const response = await page.goto("/");
+    expect(response.status()).toBe(200);
+    await expect(page.locator(".topbar-status")).toContainText("Engine ok");
   });
 });

@@ -17,6 +17,15 @@
 #   NC_KEEP_DATA=1   keep the data directory across `down`
 #   NC_NO_WORKERS=1  run the backend with --no-workers (manual runs execute
 #                    synchronously; periodic jobs do not fire)
+#
+# Auth / console BFF environment (inherited by the backend, the console and the
+# seed script; never written to env.sh or printed):
+#   NC_API_TOKEN                    optional bearer token required by the backend
+#                                   and sent server-side by the console
+#   NC_API_CONNECT_TIMEOUT_MS       console -> backend connect timeout (default 3000)
+#   NC_API_TIMEOUT_MS               console -> backend request timeout (default 15000)
+#   NC_JOB_WAIT_MS                  /jobs manual-run poll wait (default 5000)
+#   NC_CONSOLE_ALLOWED_ORIGINS      extra browser origins allowed to POST console forms
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -25,6 +34,15 @@ ROOT_DIR="$(cd .. && pwd)"
 RUN_DIR="${NC_RUN_DIR:-/tmp/netchronicle-console-run}"
 PID_DIR="$RUN_DIR"
 ENV_FILE="$RUN_DIR/env.sh"
+
+# The backend, the console and the seed script all need the same optional
+# bearer token. Ensure a set value is exported to every child process without
+# ever writing it into env.sh or echoing it.
+for pass_var in NC_API_TOKEN NC_API_CONNECT_TIMEOUT_MS NC_API_TIMEOUT_MS NC_JOB_WAIT_MS NC_CONSOLE_ALLOWED_ORIGINS; do
+  if [[ -n "${!pass_var:-}" ]]; then
+    export "$pass_var"
+  fi
+done
 
 find_free_port() {
   python3 - <<'PY'
@@ -94,7 +112,9 @@ cmd_up() {
   )
   local ready=0
   for _ in $(seq 1 100); do
-    if curl -sf "http://127.0.0.1:$backend_port/v1/health" >/dev/null 2>&1; then
+    # /v1/health/ready is always public (no bearer token needed) and reports
+    # readiness rather than just liveness.
+    if curl -sf "http://127.0.0.1:$backend_port/v1/health/ready" >/dev/null 2>&1; then
       ready=1
       break
     fi
@@ -152,10 +172,17 @@ export NC_BACKEND_PORT="$backend_port"
 export NC_FRONTEND_PORT="$frontend_port"
 export NC_BACKEND_URL="http://127.0.0.1:$backend_port"
 export NC_FRONTEND_URL="http://127.0.0.1:$frontend_port"
-export E2E_BASE_URL="http://127.0.0.1:$frontend_port"
-export E2E_BACKEND_URL="http://127.0.0.1:$backend_port"
+  export E2E_BASE_URL="http://127.0.0.1:$frontend_port"
+  export E2E_BACKEND_URL="http://127.0.0.1:$backend_port"
+  # Non-secret boolean only; the token itself is never written to env.sh.
+  export NC_AUTH_ENABLED="$(if [[ -n "${NC_API_TOKEN:-}" ]]; then echo 1; else echo 0; fi)"
 EOF
   echo "stack is up:"
+  if [[ -n "${NC_API_TOKEN:-}" ]]; then
+    echo "  auth    : bearer token enabled (NC_API_TOKEN inherited by backend, console, seed; value not shown)"
+  else
+    echo "  auth    : bearer token disabled (NC_API_TOKEN unset)"
+  fi
   cmd_status
 }
 
@@ -210,6 +237,13 @@ cmd_status() {
     echo "  frontend: stopped"
   fi
   echo "  run dir : $RUN_DIR"
+  if [[ "${NC_AUTH_ENABLED:-0}" == "1" ]]; then
+    echo "  auth    : bearer token enabled (NC_API_TOKEN set; value not shown)"
+  elif [[ -n "${NC_API_TOKEN:-}" ]]; then
+    echo "  auth    : bearer token enabled (NC_API_TOKEN set; value not shown)"
+  else
+    echo "  auth    : bearer token disabled (NC_API_TOKEN unset)"
+  fi
 }
 
 case "${1:-}" in

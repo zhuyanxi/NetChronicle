@@ -1,1 +1,55 @@
-{"bitemporal":true,"engine":"netchronicle","interval_semantics":"half_open","notes":["edges are addressed by (src, dst, type) and never by a client id","deleting a vertex closes its incident edges in the same commit","metric samples for unknown relations are counted, not silently dropped","write_endpoints, read_endpoints and job_endpoints enumerate all JSON API operations; docs_endpoints lists the OpenAPI and Swagger resources"],"queries":["as_of","during","diff","traverse","path"],"read_endpoints":["GET /v1/graph/as-of","GET /v1/graph/during","GET /v1/graph/diff","POST /v1/query/traverse","POST /v1/query/path","GET /v1/entities/{kind}/{key}/history","GET /v1/relations/{id}/metrics","GET /v1/changes","GET /v1/stats","GET /v1/health","GET /v1/jobs","GET /v1/jobs/{name}"],"time_unit":"microseconds_since_epoch","version":"0.1.0","write_endpoints":["POST /v1/entities","POST /v1/relations","POST /v1/metrics"],"job_endpoints":["GET /v1/jobs","GET /v1/jobs/{name}","POST /v1/jobs/{name}/run"],"docs_endpoints":["GET /v1/capabilities","GET /api-doc/openapi.json","GET /swagger/"]}
+{
+  "bitemporal": true,
+  "docs_endpoints": [
+    "GET /v1/capabilities",
+    "GET /api-doc/openapi.json",
+    "GET /swagger/"
+  ],
+  "engine": "netchronicle",
+  "interval_semantics": "half_open",
+  "job_endpoints": [
+    "GET /v1/jobs",
+    "GET /v1/jobs/{name}",
+    "POST /v1/jobs/{name}/run"
+  ],
+  "notes": [
+    "edges are addressed by (src, dst, type) and never by a client id",
+    "deleting a vertex closes its incident edges in the same commit",
+    "metric samples for unknown relations are counted, not silently dropped",
+    "write_endpoints, read_endpoints and job_endpoints enumerate all JSON API operations; docs_endpoints lists the OpenAPI and Swagger resources",
+    "GET /v1/health is always 200 with status ok or degraded; GET /v1/health/live is the liveness probe; GET /v1/health/ready returns 200 with status ready or 503 with status not_ready plus the same full health payload",
+    "GET /metrics is a Prometheus text exposition outside /v1 and is not a JSON API operation; it is protected by the bearer token when NC_API_TOKEN is set",
+    "when NC_API_TOKEN is set, every /v1/ route except the three health probes requires Authorization: Bearer; GET /metrics requires it too; Swagger UI and /api-doc/openapi.json stay public",
+    "CORS headers are emitted only when NC_CORS_ORIGINS is configured; allowed preflight OPTIONS requests answer 204 before auth, rate limiting, concurrency and timeout"
+  ],
+  "queries": [
+    "as_of",
+    "during",
+    "diff",
+    "traverse",
+    "path"
+  ],
+  "read_endpoints": [
+    "GET /v1/graph/as-of",
+    "GET /v1/graph/during",
+    "GET /v1/graph/diff",
+    "POST /v1/query/traverse",
+    "POST /v1/query/path",
+    "GET /v1/entities/{kind}/{key}/history",
+    "GET /v1/relations/{id}/metrics",
+    "GET /v1/changes",
+    "GET /v1/stats",
+    "GET /v1/health",
+    "GET /v1/health/live",
+    "GET /v1/health/ready",
+    "GET /v1/jobs",
+    "GET /v1/jobs/{name}"
+  ],
+  "time_unit": "microseconds_since_epoch",
+  "version": "0.1.0",
+  "write_endpoints": [
+    "POST /v1/entities",
+    "POST /v1/relations",
+    "POST /v1/metrics"
+  ]
+}

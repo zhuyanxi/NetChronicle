@@ -125,9 +125,19 @@ fn info_on_missing_dir_is_read_only_and_reports_full_default_config() {
     assert_eq!(config["retention_secs"], 300);
     assert_eq!(config["retention_days"], 7);
     assert_eq!(config["lease_ms"], 15000);
+    assert_eq!(config["auth_enabled"], false);
+    assert_eq!(config["cors_origins"], serde_json::json!([]));
+    assert_eq!(config["request_timeout_ms"], 30000);
+    assert_eq!(config["rate_limit_rps"], 0);
+    assert_eq!(config["rate_limit_burst"], 0);
+    assert_eq!(config["max_in_flight"], 0);
+    assert!(
+        config.get("api_token").is_none(),
+        "the token is never exposed in config JSON: {config}"
+    );
     assert_eq!(
         config.as_object().expect("config object").len(),
-        16,
+        22,
         "config JSON must expose every ServerConfig field: {config}"
     );
 }
@@ -154,6 +164,15 @@ fn info_reflects_environment_overrides_for_every_field() {
         ("NC_RETENTION_SECS", "301"),
         ("NC_RETENTION_DAYS", "0"),
         ("NC_LEASE_MS", "2000"),
+        ("NC_API_TOKEN", "cli-secret-token"),
+        (
+            "NC_CORS_ORIGINS",
+            "https://console.example/, http://localhost:5173",
+        ),
+        ("NC_REQUEST_TIMEOUT_MS", "1234"),
+        ("NC_RATE_LIMIT_RPS", "25"),
+        ("NC_RATE_LIMIT_BURST", "50"),
+        ("NC_MAX_IN_FLIGHT", "7"),
     ];
 
     // No --data-dir flag: the data directory comes from NC_DATA_DIR.
@@ -183,6 +202,20 @@ fn info_reflects_environment_overrides_for_every_field() {
     assert_eq!(config["retention_secs"], 301);
     assert_eq!(config["retention_days"], 0);
     assert_eq!(config["lease_ms"], 2000);
+    assert_eq!(config["auth_enabled"], true);
+    assert_eq!(
+        config["cors_origins"],
+        serde_json::json!(["https://console.example", "http://localhost:5173"])
+    );
+    assert_eq!(config["request_timeout_ms"], 1234);
+    assert_eq!(config["rate_limit_rps"], 25);
+    assert_eq!(config["rate_limit_burst"], 50);
+    assert_eq!(config["max_in_flight"], 7);
+    assert!(
+        !payload.to_string().contains("cli-secret-token"),
+        "the API token must never appear in `info` output: {payload}"
+    );
+    assert!(config.get("api_token").is_none());
 }
 
 #[test]
@@ -269,6 +302,11 @@ fn invalid_environment_values_fail_loudly() {
         ("NC_WAL_SYNC", "bogus", "always"),
         ("NC_WORKER_CONCURRENCY", "0", "1..=1024"),
         ("NC_LEASE_MS", "49", "50..=3600000"),
+        ("NC_REQUEST_TIMEOUT_MS", "3600001", "0..=3600000"),
+        ("NC_RATE_LIMIT_RPS", "100001", "0..=100000"),
+        ("NC_RATE_LIMIT_BURST", "1000001", "0..=1000000"),
+        ("NC_MAX_IN_FLIGHT", "100001", "0..=100000"),
+        ("NC_CORS_ORIGINS", "https://console.example/path", "origin"),
     ];
 
     for (key, value, needle) in cases {
@@ -292,6 +330,39 @@ fn invalid_environment_values_fail_loudly() {
             "invalid configuration must fail before creating the data directory"
         );
     }
+}
+
+#[test]
+fn invalid_api_token_is_rejected_without_echoing_the_secret() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("token-data");
+    let data_dir_arg = data_dir.to_str().expect("utf-8 temp path");
+    let secret = "super-secret value";
+
+    let output = run(
+        &["info", "--data-dir", data_dir_arg],
+        &[("NC_API_TOKEN", secret)],
+    );
+    assert_failure(&output);
+    let err = stderr(&output);
+    assert!(err.contains("NC_API_TOKEN"), "{err}");
+    assert!(err.contains("<redacted>"), "{err}");
+    assert!(
+        !err.contains("super-secret"),
+        "the token must not be echoed in an error message:\n{err}"
+    );
+    assert!(
+        !data_dir.exists(),
+        "invalid config must fail before touching the dir"
+    );
+
+    // Whitespace-only tokens mean "authentication disabled".
+    let (_, payload) = info_json(
+        &["info", "--data-dir", data_dir_arg],
+        &[("NC_API_TOKEN", "   ")],
+    );
+    assert_eq!(payload["config"]["auth_enabled"], false);
+    assert!(payload["config"].get("api_token").is_none());
 }
 
 #[test]

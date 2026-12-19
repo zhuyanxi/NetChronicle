@@ -13,17 +13,22 @@ use topcoat::{
 
 use topcoat::router::StatusCode;
 
-use crate::client::ApiError;
 use crate::client::ConsoleState;
 use crate::client::models::{PropChange, Props};
+use crate::client::{ApiError, ApiErrorKind};
 use crate::theme::{self, ThemeMode};
 use crate::ui::{Icon, PageMeta, icon, kind_badge_class};
 
 /// HTTP status to send when a page renders a backend failure state.
 ///
-/// Transport failures become 502; backend error statuses (400, 404, 500, 503,
-/// ...) are mirrored so a broken query never looks like a successful 200.
+/// Connect/DNS transport failures become 502, a client-side connect or
+/// request timeout becomes 504, and backend error statuses (400, 401, 403,
+/// 408, 429, 500, 503, ...) are mirrored so a broken query never looks like a
+/// successful 200.
 pub fn error_status(error: &ApiError) -> StatusCode {
+    if error.kind == ApiErrorKind::Timeout {
+        return StatusCode::GATEWAY_TIMEOUT;
+    }
     if error.is_unreachable() {
         return StatusCode::BAD_GATEWAY;
     }
@@ -71,32 +76,42 @@ pub async fn backend_error(cx: &Cx, error: &ApiError) -> Result<impl View> {
         .map(|value| value.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
     let unreachable = error.is_unreachable();
+    let timeout = error.is_timeout();
+    let status = error.status;
     let title = if unreachable {
         "NetChronicle backend is unreachable"
+    } else if timeout {
+        "The backend timed out this request"
     } else if error.is_not_found() {
         "The backend has no such record"
     } else {
-        match error.status {
+        match status {
             Some(400) => "The backend rejected the request",
+            Some(401) => "Backend authentication is required",
+            Some(403) => "The backend refused this request",
             Some(405) => "The method is not allowed for this route",
+            Some(408) => "The backend timed out this request",
             Some(413) => "The request body is too large",
             Some(415) => "The request content type is not supported",
             Some(422) => "The backend rejected the request body",
-            Some(503) => "Storage refused the request",
+            Some(429) => "Rate limit reached",
             Some(500) => "The engine reported an internal error",
+            Some(503) => "Backend is busy or storage is unavailable",
             _ => "The backend returned an error",
         }
     };
-    let alert_class = if unreachable || error.status.is_some_and(|status| status >= 500) {
+    let alert_class = if unreachable || timeout || status.is_some_and(|status| status >= 500) {
         "alert alert-error"
     } else {
         "alert alert-warn"
     };
     let endpoint = if error.method.is_empty() {
-        error.path.clone()
+        error.path.as_ref().to_string()
     } else {
         format!("{} {}", error.method, error.path)
     };
+    let retry_after = error.retry_after;
+    let request_id = error.request_id.as_deref();
 
     Ok(view! {
         <section class="card" aria-labelledby="backend-error-title">
@@ -108,7 +123,16 @@ pub async fn backend_error(cx: &Cx, error: &ApiError) -> Result<impl View> {
                         <p>(error.message.as_str())</p>
                         <p class="mono xsmall">
                             (error.label()) " · " (endpoint)
+                            if let Some(request_id) = request_id {
+                                " · x-request-id: " (request_id)
+                            }
                         </p>
+                        if let Some(seconds) = retry_after {
+                            <p class="xsmall">
+                                <strong>"Retry-After: "(seconds)" s"</strong>
+                                " — wait before retrying this request."
+                            </p>
+                        }
                     </div>
                 </div>
                 if unreachable {
@@ -126,6 +150,35 @@ pub async fn backend_error(cx: &Cx, error: &ApiError) -> Result<impl View> {
                     <div class="code-block">
                         <pre><code>"netchronicle serve --data-dir ./nc-data --bind 127.0.0.1:8080"</code></pre>
                     </div>
+                } else if timeout {
+                    <p class="form-note">
+                        "The console's NC_API_TIMEOUT_MS / NC_API_CONNECT_TIMEOUT_MS elapsed, or the backend's request deadline expired, before a response arrived. Retry, narrow the query, or raise NC_API_TIMEOUT_MS for long-running reads."
+                    </p>
+                } else if status == Some(401) {
+                    <div class="alert alert-info">
+                        (icon(Icon::Info))
+                        <div class="alert-body">
+                            <p class="alert-title">"Set the server-side NC_API_TOKEN"</p>
+                            <p>
+                                "The console sends "<code>"NC_API_TOKEN"</code>" from its own process environment as an "<code>"Authorization: Bearer"</code>" header on every backend call. It is never rendered into this page, URLs or browser code. Set the same token for the console and the backend, then restart the console."
+                            </p>
+                        </div>
+                    </div>
+                } else if status == Some(403) {
+                    <p class="form-note">
+                        "The backend refused the request. If the code is cors_origin_denied, its NC_CORS_ORIGINS allow-list does not include the request Origin; otherwise the server-side NC_API_TOKEN is not accepted or does not grant access. Check the token configured for the console."
+                    </p>
+                } else if status == Some(429) {
+                    <p class="form-note">
+                        "The backend is rate-limiting requests. Wait for the Retry-After interval before retrying; the console does not retry automatically."
+                    </p>
+                    if retry_after.is_none() {
+                        <p class="form-note">"The backend did not send a Retry-After header; retry after a short pause."</p>
+                    }
+                } else if status == Some(503) {
+                    <p class="form-note">
+                        "The backend is overloaded or storage is unavailable. Retry after the hint; the console does not retry automatically."
+                    </p>
                 } else {
                     <p class="form-note">
                         "The message above comes from the engine's error envelope. Adjust the request and retry; no local state was changed."

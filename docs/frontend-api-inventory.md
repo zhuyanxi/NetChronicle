@@ -54,6 +54,11 @@ Sources read: [README.md](../README.md), [docs/api.md](api.md), [docs/architectu
 > contract or field shapes; the measured post-NC-016 results are in `docs/performance.md`.
 > NC-019/NC-020 (2026-12-19) changed CI/tooling, the static website and examples smoke only; the
 > console API surface and fixtures below are unchanged.
+> NC-021 (2026-12-19) added optional bearer auth/CORS/rate limits/timeouts and the `/v1/health/live`
+> and `/v1/health/ready` probes (now 19 JSON operations), plus Prometheus `/metrics` and dynamic
+> `/api` security/limits text; the console error/health/`/api` model and fixtures were updated.
+> Historical counts/caveats below that say 17 endpoints or "unauthenticated / no CORS" are audit
+> snapshots and superseded by `docs/api.md` and `docs/operations.md`.
 
 ---
 

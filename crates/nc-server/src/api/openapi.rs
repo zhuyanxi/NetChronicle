@@ -4,6 +4,8 @@ use utoipa::OpenApi;
 #[openapi(
     paths(
         super::admin::health,
+        super::admin::health_live,
+        super::admin::health_ready,
         super::admin::stats,
         super::admin::capabilities,
         super::admin::list_jobs,
@@ -31,7 +33,7 @@ use utoipa::OpenApi;
     info(
         title = "NetChronicle API",
         version = env!("CARGO_PKG_VERSION"),
-        description = "Temporal property graph API for infrastructure observability. Request and response bodies are typed component schemas (with required fields, enums and pagination metadata); every non-2xx response uses the shared ErrorEnvelope. The OpenAPI document describes the same 17 JSON operations reported by GET /v1/capabilities."
+        description = "Temporal property graph API for infrastructure observability. Request and response bodies are typed component schemas (with required fields, enums and pagination metadata); every non-2xx JSON API response uses the shared ErrorEnvelope (the readiness probe's 503 is a full health payload). The OpenAPI document describes the same 19 JSON operations reported by GET /v1/capabilities; GET /metrics is the Prometheus text exposition outside OpenAPI."
     )
 )]
 pub(super) struct ApiDoc;
@@ -49,7 +51,7 @@ mod tests {
             .values()
             .map(|item| item.as_object().unwrap().len())
             .sum();
-        assert_eq!(operations, 17, "17 JSON operations must be documented");
+        assert_eq!(operations, 19, "19 JSON operations must be documented");
 
         let schemas = spec["components"]["schemas"].as_object().unwrap();
         assert!(schemas.contains_key("ErrorEnvelope"));

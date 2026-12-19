@@ -3,7 +3,8 @@
 A server-rendered **Topcoat v0.12.1** frontend for the NetChronicle temporal property graph database.
 
 The console is a separate Rust application in this directory. It calls the NetChronicle HTTP API
-**server-side** (the backend sends no CORS headers) and renders every view as HTML; a small
+**server-side** as a BFF (the browser never receives the backend token; backend CORS is disabled
+by default and is not needed by the console) and renders every view as HTML; a small
 progressive-enhancement script adds graph pan/zoom, chart hover readouts, dialogs, validation
 feedback and copy buttons. All pages are plain URLs, so every view is shareable, reloadable and
 testable with HTTP.
@@ -18,7 +19,7 @@ pure-static docs/explainer site (no API calls), and the API-only smoke fixture l
 
 | Page | Route | What you can do | Backend endpoints |
 |---|---|---|---|
-| **Overview** | `/` | Engine health, startup reconciliation, storage counters, demo-timeline shortcuts, job and change previews | `GET /v1/health`, `/v1/stats`, `/v1/jobs`, `/v1/changes`, `/v1/graph/as-of` |
+| **Overview** | `/` | Engine health (liveness, readiness, storage check and issues), startup reconciliation, storage counters, demo-timeline shortcuts, job and change previews | `GET /v1/health`, `/v1/stats`, `/v1/jobs`, `/v1/changes`, `/v1/graph/as-of` |
 | **Graph explorer** | `/graph` | **AS OF** snapshot with optional belief `tx` and edge metric overlay; **DURING** window (earliest positive-length overlap, endpoint-lifetime-aware for edges, optional belief `tx`); **DIFF** with optional `tx` applied to both snapshots and added/removed/changed nodes and edges; server-side pager (combined node+edge pages); SVG graph + complete tables | `GET /v1/graph/as-of`, `/v1/graph/during`, `/v1/graph/diff` |
 | **Traverse** | `/traverse` | Breadth-first walk from a start entity with direction, depth, relation types and an optional metric predicate (`avg(rps) >= 180`, over a non-empty window); detailed pager over visited nodes; absent start → 404 | `POST /v1/query/traverse`, `GET /v1/graph/as-of` |
 | **Path finder** | `/path` | Least-cost route by hops or by an aggregated edge metric under a required non-empty window; consistent cost/hops/nodes/edges and step table | `POST /v1/query/path`, `GET /v1/graph/as-of` |
@@ -27,11 +28,14 @@ pure-static docs/explainer site (no API calls), and the API-only smoke fixture l
 | **Change feed** | `/changes` | Cursor pagination (`commit_seq[.event_index]`, `next_cursor`, `has_more`), `gap`/`oldest_cursor` resync state, follow-mode URL state, snapshot/metrics links | `GET /v1/changes`, `GET /v1/health` |
 | **Write studio** | `/write` | JSON batch editors for entities, relations and metrics; error-preserving drafts; seed the canonical demo scenario | `POST /v1/entities`, `/v1/relations`, `/v1/metrics`, plus the seed batches |
 | **Jobs & workers** | `/jobs` | Four scheduled jobs; manual **Run now** queues + polls with workers, or executes synchronously with `--no-workers`; run history | `GET /v1/jobs`, `GET /v1/jobs/{name}`, `POST /v1/jobs/{name}/run`, `GET /v1/health` |
-| **API reference** | `/api` | Complete capabilities groups (write/read/job/docs), all 17 JSON endpoints with console shortcuts, typed OpenAPI/ErrorEnvelope schema description, Swagger links, design notes and known caveats | `GET /v1/capabilities`, `GET /v1/health` |
+| **API reference** | `/api` | Complete capabilities groups (write/read/job/docs), all 19 JSON endpoints with console shortcuts, live auth/CORS/limits from `health.security`/`health.limits`, Prometheus/health-probe notes, typed OpenAPI/ErrorEnvelope schema description, Swagger links, design notes and known caveats | `GET /v1/capabilities`, `GET /v1/health` |
 
 A branded 404 renders inside the shell for unknown routes, and every page degrades to a designed
 error panel (with `Retry`) when the backend is unreachable or returns an error — the HTTP status is
-mirrored (502 for transport, 400/404/5xx from the engine) instead of hiding the failure in a 200 page.
+mirrored (502 for a refused/unreachable transport, 504 for a console-side timeout,
+400/401/403/408/429/5xx from the engine) instead of hiding the failure in a 200 page. 401/403/408/
+429/503 panels carry tailored titles, a `Retry-After: N s` hint and the backend `x-request-id`
+when present.
 
 ## Quick start
 
@@ -88,6 +92,65 @@ You can also seed from the console itself: the **Seed canonical demo scenario** 
 | `NC_BACKEND_PORT` / `PORT` | free ports | `scripts/stack.sh` port overrides |
 | `NC_SKIP_SEED` / `NC_SKIP_BUILD` / `NC_KEEP_DATA` | unset | `scripts/stack.sh` shortcuts |
 | `NC_NO_WORKERS` | unset | `scripts/stack.sh` starts the backend with `--no-workers` for synchronous manual runs |
+| `NC_API_TOKEN` | unset | Optional bearer token for every console → backend call (server-side only; never rendered, logged or put in a URL) |
+| `NC_API_CONNECT_TIMEOUT_MS` | `3000` | Console → backend connect timeout in ms (`100..=600000`; invalid warns and falls back) |
+| `NC_API_TIMEOUT_MS` | `15000` | Console → backend whole-request timeout in ms (`100..=600000`; invalid warns and falls back) |
+| `NC_JOB_WAIT_MS` | `5000` | `/jobs` manual-run poll wait in ms (`100..=600000`; invalid warns and falls back) |
+| `NC_CONSOLE_ALLOWED_ORIGINS` | unset | Extra browser origins allowed to POST console forms (comma-separated `scheme://host[:port]` or bare authority); same-host is always allowed |
+
+`scripts/stack.sh`, `scripts/smoke.sh`, `scripts/e2e.sh` and `scripts/dev.sh` inherit these
+variables for the backend, console and seed script. `NC_API_TOKEN` is deliberately **not** written
+into the generated `env.sh` (or any log); the scripts only print “bearer token enabled (value not
+shown)”. `ApiClient`'s `Debug` output exposes only `auth_configured: bool`, and the token is never
+rendered into HTML, error messages or URLs.
+
+To run an auth-enabled stack locally:
+
+```bash
+cd frontend
+export NC_API_TOKEN="$(openssl rand -hex 32)"
+./scripts/smoke.sh          # 260 checks (default: 253)
+./scripts/e2e.sh 01-shell.spec.mjs 02-graph.spec.mjs 03-query.spec.mjs 04-ops.spec.mjs  # 47 passed; screenshots stay in default mode
+```
+
+The same token must be set for the backend and the console. Seeding
+(`scripts/seed-canonical.py`) sends `Authorization: Bearer` when the variable is set.
+
+### Authentication, security and limits
+
+The console is a loopback-by-default, server-side BFF with **no built-in login**. If it is exposed
+beyond loopback, put it behind an authenticated reverse proxy/TLS. `HOST` defaults to `127.0.0.1`;
+the console prints a stderr warning when it binds to a non-loopback host.
+
+* **Backend bearer token (optional).** Set the same `NC_API_TOKEN` in the backend and console
+  process environments. The console attaches `Authorization: Bearer <token>` to every backend
+  call server-side. When a token is configured, every `/v1/*` endpoint except `GET /v1/health`,
+  `GET /v1/health/live` and `GET /v1/health/ready` requires it, and `GET /metrics` requires it
+  too; `/swagger*` and `/api-doc/openapi.json` stay public. A 401 panel explains the server-side
+  `NC_API_TOKEN` setup without echoing the value.
+* **CORS (optional; the console does not need it).** `NC_CORS_ORIGINS` enables backend CORS for
+  direct browser clients. Do not put a bearer token in browser JavaScript; keep the BFF or use a
+  gateway-issued scoped token. The `/api` page derives both modes from `health.security`.
+* **CSRF/origin guard for state-changing console requests.** POST/PUT/PATCH/DELETE requests pass a
+  layer before any handler: a present `Origin` must match the request `Host` authority (or an
+  entry in `NC_CONSOLE_ALLOWED_ORIGINS`); `Sec-Fetch-Site: cross-site` is always refused. A
+  refusal is a clear 403 HTML page that changes nothing (no backend call, no cookie, no redirect).
+  Requests without `Origin`/`Sec-Fetch-Site` (curl, tests) continue to work. The theme cookie is
+  `HttpOnly; SameSite=Lax`.
+* **Health, readiness and metrics.** `GET /v1/health` stays always-200 and adds `live`, `ready`,
+  `storage_ok`, `shutting_down`, `storage`, `security`, `limits` and `checks`;
+  `GET /v1/health/live` is the liveness probe and `GET /v1/health/ready` returns 200 or 503 with
+  the same full payload. All three are public. `GET /metrics` is Prometheus text (not one of the
+  19 JSON endpoints) and requires the bearer token when configured. The overview shows
+  liveness/readiness/storage checks and storage issues; `/api` shows the live security mode,
+  limits, timeout/rate settings and the two new health rows in the endpoint table.
+* **Timeouts and retry hints.** The defaults are 3 s connect, 15 s request and 5 s job wait.
+  Invalid `NC_API_*_MS` values print a warning and fall back to the default. A console-side
+  timeout renders as 504 and a refused connection as 502; backend 401/403/408/429/503 statuses are
+  mirrored. Error panels show `Retry-After: N s` and `x-request-id` when present; the console
+  never retries automatically. The backend's `NC_REQUEST_TIMEOUT_MS`, `NC_RATE_LIMIT_RPS`,
+  `NC_RATE_LIMIT_BURST`, `NC_MAX_IN_FLIGHT` and `NC_MAX_BODY_BYTES` values are reported through
+  `health.limits` and rendered on `/api`.
 
 Browser support: modern evergreen browsers (Chromium 123+, Firefox 120+, Safari 17.5+; native
 `<dialog>`, `:has()`, `:user-invalid`, `color-scheme`). No JS is required for navigation, forms,
@@ -135,10 +198,12 @@ browser ──HTTP──▶ topcoat console (Rust, 127.0.0.1:3000)
 * **Routes:** `_console` is a route group (no URL segment). The overview page lives in
   `_console.rs` (→ `/`); children are `graph`, `traverse`, `path`, `history`, `metrics`, `changes`,
   `write`, `jobs`, `api`; `app/theme.rs` serves `POST /theme`.
-* **Backend access:** `src/client/` wraps all 17 JSON endpoints with typed models, timeouts,
-  structured errors (`ApiError` distinguishes transport / backend envelope / decode failures) and
-  RFC 3339/epoch/RFC 3339-offset tolerant inputs. Nothing in the browser calls the engine directly
-  (the engine has no CORS support and answers `OPTIONS` with 405).
+* **Backend access:** `src/client/` wraps all 19 JSON endpoints with typed models, configurable
+  timeouts, structured errors (`ApiError` distinguishes transport / timeout / backend envelope /
+  decode failures and keeps `Retry-After` + `x-request-id`) and RFC 3339/epoch/RFC 3339-offset
+  tolerant inputs. An optional `NC_API_TOKEN` is attached server-side as `Authorization: Bearer`
+  to every call. Nothing in the browser calls the engine directly: CORS is off by default and the
+  engine answers `OPTIONS` with 405 unless `NC_CORS_ORIGINS` opts in for other clients.
 * **State:** URL query parameters are the source of truth. Forms are GET forms for reads and
   POST → 303 → GET for writes, jobs and seeding, so every result is shareable and refresh-safe.
   `src/util/parse.rs` validates numeric fields locally and names the offending field; time syntax is
@@ -168,9 +233,11 @@ browser ──HTTP──▶ topcoat console (Rust, 127.0.0.1:3000)
   next to the executable. The console links them as `/_topcoat/assets/...` with immutable cache
   headers; dynamic pages send `Cache-Control: no-store`. The helper is a separate crate/workspace
   so the console does not link ureq/TLS, and the Topcoat CLI is not required.
-* **Security headers:** `x-content-type-options: nosniff`, `x-frame-options: DENY`,
-  `referrer-policy: same-origin` on every response (including errors and 404s). Theme redirects only
-  accept local paths; no open redirects.
+* **Security headers and origin guard:** `x-content-type-options: nosniff`,
+  `x-frame-options: DENY`, `referrer-policy: same-origin` on every response (including errors,
+  guard rejections and 404s). A CSRF/origin layer wraps every state-changing request (see above);
+  rejections are 403 HTML with no state change. Theme redirects only accept local paths; no open
+  redirects. `HOST` defaults to loopback and a non-loopback bind prints a startup warning.
 
 ### Decisions and trade-offs
 
@@ -179,7 +246,7 @@ browser ──HTTP──▶ topcoat console (Rust, 127.0.0.1:3000)
 | Custom CSS instead of Topcoat UI + Tailwind | Tailwind's build downloads a pinned standalone CLI and Topcoat UI vendors 34 components; hand-written tokens/CSS builds offline, avoids the download, and lets the console keep the project's own visual identity. Verified end-to-end with Topcoat's asset pipeline. |
 | Topcoat runtime **not** enabled | Signals/shards/procedures/`live!` were researched and verified in a probe (`docs/research/topcoat-runtime.md`). This app's state is URL-driven and its interactivity is graph/chart DOM behaviour, so full-page navigation plus one small delegated script is simpler, works with the no-JS fallback, and avoids shipping the 48 KB runtime and WebSocket/experimental surface. The SSR framework, layouts, components, forms, error boundaries and asset system are all used. |
 | Query-parameter routes, not path params for keys | Entity keys contain slashes (`docker://api-7d9`); query encoding is unambiguous and keeps pickers/shareable forms trivial. The API client still percent-encodes path segments for `/v1/entities/{kind}/{key}/history`. |
-| Read pages fetch client-side? No — server-side only | No CORS on the engine; the console is a BFF/proxy. The browser only talks to the console (cookies, forms, assets, optional JSON copy). |
+| Read pages fetch client-side? No — server-side only | The console is a BFF/proxy; the browser only talks to the console (cookies, forms, assets, optional JSON copy). Backend CORS is off by default and only useful for other direct browser clients, not the console. |
 | Live change feed = opaque cursor + follow URL state | The change feed is an in-memory ring of live commits; it resets on restart and is not rebuilt from WAL, and metrics are not in it. Cursors can point inside a commit (`commit_seq.event_index`) so a page limit never drops siblings. The page reports `has_more`, surfaces `gap`/`oldest_cursor` when events may have been lost, and keeps "follow" as explicit URL state instead of promising background polling. |
 | No client-side table sorting | Query results have a deterministic backend order (nodes/deltas by id, then edges; traversal BFS; history valid-time order). The console preserves that order and offers server-side paging; tables are not clickable sort headers. |
 | Server-rendered SVG + small JS vs canvas library | No chart/graph dependency, first paint contains the picture, tests can inspect links/tables, and the accessibility story (names, descriptions, data tables) is straightforward. |
@@ -246,17 +313,26 @@ The audit found live defects and traps; the console handles them explicitly inst
   (70.0%), 2 delta versions and 4 absent markers.
 * **OpenAPI schemas and capabilities** — `/api` shows the full capabilities surface: write,
   read, job and docs endpoint groups. The job endpoints also appear in `job_endpoints`, and
-  `docs_endpoints` lists the OpenAPI/Swagger/self resources; together the groups cover all 17
-  JSON operations. The `/api-doc/openapi.json` document carries typed component schemas for the
-  core requests/responses and the shared `ErrorEnvelope`, including required fields and enums
+  `docs_endpoints` lists the OpenAPI/Swagger/self resources; together the groups cover all 19
+  JSON operations (including `GET /v1/health/live` and `GET /v1/health/ready` in `read_endpoints`).
+  The `/api-doc/openapi.json` document carries typed component schemas for the core
+  requests/responses and the shared `ErrorEnvelope`, including required fields and enums
   (`Direction`, `Aggregation`, `CompareOp`, `PathWeight`, `EntityOp`, …); the old
   “OpenAPI lacks component schemas” caveat is gone.
+* **Security, health and limits (NC-021)** — `/api` no longer hard-codes “unauthenticated / no
+  CORS”: it derives the auth mode, CORS origins, body/timeout/rate/concurrency limits, and health
+  probe verdicts from live `GET /v1/health`. `/api` and the overview explain `NC_API_TOKEN`
+  server-side handling, show `Retry-After`/`x-request-id` guidance and the new 401/403/408/429/503
+  error codes, and note that `GET /metrics` is Prometheus text outside the 19 JSON endpoints.
+  The 401/403/408/429/503 panels have tailored titles; the overview adds Liveness, Readiness,
+  Storage check, Shutting down, storage WAL/snapshot/missing-segment details and storage issues.
 * **Retention trap** — with workers + default `NC_RETENTION_DAYS=7`, `retention.gc` deletes the fixed
   2024 metric segments. Stack scripts run the backend with `NC_RETENTION_DAYS=0`; `/api`, `/jobs` and
   the write notes say so.
 * **Single writer & manual jobs** — a data directory is owned by one server at a time (`data.lock`);
   a second `serve` on the same directory exits with the owning PID instead of corrupting WAL/segments.
-  With workers enabled, **Run now** queues a run and polls for up to five seconds; with
+  With workers enabled, **Run now** queues a run and polls for up to `NC_JOB_WAIT_MS` (default
+  five seconds); with
   `--no-workers`, the backend executes the job synchronously and returns its terminal status and
   detail. Graceful shutdown stops claiming new runs, drains in-flight jobs, then flushes/checkpoints.
   Independent workers are not supported; the scheduler lease is held by the single server worker
@@ -277,28 +353,39 @@ The audit found live defects and traps; the console handles them explicitly inst
 ```bash
 cd frontend
 ./scripts/test.sh     # Rust unit + in-process integration tests (mock backend, fixtures)
-./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (214 checks)
+./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (253 checks)
 ./scripts/e2e.sh      # Playwright browser suite against a fresh real stack
+# Auth-enabled variants (NC_API_TOKEN is inherited by backend, console and seed):
+NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/smoke.sh   # 260 checks
+NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/e2e.sh 01-shell.spec.mjs 02-graph.spec.mjs 03-query.spec.mjs 04-ops.spec.mjs  # 47 passed; screenshots stay default-mode
 ```
 
 ### Rust tests (`cargo test`)
 
-Rust total: **80 tests** (29 unit + 17 route + 34 page).
+Rust total: **103 tests** (42 unit + 26 route + 35 page).
 CI (`.github/workflows/ci.yml`) runs fmt, `cargo clippy --all-targets -- -D warnings`, these tests
 and `scripts/smoke.sh` on every push/PR; Playwright e2e runs weekly/manual. The fixture contract and
 refresh steps are in [docs/fixture-refresh.md](docs/fixture-refresh.md).
 
-* **Unit (29):** time parsing/formatting, query-value parsing, property formatting/diffing, graph
+* **Unit (42):** time parsing/formatting, query-value parsing, property formatting/diffing, graph
   layout invariants (determinism, bounds, component separation), chart geometry (ticks, single point,
-  whiskers, ordering), theme parsing/redirect safety, canonical seed payload/timeline/link checks.
-* **In-process route tests (`tests/routes.rs`, 17):** drive the real Topcoat router with
+  whiskers, ordering), theme parsing/redirect safety, canonical seed payload/timeline/link checks;
+  NC-021 adds `ApiConfig` env/timeout parsing and fallbacks, `Retry-After` (seconds + HTTP-date)
+  parsing, `ApiError` timeout/auth/retryable helpers, token redaction in `Debug`, legacy/new health
+  deserialization and `is_ready`, same-host/allow-list origin matching and loopback host detection.
+* **In-process route tests (`tests/routes.rs`, 26):** drive the real Topcoat router with
   `Router::handle` against a mock backend replaying fixtures captured from the canonical scenario.
   Covers the shell/overview, hashed assets + immutable cache headers, security headers, 404 inside
   the shell, backend-unreachable 502 and degraded health, theme cookie lifecycle (System/Light/Dark,
   removal, open-redirect rejection), AS OF/DURING/DIFF rendering with belief `tx` propagation,
   combined-row pagination (cursor/next links, exact fit, dangling-edge rule, filter/tx preservation),
   unified 405/413/415/422 error panels, query validation, backend 400/503 mirroring and empty results.
-* **Page tests (`tests/pages.rs`, 34):** traverse (including metric-window validation and node
+  NC-021 adds server-side bearer injection for every call and no token leak in HTML/headers/URLs,
+  401 panels explaining `NC_API_TOKEN`, 403/408/429/503 panels with `Retry-After` + `x-request-id`,
+  client-timeout → 504 vs connect failure → 502, health-summary labels for 401/403/408/429/503,
+  same-origin/headerless POSTs allowed and cross-origin/`Sec-Fetch-Site: cross-site`/disallowed
+  origins refused with 403 before any backend call, plus configured-origin allow-list cases.
+* **Page tests (`tests/pages.rs`, 35):** traverse (including metric-window validation and node
   pagination / removed false-positive caveat), path
   (metric/hop routes, local window validation, backend 400 mirroring, no stale NC-009 warning),
   history (positive-length timeline, no zero-length warning, version pagination),
@@ -308,17 +395,24 @@ refresh steps are in [docs/fixture-refresh.md](docs/fixture-refresh.md).
   batch order, PRG flashes), jobs (list, async run-now wait + PRG, synchronous `--no-workers`
   success/failure without polling, workers-disabled warning, missing
   selection), API reference (capability groups, typed-schema caveat removal) and its error state.
+  NC-021 adds `/api` security/limits derivation from live health (default vs bearer + CORS
+  enabled, token absent from HTML, every backend request authenticated).
 * Test harness: `tests/support/mod.rs` starts an ephemeral mock HTTP server from captured fixtures
   and synthesizes the Topcoat asset bundle (`AssetId::new(...)` + manifest), so tests need neither the
   real backend nor the Topcoat CLI/asset bundle. Fixtures live in `tests/fixtures/`.
 
 ### Smoke test (`scripts/smoke.sh`)
 
-Starts a fresh real backend + console via `scripts/stack.sh`, runs `scripts/smoke_check.py` (214
+Starts a fresh real backend + console via `scripts/stack.sh` (whose readiness poll uses the public
+`/v1/health/ready` endpoint), runs `scripts/smoke_check.py` (253
 assertions: every page, query pagination/exact-fit/URL preservation, validation errors, unified JSON
 error envelopes for extractor/method/window failures, hashed assets, theme POST, write → backend
-persistence, invalid JSON draft preservation, job run → flash, health/stats), then tears the stack
-down. Latest run: **214/214 passed**.
+persistence, invalid JSON draft preservation, job run → flash, health/stats, `/v1/health/live`,
+`/v1/health/ready`, the extended health/security/limits payload, Prometheus `/metrics` and
+`x-request-id`), then tears the stack down. Latest default run: **253/253 passed**. With
+`NC_API_TOKEN` set it also asserts anonymous `/v1/stats`, `/v1/capabilities` and `/metrics` get
+401 JSON envelopes with `WWW-Authenticate: Bearer`, the token works, health probes stay public and
+`/api` shows “Bearer authentication is enabled”: **260/260 passed**.
 
 ### Browser E2E (`scripts/e2e.sh`)
 
@@ -346,9 +440,15 @@ real stack. Specs:
   Swagger/OpenAPI links and typed-schema wording, single-writer,
   metric-window, DURING/history, topology-tx/metric-time and change-feed cursor caveats and
   clipboard copy; direct backend assertions that malformed JSON / wrong shape / missing content type
-  / missing query / bad path / wrong method / window validation all share one JSON error envelope.
+  / missing query / bad path / wrong method / window validation all share one JSON error envelope;
+  NC-021 checks the 19-row endpoint table, dynamic security/limits wording in both auth modes, the
+  cross-origin/cross-site 403 guard (no cookie), and an auth-mode test that anonymous backend
+  calls get 401 while the console stays usable.
 
-Latest run: **47/47 tests passed** (25.4 s; NC-019 rerun) plus two screenshot specs; see [docs/testing.md](docs/testing.md) for the spec-by-spec breakdown and known gaps.
+Latest default run: **48 passed, 1 skipped** (49 tests: two screenshot specs + 01–04; 25.7 s). The
+skipped test is the auth-only case. Auth-enabled run (01–04 specs, screenshots kept in default
+mode): **47 passed** (16.3 s). See [docs/testing.md](docs/testing.md) for the spec-by-spec
+breakdown and known gaps.
 
 ### Screenshots
 
@@ -364,11 +464,11 @@ frontend/
 ├── Cargo.toml, Cargo.lock        own workspace; topcoat = "=0.12.1", edition 2024
 ├── src/
 │   ├── main.rs, lib.rs           binary + library (tests build the router from lib)
-│   ├── app.rs                    root document layout, router wiring, assets, 404, headers
+│   ├── app.rs                    root document layout, router wiring, assets, 404, headers, CSRF/origin guard
 │   ├── app/theme.rs              POST /theme (theme cookie)
 │   ├── app/_console.rs           shell layout + overview page (+ child modules)
 │   ├── app/_console/*.rs         graph, traverse, path, history, metrics, changes, write, jobs, api
-│   ├── client/{mod,models}.rs    typed HTTP client, errors, all 17 endpoints, unit helpers
+│   ├── client/{mod,models}.rs    typed HTTP client (auth/timeouts), errors, all 19 endpoints, health models, unit helpers
 │   ├── components/{mod,graph,chart}.rs  shared UI, SVG graph, SVG chart, error panels, theme menu
 │   ├── chart.rs, graph_layout.rs deterministic chart geometry and node-link layout
 │   ├── theme.rs, ui.rs, util/    theme cookie, nav/icon model, time/props/parse helpers
@@ -395,8 +495,18 @@ frontend/
 
 ## Known limitations
 
-* Single-operator console: no authentication or RBAC (the backend has none either); bind to loopback
-  or put it behind your own gateway.
+* Single-operator console: **no built-in login or RBAC**. The console is a loopback BFF; bind to
+  loopback or put it behind an authenticated reverse-proxy/TLS gateway and keep `NC_API_TOKEN` in
+  the console process environment only. The backend's optional bearer token and the console's
+  CSRF/origin guard are not user authentication. A non-loopback `HOST` prints a startup warning.
+* The CSRF guard compares the `Origin` authority with the request `Host` (plus
+  `NC_CONSOLE_ALLOWED_ORIGINS`), not the scheme; if a reverse proxy rewrites `Host` you must list
+  the browser origin explicitly. Requests with neither `Origin` nor `Sec-Fetch-Site` are allowed
+  (non-browser clients); the guard is not an authentication mechanism.
+* Console and backend timeout/rate settings are independent: `NC_API_TIMEOUT_MS` bounds the
+  console's HTTP client; the backend's `NC_REQUEST_TIMEOUT_MS` is reported via `health.limits` and
+  shown on `/api`. Long queries can need both raised. `GET /metrics` is Prometheus text and outside
+  the 19 JSON endpoints.
 * One writer per data directory (`data.lock`): do not point two backend servers at the same data
   directory. With `--no-workers`, periodic jobs do not fire; **Run now** executes synchronously and
   metrics remain buffered until a manual `metrics.flush` or graceful shutdown.
@@ -404,7 +514,7 @@ frontend/
   rows by id for stable rendering and follows the backend's deterministic pager (nodes then edges);
   changing a form value intentionally resets to page 0. PATH is one deterministic route and has no
   pager.
-* CI gates fmt, clippy, Rust tests and the 214-check HTTP smoke on every PR; there is no automated
+* CI gates fmt, clippy, Rust tests and the 253-check HTTP smoke on every PR; there is no automated
   page-load performance gate or per-PR Playwright job yet (Playwright runs weekly/manual). The
   NC-015/NC-016 full-fixture scale check ([docs/performance.md](../docs/performance.md)) reports
   the metric overlay page at 0.39 s after NC-016 (was 9.3 s); traverse/path pages are ~0.72 s

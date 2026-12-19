@@ -18,8 +18,8 @@ use tokio::net::TcpListener;
 use topcoat::asset::{AssetBundle, AssetId, AssetOptions};
 use topcoat::router::{Body, HeaderMap, Router, StatusCode, to_bytes};
 
-use netchronicle_console::client::{ApiClient, ConsoleState};
-use netchronicle_console::router_with;
+use netchronicle_console::client::{ApiClient, ApiConfig, ConsoleState};
+use netchronicle_console::{CsrfPolicy, router_with_policy};
 
 // ---------------------------------------------------------------------------
 // Fixtures (captured from the canonical seeded backend)
@@ -220,12 +220,19 @@ pub struct MockRequest {
     pub target: String,
     pub path: String,
     pub query: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
     pub body: String,
 }
 
 impl MockRequest {
     pub fn query(&self, key: &str) -> Option<&str> {
         self.query.get(key).map(String::as_str)
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
     }
 }
 
@@ -234,6 +241,8 @@ pub struct MockResponse {
     pub status: u16,
     pub content_type: &'static str,
     pub body: String,
+    /// Extra response headers (for example `retry-after`, `x-request-id`).
+    pub headers: Vec<(String, String)>,
 }
 
 impl MockResponse {
@@ -242,6 +251,7 @@ impl MockResponse {
             status,
             content_type: "application/json",
             body: body.into(),
+            headers: Vec::new(),
         }
     }
 
@@ -259,7 +269,14 @@ impl MockResponse {
             status,
             content_type: "text/html; charset=utf-8",
             body: body.into(),
+            headers: Vec::new(),
         }
+    }
+
+    /// Adds one extra response header.
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
     }
 }
 
@@ -362,6 +379,15 @@ pub fn start_mock(
                     let mut parts = request_line.split_whitespace();
                     let method = parts.next().unwrap_or("GET").to_string();
                     let target = parts.next().unwrap_or("/").to_string();
+                    let mut request_headers: HashMap<String, String> = HashMap::new();
+                    for line in head.lines().skip(1) {
+                        if let Some((name, value)) = line.split_once(':') {
+                            request_headers.insert(
+                                name.trim().to_ascii_lowercase(),
+                                value.trim().to_string(),
+                            );
+                        }
+                    }
                     let (path, query_raw) = match target.split_once('?') {
                         Some((path, query)) => (path.to_string(), query.to_string()),
                         None => (target.clone(), String::new()),
@@ -383,13 +409,18 @@ pub fn start_mock(
                         target: target.clone(),
                         path: path.clone(),
                         query,
+                        headers: request_headers,
                         body,
                     };
                     state.requests.lock().unwrap().push(request.clone());
                     let response = (state.handler)(&request);
                     let reason = reason_phrase(response.status);
+                    let mut extra_headers = String::new();
+                    for (name, value) in &response.headers {
+                        extra_headers.push_str(&format!("{name}: {value}\r\n"));
+                    }
                     let payload = format!(
-                        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\ncache-control: no-store\r\n\r\n{}",
+                        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\n{extra_headers}content-length: {}\r\nconnection: close\r\ncache-control: no-store\r\n\r\n{}",
                         response.status,
                         reason,
                         response.content_type,
@@ -448,10 +479,18 @@ fn reason_phrase(status: u16) -> &'static str {
         200 => "OK",
         303 => "See Other",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Status",
     }
 }
@@ -463,6 +502,14 @@ pub fn canonical_handler(request: &MockRequest) -> MockResponse {
     let path = request.path.as_str();
     match (method, path) {
         ("GET", "/v1/health") => MockResponse::ok(fixture("health")),
+        ("GET", "/v1/health/live") => MockResponse::ok(
+            r#"{"status":"ok","live":true,"shutting_down":false,"version":"0.1.0","worker_id":"host-80592","started_at":1797343551706000,"uptime_seconds":123}"#,
+        ),
+        ("GET", "/v1/health/ready") => {
+            let mut value: serde_json::Value = serde_json::from_str(fixture("health")).unwrap();
+            value["status"] = serde_json::json!("ready");
+            MockResponse::ok(value.to_string())
+        }
         ("GET", "/v1/stats") => MockResponse::ok(fixture("stats")),
         ("GET", "/v1/capabilities") => MockResponse::ok(fixture("capabilities")),
         ("GET", "/v1/jobs") => MockResponse::ok(fixture("jobs")),
@@ -707,10 +754,55 @@ impl TestApp {
     pub fn with_handler(
         handler: impl Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
     ) -> Self {
+        Self::with_handler_and_policy(handler, CsrfPolicy::default())
+    }
+
+    /// Router with the canonical fixture handler and an explicit CSRF policy.
+    pub fn with_policy(policy: CsrfPolicy) -> Self {
+        Self::with_handler_and_policy(canonical_handler, policy)
+    }
+
+    /// Router with an explicit handler and CSRF/origin policy.
+    pub fn with_handler_and_policy(
+        handler: impl Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
+        policy: CsrfPolicy,
+    ) -> Self {
+        Self::build(handler, policy, |_| {})
+    }
+
+    /// Router whose client uses a customised `ApiConfig` (token, timeouts).
+    pub fn with_handler_config(
+        handler: impl Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
+        configure: impl FnOnce(&mut ApiConfig),
+    ) -> Self {
+        Self::build(handler, CsrfPolicy::default(), configure)
+    }
+
+    /// Router whose client sends `Authorization: Bearer <token>`.
+    pub fn with_handler_and_token(
+        handler: impl Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
+        token: &str,
+    ) -> Self {
+        let token = token.to_string();
+        Self::with_handler_config(handler, move |config| {
+            config.token = Some(token.clone());
+        })
+    }
+
+    fn build(
+        handler: impl Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
+        policy: CsrfPolicy,
+        configure: impl FnOnce(&mut ApiConfig),
+    ) -> Self {
         let backend = start_mock(handler);
         let (bundle, dir) = test_bundle();
-        let state = ConsoleState::new(ApiClient::new(backend.base_url.clone()));
-        let router = router_with(state, bundle);
+        let mut config = ApiConfig {
+            base_url: backend.base_url.clone(),
+            ..ApiConfig::default()
+        };
+        configure(&mut config);
+        let state = ConsoleState::new(ApiClient::with_config(config));
+        let router = router_with_policy(state, bundle, policy);
         Self {
             router,
             backend,
@@ -722,7 +814,7 @@ impl TestApp {
     pub fn without_backend() -> Self {
         let (bundle, dir) = test_bundle();
         let state = ConsoleState::new(ApiClient::new("http://127.0.0.1:1"));
-        let router = router_with(state, bundle);
+        let router = router_with_policy(state, bundle, CsrfPolicy::default());
         let backend = start_mock(canonical_handler); // unused, keeps the type simple
         Self {
             router,
@@ -735,12 +827,33 @@ impl TestApp {
         self.send(request("GET", uri, None, None)).await
     }
 
+    pub async fn get_with_headers(&self, uri: &str, headers: &[(&str, &str)]) -> Response {
+        self.send(request_with_headers("GET", uri, None, None, headers))
+            .await
+    }
+
     pub async fn post_form(&self, uri: &str, form: &str) -> Response {
         self.send(request(
             "POST",
             uri,
             Some("application/x-www-form-urlencoded"),
             Some(form),
+        ))
+        .await
+    }
+
+    pub async fn post_form_with_headers(
+        &self,
+        uri: &str,
+        form: &str,
+        headers: &[(&str, &str)],
+    ) -> Response {
+        self.send(request_with_headers(
+            "POST",
+            uri,
+            Some("application/x-www-form-urlencoded"),
+            Some(form),
+            headers,
         ))
         .await
     }
@@ -801,12 +914,32 @@ fn request(
     content_type: Option<&str>,
     body: Option<&str>,
 ) -> http::Request<Body> {
-    let mut builder = http::Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("host", "127.0.0.1:3000");
-    if let Some(content_type) = content_type {
+    request_with_headers(method, uri, content_type, body, &[])
+}
+
+fn request_with_headers(
+    method: &str,
+    uri: &str,
+    content_type: Option<&str>,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> http::Request<Body> {
+    let mut builder = http::Request::builder().method(method).uri(uri);
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        builder = builder.header("host", "127.0.0.1:3000");
+    }
+    if let Some(content_type) = content_type
+        && !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
         builder = builder.header("content-type", content_type);
+    }
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
     }
     builder
         .body(match body {

@@ -9,8 +9,11 @@ Usage:
 Timeline (UTC): BASE = 2024-01-15T10:30:00Z = 1705314600000000 us; STEP = 30 s = 30000000 us.
 Run against a FRESH data dir; use `NC_RETENTION_DAYS=0` (or no workers) because the
 default 7-day retention.gc would delete 2024 metric segments.
+
+If NC_API_TOKEN is set in the environment, every request (seed and verify) carries
+Authorization: Bearer <token>; the token is never printed or logged.
 """
-import argparse, json, pathlib, sys, urllib.request, urllib.error
+import argparse, json, os, pathlib, sys, urllib.request, urllib.error
 
 BASE = 1705314600000000
 STEP = 30_000_000
@@ -108,8 +111,12 @@ EXPECTED_POST = [
 
 def call(base, method, path, body=None):
     data = None if body is None else json.dumps(body).encode()
+    headers = {"content-type": "application/json"} if data else {}
+    token = os.environ.get("NC_API_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(base.rstrip("/") + path, data=data, method=method,
-                                 headers={"content-type": "application/json"} if data else {})
+                                 headers=headers)
     try:
         with urllib.request.urlopen(req) as r:
             return r.status, json.loads(r.read())

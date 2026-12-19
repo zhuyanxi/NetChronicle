@@ -75,7 +75,7 @@ cargo +1.99.1 clippy --workspace --all-targets --all-features --locked -- -D war
 RUSTDOCFLAGS="-D warnings" cargo +1.99.1 doc --workspace --no-deps --locked
 ```
 
-Expected at this revision: default suite **203 passed**, `--all-features` **276 passed**, both
+Expected at this revision: default suite **248 passed**, `--all-features` **321 passed**, both
 `0 ignored` / `0 failed`. `--all-features` enables `test-failpoints` and therefore also runs the
 durability, concurrency and crash-recovery suites. Tests use temporary directories and free local
 ports; they need no external services or network. Run a single target while iterating, e.g.
@@ -91,9 +91,9 @@ mechanics.
 cd frontend
 rustup override set 1.99.1        # or make 1.99.1 the default; the scripts call plain `cargo`
 ./scripts/dev.sh                  # build + seed + serve on free ports; Ctrl+C stops the stack
-./scripts/test.sh --locked        # 80 Rust tests (wraps `cargo test`)
+./scripts/test.sh --locked        # 103 Rust tests (wraps `cargo test`)
 cd e2e && npm ci && cd ..         # one-time, needed for Playwright
-./scripts/e2e.sh                  # 47 Playwright tests (Node 24 + system Chrome)
+./scripts/e2e.sh                  # 49 Playwright tests (48 pass + one auth-only skip; Node 24 + Chrome)
 ```
 
 Also from `frontend/`:
@@ -101,9 +101,10 @@ Also from `frontend/`:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked               # 80 tests: 29 unit + 17 routes + 34 pages
+cargo test --locked               # 103 tests: 42 unit + 26 routes + 35 pages
 ./scripts/bundle.sh               # build console + Topcoat asset bundle
-./scripts/smoke.sh                # real stack HTTP smoke: 214/214 checks
+./scripts/smoke.sh                # real stack HTTP smoke: 253/253 checks
+NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/smoke.sh  # auth-enabled: 260/260 checks
 ```
 
 `bundle.sh` writes the asset bundle next to the console binary (`--release` targets
@@ -117,6 +118,22 @@ Playwright uses the system Google Chrome (`channel: "chrome"`) — no browser do
 Node 24, system Chrome and `cd frontend/e2e && npm ci` are prerequisites for `e2e.sh`; the script
 errors early if `frontend/e2e/node_modules` is missing. See
 [frontend/docs/testing.md](frontend/docs/testing.md) for the spec breakdown and screenshot notes.
+
+### Security, health and operations (NC-021)
+
+Security/ops settings and the full runbook are in [docs/operations.md](docs/operations.md). New optional
+backend envs: `NC_API_TOKEN` (bearer auth; default off), `NC_CORS_ORIGINS`, `NC_REQUEST_TIMEOUT_MS`,
+`NC_RATE_LIMIT_RPS`/`NC_RATE_LIMIT_BURST`, `NC_MAX_IN_FLIGHT`. Console-side: `NC_API_TOKEN`,
+`NC_API_CONNECT_TIMEOUT_MS`, `NC_API_TIMEOUT_MS`, `NC_JOB_WAIT_MS`, `NC_CONSOLE_ALLOWED_ORIGINS`.
+When changing auth/CORS/limit/health code, run the auth-enabled smoke and e2e specs too:
+
+```bash
+NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/smoke.sh
+NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/e2e.sh 01-shell.spec.mjs 02-graph.spec.mjs 03-query.spec.mjs 04-ops.spec.mjs
+```
+
+Never commit a token or print one in logs/HTML. `docs/operations.md` is the source of truth for
+probe semantics, Prometheus metric names and backup/restore steps.
 
 ### Benchmarks
 
@@ -187,10 +204,10 @@ automatically. When a backend response shape or query/API semantic changes:
    [frontend/docs/fixture-refresh.md](frontend/docs/fixture-refresh.md) has the fixture-to-endpoint
    mapping and capture procedure; [frontend/docs/testing.md](frontend/docs/testing.md) documents
    what each suite covers.
-3. Run `cd frontend && cargo test --locked` (80 tests, including
+3. Run `cd frontend && cargo test --locked` (103 tests, including
    `fixture_sanity_check_matches_the_canonical_scenario`), then `./scripts/bundle.sh` and
-   `./scripts/smoke.sh` (214 checks). These also run in the required `frontend` CI job.
-4. If the UI or stack-visible behaviour changed, run `./scripts/e2e.sh` (47 tests), review the
+   `./scripts/smoke.sh` (253 checks; 260 with `NC_API_TOKEN`). These also run in the required `frontend` CI job.
+4. If the UI or stack-visible behaviour changed, run `./scripts/e2e.sh` (49 tests: 48 pass + one auth-only skip), review the
    regenerated `frontend/docs/screenshots/`, and update README/docs test counts where needed.
 5. Fill in the "Contract, fixtures, OpenAPI, screenshots" section of the PR template.
 

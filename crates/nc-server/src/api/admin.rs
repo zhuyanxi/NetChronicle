@@ -3,16 +3,168 @@
 use std::sync::Arc;
 
 use axum::extract::State;
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
+use nc_core::{Database, MetricRecovery, StorageCheck};
+use nc_meta::MetaStore;
 use serde_json::{json, Value};
 
 use crate::api::error::ApiError;
 use crate::api::extract::ApiPath;
 use crate::api::schema::{
     CapabilitiesResponse, ErrorEnvelope, HealthResponse, JobDetailResponse, JobRunResponse,
-    JobsResponse, StatsResponse,
+    JobsResponse, LivenessResponse, StatsResponse,
 };
 use crate::state::AppState;
+
+/// Facts gathered by one health probe.
+struct HealthFacts {
+    metadata_ok: bool,
+    storage_ok: bool,
+    metrics_ok: bool,
+    storage: StorageCheck,
+    recovery: MetricRecovery,
+    commit_seq: u64,
+}
+
+impl HealthFacts {
+    fn collect(db: &Database, meta: &MetaStore) -> Self {
+        let metadata_ok = meta.integrity_ok();
+        let storage = db.storage_check();
+        let storage_ok = storage.ok;
+        let recovery = db.metrics_recovery().clone();
+        let metrics_ok = recovery.healthy();
+        let commit_seq = db.stats().commit_seq;
+        HealthFacts {
+            metadata_ok,
+            storage_ok,
+            metrics_ok,
+            storage,
+            recovery,
+            commit_seq,
+        }
+    }
+
+    /// Degraded fallback used only if the blocking probe task itself fails.
+    fn probe_failed(issue: String) -> Self {
+        HealthFacts {
+            metadata_ok: false,
+            storage_ok: false,
+            metrics_ok: false,
+            storage: StorageCheck {
+                ok: false,
+                issues: vec![issue.clone()],
+                ..StorageCheck::default()
+            },
+            recovery: MetricRecovery {
+                issues: vec![issue],
+                ..MetricRecovery::default()
+            },
+            commit_seq: 0,
+        }
+    }
+}
+
+/// Runs the blocking storage/metadata probe off the async worker threads.
+///
+/// The snapshot and WAL are re-read on every call (no cache), so readiness
+/// reflects corruption introduced after startup. A panic in the probe task is
+/// reported as a degraded result instead of failing the health endpoint.
+async fn health_facts(state: &Arc<AppState>) -> HealthFacts {
+    let db = state.db.clone();
+    let meta = state.meta.clone();
+    match tokio::task::spawn_blocking(move || HealthFacts::collect(&db, &meta)).await {
+        Ok(facts) => facts,
+        Err(err) => {
+            tracing::error!(error = %err, "health probe task failed");
+            HealthFacts::probe_failed(format!("health probe task failed: {err}"))
+        }
+    }
+}
+
+fn ready(st: &AppState, facts: &HealthFacts) -> bool {
+    facts.metadata_ok && facts.storage_ok && facts.metrics_ok && !st.is_shutting_down()
+}
+
+fn metrics_reconciliation_json(recovery: &MetricRecovery) -> Value {
+    json!({
+        "healthy": recovery.healthy(),
+        "scanned_files": recovery.scanned_files,
+        "catalog_segments": recovery.catalog_segments,
+        "valid_segments": recovery.valid_segments,
+        "imported_orphans": recovery.imported_orphans,
+        "repaired_segment_rows": recovery.repaired_segment_rows,
+        "removed_missing_rows": recovery.removed_missing_rows,
+        "removed_corrupt_rows": recovery.removed_corrupt_rows,
+        "quarantined_files": recovery.quarantined_files,
+        "sidecars_recovered": recovery.sidecars_recovered,
+        "orphan_sidecars_removed": recovery.orphan_sidecars_removed,
+        "stale_temps_removed": recovery.stale_temps_removed,
+        "issues": &recovery.issues,
+    })
+}
+
+/// Builds the full health payload shared by `/v1/health` and
+/// `/v1/health/ready`.
+fn health_payload(st: &AppState, facts: &HealthFacts, status: &str) -> Value {
+    let is_ready = ready(st, facts);
+    let shutting_down = st.is_shutting_down();
+    let mut warnings: Vec<String> = Vec::new();
+    for issue in facts
+        .recovery
+        .issues
+        .iter()
+        .chain(facts.storage.issues.iter())
+    {
+        if !warnings.contains(issue) {
+            warnings.push(issue.clone());
+        }
+    }
+    if shutting_down {
+        let warning = "server is shutting down".to_string();
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+
+    json!({
+        "status": status,
+        "version": nc_core::VERSION,
+        "worker_id": st.worker_id,
+        "started_at": st.started_at,
+        "commit_seq": facts.commit_seq,
+        "metadata_ok": facts.metadata_ok,
+        "metrics_ok": facts.metrics_ok,
+        "metrics_reconciliation": metrics_reconciliation_json(&facts.recovery),
+        "warnings": warnings,
+        "workers_enabled": st.config.workers,
+        "live": true,
+        "ready": is_ready,
+        "storage_ok": facts.storage_ok,
+        "shutting_down": shutting_down,
+        "storage": &facts.storage,
+        "security": {
+            "bearer_token_required": st.config.api_token.is_some(),
+            "cors_enabled": !st.config.cors_origins.is_empty(),
+            "cors_origins": &st.config.cors_origins,
+        },
+        "limits": {
+            "max_body_bytes": st.config.max_body_bytes,
+            "request_timeout_ms": st.config.request_timeout_ms,
+            "rate_limit_rps": st.config.rate_limit_rps,
+            "rate_limit_burst": st.config.effective_rate_limit_burst(),
+            "max_in_flight": st.config.max_in_flight,
+        },
+        "checks": {
+            "liveness": true,
+            "metadata": facts.metadata_ok,
+            "storage": facts.storage_ok,
+            "metrics": facts.metrics_ok,
+            "shutting_down": shutting_down,
+        },
+    })
+}
 
 /// GET /v1/health
 #[utoipa::path(
@@ -21,48 +173,85 @@ use crate::state::AppState;
     tag = "Operations",
     summary = "Health check",
     responses(
-        (status = 200, description = "Service, metadata and metric reconciliation health", body = HealthResponse),
+        (status = 200, description = "Always 200 while responding. status is ok when metadata, storage, metric reconciliation and shutdown checks are all healthy, otherwise degraded", body = HealthResponse),
         (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
-        (status = 500, description = "Internal error", body = ErrorEnvelope),
-        (status = 503, description = "Storage unavailable (metadata or metric store failure)", body = ErrorEnvelope)
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
 pub async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let integrity = st.meta.integrity_ok();
-    let commit_seq = st.db.stats().commit_seq;
-    let recovery = st.db.metrics_recovery();
-    let metrics_ok = recovery.healthy();
-    let status = if integrity && metrics_ok {
-        "ok"
-    } else {
-        "degraded"
-    };
+    let facts = health_facts(&st).await;
+    let status = if ready(&st, &facts) { "ok" } else { "degraded" };
+    Json(health_payload(&st, &facts, status))
+}
+
+/// GET /v1/health/live
+///
+/// Liveness: always 200 while this process can answer requests, even while
+/// shutting down or with damaged storage. Never touches the storage engine.
+#[utoipa::path(
+    get,
+    path = "/v1/health/live",
+    tag = "Operations",
+    summary = "Liveness probe",
+    responses(
+        (status = 200, description = "Process is alive and serving requests; shutting_down reports graceful shutdown in progress", body = LivenessResponse),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope)
+    )
+)]
+pub async fn health_live(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
-        "status": status,
+        "status": "ok",
+        "live": true,
+        "shutting_down": st.is_shutting_down(),
         "version": nc_core::VERSION,
         "worker_id": st.worker_id,
         "started_at": st.started_at,
-        "commit_seq": commit_seq,
-        "metadata_ok": integrity,
-        "metrics_ok": metrics_ok,
-        "metrics_reconciliation": {
-            "healthy": metrics_ok,
-            "scanned_files": recovery.scanned_files,
-            "catalog_segments": recovery.catalog_segments,
-            "valid_segments": recovery.valid_segments,
-            "imported_orphans": recovery.imported_orphans,
-            "repaired_segment_rows": recovery.repaired_segment_rows,
-            "removed_missing_rows": recovery.removed_missing_rows,
-            "removed_corrupt_rows": recovery.removed_corrupt_rows,
-            "quarantined_files": recovery.quarantined_files,
-            "sidecars_recovered": recovery.sidecars_recovered,
-            "orphan_sidecars_removed": recovery.orphan_sidecars_removed,
-            "stale_temps_removed": recovery.stale_temps_removed,
-            "issues": recovery.issues,
-        },
-        "warnings": recovery.issues,
-        "workers_enabled": st.config.workers,
+        "uptime_seconds": st.uptime_seconds(),
     }))
+}
+
+/// GET /v1/health/ready
+///
+/// Readiness: the same full payload as `/v1/health` with `status` set to
+/// `ready` or `not_ready`; HTTP 200 when ready, 503 otherwise. The body is a
+/// health payload, not the `ErrorEnvelope`.
+#[utoipa::path(
+    get,
+    path = "/v1/health/ready",
+    tag = "Operations",
+    summary = "Readiness probe",
+    responses(
+        (status = 200, description = "Ready: metadata, storage and metric reconciliation are healthy and shutdown is not in progress (status=ready)", body = HealthResponse),
+        (status = 405, description = "Method not allowed for this route (Allow header lists allowed methods)", body = ErrorEnvelope),
+        (status = 503, description = "Not ready: the same full health payload with status=not_ready (not an ErrorEnvelope)", body = HealthResponse)
+    )
+)]
+pub async fn health_ready(State(st): State<Arc<AppState>>) -> Response {
+    let facts = health_facts(&st).await;
+    let is_ready = ready(&st, &facts);
+    let status = if is_ready { "ready" } else { "not_ready" };
+    let payload = health_payload(&st, &facts, status);
+    if is_ready {
+        (StatusCode::OK, Json(payload)).into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, Json(payload)).into_response()
+    }
+}
+
+/// GET /metrics
+///
+/// Prometheus text exposition. Not a JSON API operation (and therefore not in
+/// the OpenAPI document); protected by the bearer token when one is
+/// configured. The exposition always includes request, query, job and storage
+/// series, even when no traffic occurred since startup.
+pub async fn metrics(State(st): State<Arc<AppState>>) -> Response {
+    let body = crate::observe::render_prometheus(&st);
+    let mut response = body.into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    response
 }
 
 /// GET /v1/stats
@@ -150,6 +339,8 @@ pub async fn capabilities() -> Json<Value> {
             "GET /v1/changes",
             "GET /v1/stats",
             "GET /v1/health",
+            "GET /v1/health/live",
+            "GET /v1/health/ready",
             "GET /v1/jobs",
             "GET /v1/jobs/{name}"
         ],
@@ -167,7 +358,11 @@ pub async fn capabilities() -> Json<Value> {
             "edges are addressed by (src, dst, type) and never by a client id",
             "deleting a vertex closes its incident edges in the same commit",
             "metric samples for unknown relations are counted, not silently dropped",
-            "write_endpoints, read_endpoints and job_endpoints enumerate all JSON API operations; docs_endpoints lists the OpenAPI and Swagger resources"
+            "write_endpoints, read_endpoints and job_endpoints enumerate all JSON API operations; docs_endpoints lists the OpenAPI and Swagger resources",
+            "GET /v1/health is always 200 with status ok or degraded; GET /v1/health/live is the liveness probe; GET /v1/health/ready returns 200 with status ready or 503 with status not_ready plus the same full health payload",
+            "GET /metrics is a Prometheus text exposition outside /v1 and is not a JSON API operation; it is protected by the bearer token when NC_API_TOKEN is set",
+            "when NC_API_TOKEN is set, every /v1/ route except the three health probes requires Authorization: Bearer; GET /metrics requires it too; Swagger UI and /api-doc/openapi.json stay public",
+            "CORS headers are emitted only when NC_CORS_ORIGINS is configured; allowed preflight OPTIONS requests answer 204 before auth, rate limiting, concurrency and timeout"
         ]
     }))
 }
@@ -267,27 +462,41 @@ async fn run_manual_sync(
                 "manual run {run_id} could not be claimed for synchronous execution"
             ))
         })?;
+    let started = std::time::Instant::now();
     let st_blocking = st.clone();
     let outcome =
         tokio::task::spawn_blocking(move || crate::workers::run_job_sync(&st_blocking, &kind))
             .await;
+    let elapsed = started.elapsed();
     let (status, detail, error) = match outcome {
         Ok(Ok(detail)) => {
-            let recorded =
-                st.scheduler
-                    .complete_owned(claimed.id, &worker, claimed.attempt, Some(&detail))?;
+            let recorded = match st.scheduler.complete_owned(
+                claimed.id,
+                &worker,
+                claimed.attempt,
+                Some(&detail),
+            ) {
+                Ok(recorded) => recorded,
+                Err(err) => {
+                    st.observe.record_job(&name, "failed", elapsed);
+                    return Err(err.into());
+                }
+            };
             if !recorded {
+                st.observe.record_job(&name, "failed", elapsed);
                 return Err(ApiError::unavailable(format!(
                     "manual run {} lost its lease before completion",
                     claimed.id
                 )));
             }
+            st.observe.record_job(&name, "succeeded", elapsed);
             ("succeeded", Some(detail), None)
         }
         Ok(Err(error)) => {
             let _ = st
                 .scheduler
                 .fail_owned(claimed.id, &worker, claimed.attempt, &error);
+            st.observe.record_job(&name, "failed", elapsed);
             ("failed", None, Some(error))
         }
         Err(err) => {
@@ -295,6 +504,7 @@ async fn run_manual_sync(
             let _ = st
                 .scheduler
                 .fail_owned(claimed.id, &worker, claimed.attempt, &error);
+            st.observe.record_job(&name, "failed", elapsed);
             ("failed", None, Some(error))
         }
     };

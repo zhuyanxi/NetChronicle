@@ -7,6 +7,7 @@ use nc_meta::{MetaStore, Scheduler};
 use tokio::sync::watch;
 
 use crate::config::ServerConfig;
+use crate::observe::RuntimeObservability;
 
 /// Everything a handler needs.
 pub struct AppState {
@@ -18,6 +19,8 @@ pub struct AppState {
     pub scheduler: Arc<Scheduler>,
     /// Effective configuration.
     pub config: Arc<ServerConfig>,
+    /// Runtime metrics, rate limiter and concurrency limiter.
+    pub observe: Arc<RuntimeObservability>,
     /// Identity of this process inside the lease table.
     pub worker_id: String,
     /// Start time in epoch microseconds.
@@ -75,11 +78,13 @@ impl AppState {
             std::process::id()
         );
 
+        let observe = Arc::new(RuntimeObservability::new(&config));
         Ok(Arc::new(AppState {
             db,
             meta,
             scheduler,
             config: Arc::new(config),
+            observe,
             worker_id,
             started_at: nc_meta::now_millis() * 1000,
             shutdown_tx,
@@ -110,6 +115,12 @@ impl AppState {
     /// Current wall clock in microseconds.
     pub fn now_micros(&self) -> i64 {
         nc_meta::now_millis() * 1000
+    }
+
+    /// Whole seconds elapsed since this process opened the data directory.
+    pub fn uptime_seconds(&self) -> u64 {
+        let now = nc_meta::now_millis() * 1000;
+        ((now - self.started_at).max(0) as u64) / 1_000_000
     }
 
     /// Default page size bounded by the configured maximum.

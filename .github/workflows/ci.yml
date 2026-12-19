@@ -145,7 +145,7 @@ jobs:
         run: ./scripts/bundle.sh
 
       # scripts/smoke.sh brings up a seeded, isolated stack on free ports
-      # (python3 + curl are required) and runs 214 HTTP checks, then tears it
+      # (python3 + curl are required) and runs 253 HTTP checks (260 with NC_API_TOKEN), then tears it
       # down. It only runs the HTTP smoke suite; Playwright lives in e2e.yml.
       - name: HTTP smoke test
         working-directory: frontend

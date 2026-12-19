@@ -59,16 +59,37 @@ async fn load_health(api: &ApiClient) -> HealthSummary {
                 tone,
                 label: format!("Engine {}", health.status),
                 title: format!(
-                    "NetChronicle {} · commit_seq {} · worker {}",
-                    health.version, health.commit_seq, health.worker_id
+                    "NetChronicle {} · commit_seq {} · worker {} · live {} · ready {}",
+                    health.version,
+                    health.commit_seq,
+                    health.worker_id,
+                    if health.is_live() { "true" } else { "false" },
+                    if health.ready { "true" } else { "false" }
                 ),
             }
         }
-        Err(error) => HealthSummary {
-            tone: "down",
-            label: "Engine unreachable".to_string(),
-            title: format!("{} ({})", error.message, api.base_url()),
-        },
+        Err(error) => {
+            let (tone, label) = if error.is_timeout() {
+                ("down", "Engine timed out".to_string())
+            } else if error.is_unreachable() {
+                ("down", "Engine unreachable".to_string())
+            } else {
+                match error.status {
+                    Some(401) => ("degraded", "Engine auth required".to_string()),
+                    Some(403) => ("degraded", "Engine access denied".to_string()),
+                    Some(408) => ("down", "Engine timed out".to_string()),
+                    Some(429) => ("degraded", "Engine rate-limited".to_string()),
+                    Some(503) => ("down", "Engine unavailable".to_string()),
+                    Some(status) => ("down", format!("Engine error {status}")),
+                    None => ("down", "Engine error".to_string()),
+                }
+            };
+            HealthSummary {
+                tone,
+                label,
+                title: format!("{} ({})", error.message, api.base_url()),
+            }
+        }
     }
 }
 
@@ -345,6 +366,39 @@ async fn overview(cx: &Cx) -> Result<impl View> {
                 let health_label = if health_ok { "healthy" } else { "degraded" };
                 let health_badge_class = if health_ok { "badge badge-ok" } else { "badge badge-warn" };
                 let recon = &data.health.metrics_reconciliation;
+                let live = data.health.is_live();
+                let ready = data.health.is_ready();
+                let storage = &data.health.storage;
+                let checks = &data.health.checks;
+                let snapshot_text = if storage.snapshot_present {
+                    match storage.snapshot_commit_seq {
+                        Some(seq) => format!("present @ commit {seq}"),
+                        None => "present".to_string(),
+                    }
+                } else {
+                    "absent".to_string()
+                };
+                let wal_text = format!(
+                    "{} ({} valid bytes · {} records{})",
+                    format_bytes(storage.wal_bytes),
+                    storage.wal_valid_bytes,
+                    storage.wal_records,
+                    if storage.wal_truncated_tail {
+                        " · truncated tail"
+                    } else {
+                        ""
+                    }
+                );
+                let missing_text = if storage.missing_segments.is_empty() {
+                    "none".to_string()
+                } else {
+                    storage
+                        .missing_segments
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
 
                 <div class="stat-grid" aria-label="Engine statistics">
                     stat_card(label: "Entities", value: graph.entities.to_string(), hint: "vertices in the graph", accent: "var(--lime)")
@@ -363,7 +417,7 @@ async fn overview(cx: &Cx) -> Result<impl View> {
                             <div class="card-head">
                                 <div class="card-head-text">
                                     <h2 class="card-title" id="health-title">"Engine health"</h2>
-                                    <p class="card-desc">"Metadata integrity, startup metric reconciliation and worker status."</p>
+                                    <p class="card-desc">"Liveness and readiness, storage integrity, metadata, startup metric reconciliation and worker status."</p>
                                 </div>
                                 <span class=(health_badge_class)>
                                     (health_label)
@@ -371,6 +425,21 @@ async fn overview(cx: &Cx) -> Result<impl View> {
                             </div>
                             <div class="card-body">
                                 <div class="health-list">
+                                    <div class="health-item">
+                                        <span class=(if live { "dot good" } else { "dot bad" })></span>
+                                        <span class="label">"Liveness"</span>
+                                        <span class="value">(if live { "ok" } else { "failed" })</span>
+                                    </div>
+                                    <div class="health-item">
+                                        <span class=(if ready { "dot good" } else { "dot bad" })></span>
+                                        <span class="label">"Readiness"</span>
+                                        <span class="value">(if ready { "ready" } else { "not ready" })</span>
+                                    </div>
+                                    <div class="health-item">
+                                        <span class=(if data.health.storage_ok { "dot good" } else { "dot bad" })></span>
+                                        <span class="label">"Storage check"</span>
+                                        <span class="value">(if data.health.storage_ok { "ok" } else { "failed" })</span>
+                                    </div>
                                     <div class="health-item">
                                         <span class=(if data.health.metadata_ok { "dot good" } else { "dot bad" })></span>
                                         <span class="label">"Metadata probe"</span>
@@ -385,6 +454,11 @@ async fn overview(cx: &Cx) -> Result<impl View> {
                                         <span class="dot good"></span>
                                         <span class="label">"Workers"</span>
                                         <span class="value">(if data.health.workers_enabled { "enabled" } else { "disabled" })</span>
+                                    </div>
+                                    <div class="health-item">
+                                        <span class=(if data.health.shutting_down { "dot bad" } else { "dot good" })></span>
+                                        <span class="label">"Shutting down"</span>
+                                        <span class="value">(if data.health.shutting_down { "yes" } else { "no" })</span>
                                     </div>
                                     <div class="health-item">
                                         <span class="dot good"></span>
@@ -407,6 +481,20 @@ async fn overview(cx: &Cx) -> Result<impl View> {
                                     </div>
                                 }
 
+                                if !storage.issues.is_empty() {
+                                    <div class="alert alert-warn" role="status">
+                                        (icon(Icon::Alert))
+                                        <div class="alert-body">
+                                            <p class="alert-title">"Storage issues"</p>
+                                            <ul class="small">
+                                                for issue in &storage.issues {
+                                                    <li>(issue.as_str())</li>
+                                                }
+                                            </ul>
+                                        </div>
+                                    </div>
+                                }
+
                                 <dl class="kv">
                                     <dt>"Version"</dt>
                                     <dd class="mono">(data.health.version.as_str())</dd>
@@ -416,6 +504,21 @@ async fn overview(cx: &Cx) -> Result<impl View> {
                                     <dd>
                                         <time datetime=(format_rfc3339(data.health.started_at))>(format_ts(data.health.started_at))</time>
                                         " · "(started_ago.as_str())
+                                    </dd>
+                                    <dt>"Storage"</dt>
+                                    <dd>
+                                        "snapshot "(snapshot_text.as_str())
+                                        " · WAL "(wal_text.as_str())
+                                        " · "(storage.segments)" metric segment(s)"
+                                        " · missing segments: "(missing_text.as_str())
+                                    </dd>
+                                    <dt>"Checks"</dt>
+                                    <dd>
+                                        "liveness "(if checks.liveness { "ok" } else { "failed" })
+                                        " · metadata "(if checks.metadata { "ok" } else { "failed" })
+                                        " · storage "(if checks.storage { "ok" } else { "failed" })
+                                        " · metrics "(if checks.metrics { "ok" } else { "failed" })
+                                        " · shutting down "(if checks.shutting_down { "yes" } else { "no" })
                                     </dd>
                                     <dt>"Reconciliation"</dt>
                                     <dd>
@@ -428,7 +531,7 @@ async fn overview(cx: &Cx) -> Result<impl View> {
                                 </dl>
                             </div>
                             <div class="card-foot">
-                                <span>"Probe verdicts are from startup; restart to re-run reconciliation."</span>
+                                <span>"Readiness, storage and metadata checks are live probes; startup reconciliation re-runs on restart."</span>
                                 <a href="/jobs">(icon(Icon::Cpu))"Open jobs"</a>
                             </div>
                         </section>

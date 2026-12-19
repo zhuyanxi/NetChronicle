@@ -267,9 +267,20 @@ impl MetaStore {
         self.conn.lock()
     }
 
-    /// Runs a small integrity probe used by `/v1/health`.
+    /// Runs the lightweight integrity probe used by `/v1/health`.
+    ///
+    /// `PRAGMA quick_check(1)` walks the database's b-trees and returns a
+    /// single row: `"ok"` when the file is structurally sound, or the first
+    /// integrity error otherwise. Any other result (or SQLite error) is
+    /// treated as a failure. A final `SELECT 1` confirms the connection can
+    /// still execute a statement. The probe is read-only.
     pub fn integrity_ok(&self) -> bool {
         let conn = self.conn.lock();
+        let quick: Result<String, _> = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0));
+        match quick {
+            Ok(ref value) if value == "ok" => {}
+            _ => return false,
+        }
         conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
             .is_ok()
     }

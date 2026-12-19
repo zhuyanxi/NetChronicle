@@ -47,7 +47,7 @@ cargo build --release
 
 服务启动后可访问 `http://127.0.0.1:8080/swagger` 打开交互式 API 文档并使用 **Try it out**。
 OpenAPI 3.1 文档（`/api-doc/openapi.json`）包含核心请求/响应与共享 `ErrorEnvelope` 的 typed component schema；
-`GET /v1/capabilities` 在 write/read/job 三组中列出全部 17 个 JSON 操作并另列 docs，`GET /v1/stats`
+`GET /v1/capabilities` 在 write/read/job 三组中列出全部 19 个 JSON 操作并另列 docs，`GET /v1/stats`
 把真正的 anchors/full_snapshots 与 delta versions、absence markers 分开统计。
 
 也可以用一条命令查看整个引擎的运行效果（无需服务器或客户端）：
@@ -284,6 +284,12 @@ curl -X POST localhost:8080/v1/jobs/metrics.flush/run
 | | `NC_RETENTION_SECS` | `300` | 整数 `1..=86400`；retention 清扫周期 |
 | | `NC_RETENTION_DAYS` | `7` | 整数 `0..=3650`；指标保留期限（`0` 关闭清扫） |
 | | `NC_LEASE_MS` | `15000` | 整数 `50..=3600000`；worker lease 时长（下限与运行时一致） |
+| | `NC_API_TOKEN` | 未设置 | 可选 bearer token；启用后除健康探针外的所有 `/v1/*`（以及 `/metrics`）要求认证；仅环境变量，`info`/日志不输出 |
+| | `NC_CORS_ORIGINS` | 空 | `*` 或逗号分隔的允许浏览器 origin；启用 CORS 与 `OPTIONS` 预检，其他 origin 返回 403 |
+| | `NC_REQUEST_TIMEOUT_MS` | `30000` | 整数 `0..=3600000`；服务端请求超时（0 关闭）；超时返回 408 `request_timeout` |
+| | `NC_RATE_LIMIT_RPS` | `0` | 整数 `0..=100000`；按对端 IP 的令牌桶补充速率（0 关闭）；超限 429 + `Retry-After` |
+| | `NC_RATE_LIMIT_BURST` | `0` → `max(rps,1)` | 整数 `0..=1000000`；限流开启时的突发容量 |
+| | `NC_MAX_IN_FLIGHT` | `0` | 整数 `0..=100000`；非健康并发请求上限（0 关闭）；超限 503 `overloaded` + `Retry-After` |
 | | `NC_LOG` | `info` | tracing 过滤器；非法值向 stderr 警告并回退 `info`（不致命） |
 
 `netchronicle info` 默认**只读**：输出解析后的完整配置与 `data_dir: {path, exists, initialized}`、
@@ -295,6 +301,26 @@ curl -X POST localhost:8080/v1/jobs/metrics.flush/run
 
 ---
 
+## 安全与运维
+
+`serve` 默认只绑定回环地址且**默认关闭身份验证**。超出本地开发使用时：为 API 设置 bearer
+token（`NC_API_TOKEN`，仅环境变量；启用后除三个健康探针外的所有 `/v1/*` 以及 `/metrics` 都需要
+`Authorization: Bearer`），console BFF 模式保持 CORS 关闭，或为直接浏览器客户端显式配置
+`NC_CORS_ORIGINS` 白名单；可按需启用按对端限流（`NC_RATE_LIMIT_RPS`/`NC_RATE_LIMIT_BURST`）、
+并发闸门（`NC_MAX_IN_FLIGHT`）与请求超时（`NC_REQUEST_TIMEOUT_MS`）。console 从自身进程环境读取同一个
+token，绝不发送给浏览器；console 没有内置登录——暴露到回环之外时必须放在带认证的反向代理/TLS 后面。
+console 的写表单有 Origin/`Sec-Fetch-Site` CSRF 防护与 SameSite cookie。
+
+探针：`GET /v1/health/live`（存活）、`GET /v1/health/ready`（200/503 就绪：SQLite quick check、
+snapshot/WAL 可读性、指标 segment 对账）以及字段更丰富的 `GET /v1/health`。Prometheus 抓取
+`GET /metrics`（配置 token 时同样需要 bearer），提供请求/路由延迟与状态计数、查询耗时、job 执行与实时
+存储 gauge；每个响应都有 `x-request-id`，并写入结构化访问日志。
+
+完整运维手册（token/CORS/限流设置、探针、Prometheus 指标名、备份/恢复、磁盘满与损坏处理、升级步骤、
+console 部署）见 [docs/operations.md](docs/operations.md)。
+
+---
+
 ## 项目结构
 
 ```text
@@ -303,7 +329,7 @@ crates/
   nc-meta/     SQLite 元数据与基于租约的任务调度器
   nc-server/   HTTP API（axum）、后台运行时、CLI
 docs/
-  api.md, architecture.md
+  api.md, architecture.md, operations.md
   research/    本引擎设计所依据的研究资料
 frontend/      NetChronicle Console：Topcoat v0.12.1 SSR 控制台（见 frontend/README.md）
 examples/      API-only 采样夹具与冒烟脚本（examples/README.md）
@@ -314,8 +340,8 @@ scripts/       基准、链接检查与复现脚本
 
 ```bash
 # 后端需要 Rust 1.88+（MSRV；CI 同时跑 1.99.1）；前端需要 1.99.1 + Node 24
-cargo test --locked                    # 203 个测试：单元、引擎集成、调度器、HTTP、CLI
-cargo test --workspace --all-features --locked   # 276 个测试，含 durability/crash recovery/concurrency
+cargo test --locked                    # 248 个测试：单元、引擎集成、调度器、HTTP、CLI
+cargo test --workspace --all-features --locked   # 321 个测试，含 durability/crash recovery/concurrency
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ./scripts/bench.sh --profile smoke     # NC-015 短时性能门禁（full 用 --profile full）
@@ -368,8 +394,9 @@ pwsh -File examples/smoke.ps1 -Base http://127.0.0.1:8080   # PowerShell 7 等�
 ```
 
 冒烟分层（从窄到宽）：`examples/smoke.*`（58 条 API-only 断言，含真正跨边的 metric TRAVERSE：
-api-7d9 出发 `rps avg >= 130`）、console 的 `frontend/scripts/smoke.sh`（214 条 HTTP 检查，覆盖全部页面/
-集成）与 `frontend/scripts/e2e.sh`（47 个 Playwright 浏览器测试，CI 中定时/手动）。console 的 canonical
+api-7d9 出发 `rps avg >= 130`）、console 的 `frontend/scripts/smoke.sh`（253 条 HTTP 检查，覆盖全部页面/
+集成；配置 `NC_API_TOKEN` 时 260 条）与 `frontend/scripts/e2e.sh`（49 个 Playwright 测试：默认 48 通过 +
+1 个 auth-only skip；带 token 的 47 个 auth specs 通过）。console 的 canonical
 seed 是 `frontend/scripts/seed-canonical.py --verify`；分层对照见
 [examples/README.md](examples/README.md#smoke-test-layers)。
 
@@ -380,10 +407,10 @@ Playwright 需要 Node 24）都由 GitHub Actions 覆盖：
 
 * [.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次 push/PR 运行：后端在 Rust **1.88.0** 与
   **1.99.1** 上测试（默认 + `--all-features`，`--locked`）、fmt/clippy（`-D warnings`）与 rustdoc
-  （`-D warnings`）；前端 fmt/clippy/test + asset bundle + 214 项 smoke stack；116 项 benchmark smoke；
+  （`-D warnings`）；前端 fmt/clippy/test + asset bundle + 253 项 smoke stack；116 项 benchmark smoke；
   以及仓库链接检查器。必需门禁汇总到 `CI summary` job。
-* [.github/workflows/e2e.yml](.github/workflows/e2e.yml) 每周日 04:00 UTC 定时运行并按需手动触发 47 个
-  Playwright 测试；由于需要 Node 24 与系统 Chrome，Playwright 不作为逐 PR 门禁。本地运行：
+* [.github/workflows/e2e.yml](.github/workflows/e2e.yml) 每周日 04:00 UTC 定时运行并按需手动触发 49 个
+  Playwright 测试（默认 48 通过 + 1 个 auth-only skip）；由于需要 Node 24 与系统 Chrome，Playwright 不作为逐 PR 门禁。本地运行：
   `cd frontend && ./scripts/e2e.sh`。
 * [CONTRIBUTING.md](CONTRIBUTING.md) 记录双工具链策略、本地命令、PR 模板、提交规范与 fixture 门禁；
   fixture 刷新流程见 [frontend/docs/fixture-refresh.md](frontend/docs/fixture-refresh.md)。
@@ -401,7 +428,7 @@ Rust 1.99.1。仓库历史使用小而聚焦的提交（建议 Conventional Comm
 * [docs/performance.md](docs/performance.md) 记录了实测基线与 NC-016 结果（release、Apple M4、10,050 实体 / 100,000 关系 / 218,050 版本，3 次运行中位数）：AS OF ~40 ms、DURING ~107 ms、DIFF ~45 ms、TRAVERSE 0.87 ms（无 metric）/0.06 ms（metric predicate）、PATH 4.84 ms（hops）/0.14 ms（metric）、200 条边引擎 overlay 11.8 ms（原 613 ms）、metric range 0.17 ms（原 98 ms）。node→type 邻接索引、O(1) 符号查找、decoded segment cache 与 HTTP 按页 overlay 把 10k 行 console overlay 页面从 9.3 s 降到 0.39 s（后端 9.06 s → 0.066 s）。剩余取舍（少量 borderline 指标、约 0.7 s 的 BFF 主导 traverse/path 页面、54 MB 的 `/metrics` picker）与复现命令见 docs/performance.md。
 * 尚无压缩整理（compaction）；数据保留以数据段为粒度执行。
 * p99 是精确计算的，因此需要从原始数据点解码；目前没有使用近似草图。
-* 没有身份验证。请绑定到回环地址，或将服务置于网关之后。
+* **身份验证为可选且默认关闭**（`NC_API_TOKEN`）；CORS 需显式配置（`NC_CORS_ORIGINS`），限流/并发默认关闭。请绑定回环地址，或将 API/console 置于带认证的网关之后；console 没有内置登录，不可直接暴露。见 [docs/operations.md](docs/operations.md)。
 * 单写者通过 `data.lock` 强制执行：同一数据目录的第二个服务实例会启动失败；不支持多写者或分布式执行。
 * 指标点在 flush 成功前只存在于内存缓冲中，崩溃可能丢失未 flush 的点；启动对账可能隔离损坏的 segment，并通过降级的健康状态暴露问题。
 

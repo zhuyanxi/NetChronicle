@@ -54,7 +54,7 @@ cargo build --release
 
 Open `http://127.0.0.1:8080/swagger` for the interactive API reference and **Try it out**.
 The OpenAPI 3.1 document (`/api-doc/openapi.json`) carries typed component schemas for the core
-requests, responses and the shared `ErrorEnvelope`; `GET /v1/capabilities` lists all 17 JSON
+requests, responses and the shared `ErrorEnvelope`; `GET /v1/capabilities` lists all 19 JSON
 operations in write/read/job groups plus docs, and `GET /v1/stats` separates true
 anchors/full_snapshots from delta versions and absence markers.
 
@@ -334,6 +334,12 @@ rejected rather than silently clamped. Boolean values accept `true/false`, `1/0`
 | | `NC_RETENTION_SECS` | `300` | integer `1..=86400`; retention sweep period |
 | | `NC_RETENTION_DAYS` | `7` | integer `0..=3650`; metric retention horizon (`0` disables the sweep) |
 | | `NC_LEASE_MS` | `15000` | integer `50..=3600000`; worker lease duration (min matches the runtime) |
+| | `NC_API_TOKEN` | unset | optional bearer token; enables auth on all `/v1/*` except health probes, plus `/metrics`; env-only, never printed by `info`/logs |
+| | `NC_CORS_ORIGINS` | empty | `*` or comma-separated allowed browser origins; enables CORS + `OPTIONS` preflight, other origins get 403 |
+| | `NC_REQUEST_TIMEOUT_MS` | `30000` | integer `0..=3600000`; server request deadline (0 disables); expiry is 408 `request_timeout` |
+| | `NC_RATE_LIMIT_RPS` | `0` | integer `0..=100000`; per-peer-IP token-bucket refill rate (0 disables); excess is 429 + `Retry-After` |
+| | `NC_RATE_LIMIT_BURST` | `0` → `max(rps,1)` | integer `0..=1000000`; burst capacity when rate limiting is on |
+| | `NC_MAX_IN_FLIGHT` | `0` | integer `0..=100000`; concurrent non-health requests (0 disables); excess is 503 `overloaded` + `Retry-After` |
 | | `NC_LOG` | `info` | tracing filter; an invalid value warns on stderr and falls back to `info` (not fatal) |
 
 `netchronicle info` is **read-only by default**: it prints the resolved configuration plus
@@ -348,6 +354,30 @@ because the demo seed is not idempotent. `--force` explicitly appends (duplicati
 
 ---
 
+## Security and operations
+
+`serve` binds loopback by default and **authentication is off by default**. For anything beyond
+local development, set a bearer token for the API (`NC_API_TOKEN`, env-only; then all `/v1/*`
+except the three health probes require `Authorization: Bearer`, and so does `/metrics`), leave CORS off for the console
+BFF or allow-list explicit `NC_CORS_ORIGINS` for direct browser clients, and optionally enable
+per-peer rate limiting (`NC_RATE_LIMIT_RPS`/`NC_RATE_LIMIT_BURST`), a concurrency gate
+(`NC_MAX_IN_FLIGHT`) and a request deadline (`NC_REQUEST_TIMEOUT_MS`). The console reads the same
+token server-side from its own `NC_API_TOKEN`; it is never sent to the browser and the console has
+no built-in login — put it behind an authenticating reverse proxy/TLS if exposed beyond loopback.
+Console write forms are protected by an Origin/`Sec-Fetch-Site` CSRF guard and SameSite cookies.
+
+Operational probes: `GET /v1/health/live` (liveness), `GET /v1/health/ready` (200/503 readiness:
+SQLite quick check, snapshot/WAL readability, metric-segment reconciliation), and the enriched
+`GET /v1/health`. Prometheus scrapes `GET /metrics` (bearer-protected when a token is set) for
+request/route latency and status counters, query timings, job runs, and live storage gauges. Every
+response carries `x-request-id`, echoed in structured access logs.
+
+The full runbook — token/CORS/limit settings, probes, Prometheus metric names, backup/restore,
+disk-full and corruption handling, upgrade steps and console deployment — is
+[docs/operations.md](docs/operations.md).
+
+---
+
 ## Project layout
 
 ```text
@@ -356,7 +386,7 @@ crates/
   nc-meta/     SQLite metadata + lease-based job scheduler
   nc-server/   HTTP API (axum), worker runtime, CLI
 docs/
-  api.md, architecture.md
+  api.md, architecture.md, operations.md
   research/    the design research this engine is based on
 frontend/      NetChronicle Console: Topcoat v0.12.1 SSR frontend (see frontend/README.md)
 examples/      API-only sweep fixture and smoke scripts (examples/README.md)
@@ -367,8 +397,8 @@ scripts/       benchmark, link checker and reproduction runner
 
 ```bash
 # backend needs Rust 1.88+ (MSRV; CI also runs 1.99.1); frontend needs 1.99.1 + Node 24
-cargo test --locked                    # 203 tests: unit, engine integration, scheduler, HTTP, CLI
-cargo test --workspace --all-features --locked   # 276 tests incl. durability/crash recovery/concurrency
+cargo test --locked                    # 248 tests: unit, engine integration, scheduler, HTTP, CLI
+cargo test --workspace --all-features --locked   # 321 tests incl. durability/crash recovery/concurrency
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ./scripts/bench.sh --profile smoke     # short NC-015 performance gate (full: --profile full)
@@ -433,8 +463,9 @@ pwsh -File examples/smoke.ps1 -Base http://127.0.0.1:8080   # PowerShell 7 equiv
 
 Smoke layers, from narrowest to broadest: `examples/smoke.*` (58 API-only assertions, one sweep
 with a metric traversal that actually crosses an edge — `rps avg >= 130` from api-7d9), the console
-`frontend/scripts/smoke.sh` (214 HTTP checks across every page/stack integration) and
-`frontend/scripts/e2e.sh` (47 Playwright browser tests, scheduled/manual in CI). The console's
+`frontend/scripts/smoke.sh` (253 HTTP checks across every page/stack integration; 260 with
+`NC_API_TOKEN`) and `frontend/scripts/e2e.sh` (49 Playwright tests: 48 passed + one auth-only skip
+in default mode; 47/47 auth-enabled specs). The console's
 canonical seed is `frontend/scripts/seed-canonical.py --verify`; see
 [examples/README.md](examples/README.md#smoke-test-layers) for the layer comparison.
 
@@ -448,7 +479,7 @@ The root backend workspace (edition 2021, **MSRV 1.88**) and the separate fronte
 * [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every push/PR: backend tests on
   Rust **1.88.0** and **1.99.1** (default + `--all-features`, `--locked`), fmt/clippy
   (`-D warnings`) and rustdoc (`-D warnings`), frontend fmt/clippy/tests + asset bundle + the
-  214-check smoke stack, the 116-check benchmark smoke profile, and the repo link checker.
+  253-check smoke stack, the 116-check benchmark smoke profile, and the repo link checker.
   Required gates roll up into the `CI summary` job.
 * [.github/workflows/e2e.yml](.github/workflows/e2e.yml) runs the 47-test Playwright suite weekly
   (Sunday 04:00 UTC) and on demand; Playwright is not a per-PR gate because it needs Node 24 and
@@ -480,7 +511,7 @@ This is an MVP that is honest about its edges:
   in docs/performance.md.
 * No compaction yet; retention operates at segment granularity.
 * p99 is exact and therefore decoded from raw points; no sketches.
-* No authentication. Bind to loopback or put it behind a gateway.
+* **Authentication is optional and off by default** (`NC_API_TOKEN`); CORS is opt-in (`NC_CORS_ORIGINS`), and rate/concurrency limits default off. Bind to loopback or put the API/console behind an authenticated gateway; the console has no login and must not be exposed directly. See [docs/operations.md](docs/operations.md).
 * Single writer is enforced with `data.lock`; a second server on the same data directory fails.
   Multi-writer / distributed execution is not supported.
 * Metric points are buffered in memory until a flush succeeds; a crash can lose unflushed

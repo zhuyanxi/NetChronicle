@@ -22,12 +22,17 @@ struct Harness {
 }
 
 fn harness() -> (tempfile::TempDir, Harness) {
+    harness_with(|_| {})
+}
+
+fn harness_with(configure: impl FnOnce(&mut ServerConfig)) -> (tempfile::TempDir, Harness) {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = ServerConfig {
+    let mut cfg = ServerConfig {
         data_dir: dir.path().join("data"),
         workers: false,
         ..ServerConfig::default()
     };
+    configure(&mut cfg);
     let state = AppState::open(cfg).unwrap();
     let app = router(state.clone());
     (dir, Harness { app, state })
@@ -85,6 +90,44 @@ async fn raw(
         headers,
         String::from_utf8_lossy(&bytes).into_owned(),
     )
+}
+
+/// Sends a request with arbitrary headers and returns status, headers and text.
+async fn raw_with_headers(
+    h: &Harness,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, HeaderMap, String) {
+    let mut builder = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let req = builder.body(Body::from(body.to_string())).unwrap();
+    let response = h.app.clone().oneshot(req).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_else(|| panic!("missing or non-UTF-8 header {name:?}: {headers:?}"))
+}
+
+fn is_request_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn json_error(
@@ -152,6 +195,60 @@ async fn health_and_capabilities() {
     assert_eq!(v["metrics_reconciliation"]["healthy"], true);
     assert_eq!(v["metrics_reconciliation"]["valid_segments"], 0);
     assert_eq!(v["warnings"].as_array().unwrap().len(), 0);
+    assert_eq!(v["live"], true);
+    assert_eq!(v["ready"], true);
+    assert_eq!(v["storage_ok"], true);
+    assert_eq!(v["shutting_down"], false);
+    assert_eq!(v["storage"]["ok"], true);
+    assert_eq!(v["storage"]["snapshot_present"], false);
+    assert!(v["storage"]["snapshot_commit_seq"].is_null());
+    assert_eq!(v["storage"]["wal_bytes"], 8);
+    assert_eq!(v["storage"]["wal_valid_bytes"], 8);
+    assert_eq!(v["storage"]["wal_records"], 0);
+    assert_eq!(v["storage"]["wal_truncated_tail"], false);
+    assert_eq!(v["storage"]["segments"], 0);
+    assert!(v["storage"]["missing_segments"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(v["storage"]["issues"].as_array().unwrap().is_empty());
+    assert_eq!(v["security"]["bearer_token_required"], false);
+    assert_eq!(v["security"]["cors_enabled"], false);
+    assert!(v["security"]["cors_origins"].as_array().unwrap().is_empty());
+    assert_eq!(v["limits"]["max_body_bytes"], 32 * 1024 * 1024);
+    assert_eq!(v["limits"]["request_timeout_ms"], 30_000);
+    assert_eq!(v["limits"]["rate_limit_rps"], 0);
+    assert_eq!(v["limits"]["rate_limit_burst"], 0);
+    assert_eq!(v["limits"]["max_in_flight"], 0);
+    assert_eq!(v["checks"]["liveness"], true);
+    assert_eq!(v["checks"]["metadata"], true);
+    assert_eq!(v["checks"]["storage"], true);
+    assert_eq!(v["checks"]["metrics"], true);
+    assert_eq!(v["checks"]["shutting_down"], false);
+
+    let (s, live) = get(&h, "/v1/health/live").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(live["status"], "ok");
+    assert_eq!(live["live"], true);
+    assert_eq!(live["shutting_down"], false);
+    assert_eq!(live["version"], v["version"]);
+    assert_eq!(live["worker_id"], v["worker_id"]);
+    assert_eq!(live["started_at"], v["started_at"]);
+    assert!(live["uptime_seconds"].as_u64().is_some(), "{live}");
+
+    let (s, ready) = get(&h, "/v1/health/ready").await;
+    assert_eq!(s, StatusCode::OK, "{ready}");
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["ready"], true);
+    assert_eq!(ready["live"], true);
+    assert_eq!(ready["metadata_ok"], true);
+    assert_eq!(ready["metrics_ok"], true);
+    assert_eq!(ready["storage_ok"], true);
+    assert_eq!(ready["storage"], v["storage"]);
+    assert_eq!(ready["security"], v["security"]);
+    assert_eq!(ready["limits"], v["limits"]);
+    assert_eq!(ready["checks"], v["checks"]);
+    assert_eq!(ready["warnings"], v["warnings"]);
 
     let (s, v) = get(&h, "/v1/capabilities").await;
     assert_eq!(s, StatusCode::OK);
@@ -187,6 +284,8 @@ async fn capabilities_list_jobs_and_docs_and_cover_every_operation() {
             "GET /v1/changes",
             "GET /v1/stats",
             "GET /v1/health",
+            "GET /v1/health/live",
+            "GET /v1/health/ready",
             "GET /v1/jobs",
             "GET /v1/jobs/{name}",
         ]
@@ -216,8 +315,8 @@ async fn capabilities_list_jobs_and_docs_and_cover_every_operation() {
         ]
     );
 
-    // read + write + job cover 16 JSON operations; capabilities itself is the
-    // 17th and lives in docs_endpoints. The union of all four lists covers
+    // read + write + job cover 18 JSON operations; capabilities itself is the
+    // 19th and lives in docs_endpoints. The union of all four lists covers
     // every JSON operation in the OpenAPI document plus the documentation
     // resource paths.
     let mut union = BTreeSet::new();
@@ -235,6 +334,8 @@ async fn capabilities_list_jobs_and_docs_and_cover_every_operation() {
     }
     let expected: BTreeSet<String> = [
         "GET /v1/health",
+        "GET /v1/health/live",
+        "GET /v1/health/ready",
         "GET /v1/stats",
         "GET /v1/capabilities",
         "GET /v1/jobs",
@@ -257,7 +358,7 @@ async fn capabilities_list_jobs_and_docs_and_cover_every_operation() {
     .collect();
     assert_eq!(
         union, expected,
-        "capabilities lists must cover all 17 JSON ops"
+        "capabilities lists must cover all 19 JSON ops"
     );
 
     let mut non_docs = BTreeSet::new();
@@ -274,6 +375,12 @@ async fn capabilities_list_jobs_and_docs_and_cover_every_operation() {
     assert!(strings(&v["notes"])
         .iter()
         .any(|note| note.contains("docs_endpoints")));
+    assert!(strings(&v["notes"])
+        .iter()
+        .any(|note| note.contains("GET /metrics")));
+    assert!(strings(&v["notes"])
+        .iter()
+        .any(|note| note.contains("GET /v1/health/ready")));
 }
 
 #[tokio::test]
@@ -473,6 +580,16 @@ async fn corrupt_metric_segment_degrades_health_but_keeps_queries_healthy() {
     assert_eq!(v["status"], "degraded");
     assert_eq!(v["metadata_ok"], true);
     assert_eq!(v["metrics_ok"], false);
+    assert_eq!(v["ready"], false);
+    assert_eq!(v["live"], true);
+    assert_eq!(v["shutting_down"], false);
+    assert_eq!(
+        v["storage_ok"], true,
+        "startup reconciliation quarantined the corrupt segment; the on-disk storage probe is clean"
+    );
+    assert_eq!(v["storage"]["ok"], true);
+    assert_eq!(v["checks"]["storage"], true);
+    assert_eq!(v["checks"]["metrics"], false);
     assert_eq!(v["metrics_reconciliation"]["healthy"], false);
     assert!(
         v["metrics_reconciliation"]["quarantined_files"]
@@ -487,6 +604,13 @@ async fn corrupt_metric_segment_degrades_health_but_keeps_queries_healthy() {
             >= 1
     );
     assert!(!v["warnings"].as_array().unwrap().is_empty());
+
+    let (s, ready) = get(&h, "/v1/health/ready").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
+    assert_eq!(ready["status"], "not_ready");
+    assert_eq!(ready["ready"], false);
+    assert_eq!(ready["metrics_ok"], false);
+    assert_eq!(ready["storage_ok"], true);
 
     let (s, stats) = get(&h, "/v1/stats").await;
     assert_eq!(s, StatusCode::OK);
@@ -611,6 +735,8 @@ async fn swagger_ui_and_openapi_are_served() {
 
     let operations = [
         ("/v1/health", "get"),
+        ("/v1/health/live", "get"),
+        ("/v1/health/ready", "get"),
         ("/v1/stats", "get"),
         ("/v1/capabilities", "get"),
         ("/v1/jobs", "get"),
@@ -639,8 +765,8 @@ async fn swagger_ui_and_openapi_are_served() {
         documented_operations += item.as_object().unwrap().len();
     }
     assert_eq!(
-        documented_operations, 17,
-        "the document must describe exactly the 17 JSON operations"
+        documented_operations, 19,
+        "the document must describe exactly the 19 JSON operations"
     );
     assert!(
         spec["paths"]["/v1/relations/{id}/metrics"]["get"]["parameters"]
@@ -676,6 +802,16 @@ async fn swagger_ui_and_openapi_are_served() {
         );
         for (code, response) in responses {
             if code == "200" {
+                continue;
+            }
+            if path == "/v1/health/ready" && code == "503" {
+                // Readiness answers 503 with the full health payload, not the
+                // shared ErrorEnvelope (it is a probe result, not an API error).
+                assert_eq!(
+                    response["content"]["application/json"]["schema"]["$ref"],
+                    "#/components/schemas/HealthResponse",
+                    "/v1/health/ready 503 must carry the health payload"
+                );
                 continue;
             }
             assert_eq!(
@@ -879,7 +1015,84 @@ async fn swagger_ui_and_openapi_are_served() {
     for field in ["job_endpoints", "docs_endpoints", "read_endpoints"] {
         assert!(fields("CapabilitiesResponse").contains(&field.to_string()));
     }
-    has_required("HealthResponse", &["metrics_reconciliation", "warnings"]);
+    has_required(
+        "HealthResponse",
+        &[
+            "metrics_reconciliation",
+            "warnings",
+            "live",
+            "ready",
+            "storage_ok",
+            "shutting_down",
+            "storage",
+            "security",
+            "limits",
+            "checks",
+        ],
+    );
+    for schema in [
+        "StorageHealth",
+        "SecurityHealth",
+        "LimitsHealth",
+        "HealthChecks",
+        "LivenessResponse",
+    ] {
+        assert!(
+            schemas.contains_key(schema),
+            "missing health component schema {schema}"
+        );
+    }
+    has_required(
+        "StorageHealth",
+        &[
+            "ok",
+            "snapshot_present",
+            "snapshot_commit_seq",
+            "wal_bytes",
+            "wal_valid_bytes",
+            "wal_records",
+            "wal_truncated_tail",
+            "segments",
+            "missing_segments",
+            "issues",
+        ],
+    );
+    has_required(
+        "SecurityHealth",
+        &["bearer_token_required", "cors_enabled", "cors_origins"],
+    );
+    has_required(
+        "LimitsHealth",
+        &[
+            "max_body_bytes",
+            "request_timeout_ms",
+            "rate_limit_rps",
+            "rate_limit_burst",
+            "max_in_flight",
+        ],
+    );
+    has_required(
+        "HealthChecks",
+        &[
+            "liveness",
+            "metadata",
+            "storage",
+            "metrics",
+            "shutting_down",
+        ],
+    );
+    has_required(
+        "LivenessResponse",
+        &[
+            "status",
+            "live",
+            "shutting_down",
+            "version",
+            "worker_id",
+            "started_at",
+            "uptime_seconds",
+        ],
+    );
     for field in ["jobs", "recent_runs"] {
         assert!(fields("JobsResponse").contains(&field.to_string()));
     }
@@ -3899,4 +4112,1174 @@ async fn as_of_metric_overlay_is_attached_to_the_requested_page_only() {
     assert_eq!(exact["edges"][1]["metrics"]["rps.avg"], 50.0, "{exact}");
     assert_eq!(exact["has_more"], false, "{exact}");
     assert_eq!(exact["truncated"], false, "{exact}");
+}
+
+// ---------------------------------------------------------------------------
+// NC-021: auth, CORS, rate limiting, request ids, readiness and /metrics
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn bearer_auth_protects_api_and_metrics_but_not_health_or_docs() {
+    const TOKEN: &str = "nc-test-token-2f4c9a";
+    let (_d, h) = harness_with(|cfg| cfg.api_token = Some(TOKEN.to_string()));
+    let auth = format!("Bearer {TOKEN}");
+
+    // The three health probes are public and report auth as enabled.
+    for path in ["/v1/health", "/v1/health/live", "/v1/health/ready"] {
+        let (s, headers, body) = raw_with_headers(&h, "GET", path, &[], "").await;
+        assert_eq!(s, StatusCode::OK, "{path}: {body}");
+        assert!(headers.get("www-authenticate").is_none(), "{path}");
+    }
+    let (_, health) = get(&h, "/v1/health").await;
+    assert_eq!(health["security"]["bearer_token_required"], true);
+
+    // Missing credentials -> 401 unauthorized with a Bearer challenge.
+    let (s, headers, body) = raw_with_headers(&h, "GET", "/v1/stats", &[], "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{body}");
+    let value = json_error(s, &headers, &body, StatusCode::UNAUTHORIZED, "unauthorized");
+    assert_eq!(value["error"]["message"], "bearer token required");
+    assert_eq!(
+        header_value(&headers, "www-authenticate"),
+        "Bearer realm=\"netchronicle\""
+    );
+    assert!(is_request_id(header_value(&headers, "x-request-id")));
+    assert_eq!(header_value(&headers, "x-content-type-options"), "nosniff");
+
+    // Wrong token, wrong scheme and malformed headers -> invalid_token.
+    let bad_headers = [
+        format!("Bearer wrong-{TOKEN}"),
+        format!("Basic {TOKEN}"),
+        format!("Token {TOKEN}"),
+        format!("Bearer {TOKEN}suffix"),
+        "Bearer".to_string(),
+    ];
+    for bad in &bad_headers {
+        let (s, headers, body) = raw_with_headers(
+            &h,
+            "GET",
+            "/v1/stats",
+            &[("authorization", bad.as_str())],
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{bad}: {body}");
+        let value = json_error(
+            s,
+            &headers,
+            &body,
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+        );
+        assert_eq!(value["error"]["message"], "invalid bearer token");
+        let challenge = header_value(&headers, "www-authenticate");
+        assert!(
+            challenge.contains("Bearer realm=\"netchronicle\""),
+            "{challenge}"
+        );
+        assert!(challenge.contains("error=\"invalid_token\""), "{challenge}");
+    }
+
+    // The correct token unlocks reads and writes; the scheme is case-insensitive.
+    let (s, headers, body) = raw_with_headers(
+        &h,
+        "GET",
+        "/v1/stats",
+        &[("authorization", auth.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(headers.get("www-authenticate").is_none());
+
+    let entity_body = entities_body(json!([
+        { "kind": "container", "key": "a", "valid_from": 1000, "props": {} }
+    ]))
+    .to_string();
+    let (s, _, body) = raw_with_headers(
+        &h,
+        "POST",
+        "/v1/entities",
+        &[
+            ("content-type", "application/json"),
+            ("authorization", auth.as_str()),
+        ],
+        &entity_body,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+
+    let lower_auth = format!("bearer {TOKEN}");
+    let (s, _, body) = raw_with_headers(
+        &h,
+        "GET",
+        "/v1/stats",
+        &[("authorization", lower_auth.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+
+    // Every /v1/ path except health is protected, including capabilities and
+    // paths that would otherwise be 404 (auth runs before routing).
+    let (s, _, _) = raw_with_headers(&h, "GET", "/v1/capabilities", &[], "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, body) = raw_with_headers(
+        &h,
+        "GET",
+        "/v1/capabilities",
+        &[("authorization", auth.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (s, _, _) = raw_with_headers(&h, "GET", "/v1/nope", &[], "").await;
+    assert_eq!(
+        s,
+        StatusCode::UNAUTHORIZED,
+        "auth precedes routing for /v1/*"
+    );
+    let (s, _, body) = raw_with_headers(
+        &h,
+        "GET",
+        "/v1/nope",
+        &[("authorization", auth.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
+        "route_not_found"
+    );
+
+    // /metrics requires the token and serves Prometheus text.
+    let (s, _, _) = raw_with_headers(&h, "GET", "/metrics", &[], "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, headers, body) = raw_with_headers(
+        &h,
+        "GET",
+        "/metrics",
+        &[("authorization", auth.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        header_value(&headers, "content-type"),
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    assert!(body.contains("netchronicle_build_info"));
+
+    // Swagger UI, the OpenAPI document and non-/v1 paths stay public.
+    let (s, _, body) = raw_with_headers(&h, "GET", "/api-doc/openapi.json", &[], "").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (s, _, _) = raw_with_headers(&h, "GET", "/swagger/", &[], "").await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = raw_with_headers(&h, "GET", "/not-an-api-route", &[], "").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn bearer_auth_is_disabled_by_default_and_writes_work() {
+    let (_d, h) = harness();
+    let (s, headers, body) = raw_with_headers(&h, "GET", "/v1/stats", &[], "").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(headers.get("www-authenticate").is_none());
+    assert!(headers.get("x-request-id").is_some());
+    let (s, v) = post(
+        &h,
+        "/v1/entities",
+        entities_body(
+            json!([{ "kind": "container", "key": "a", "valid_from": 1000, "props": {} }]),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, health) = get(&h, "/v1/health").await;
+    assert_eq!(health["security"]["bearer_token_required"], false);
+}
+
+#[tokio::test]
+async fn cors_allows_configured_origin_preflight_and_blocks_others() {
+    let (_d, h) =
+        harness_with(|cfg| cfg.cors_origins = vec!["https://console.example".to_string()]);
+
+    // Allowed simple request: the exact origin is echoed and Vary is set.
+    let (s, headers, body) = raw_with_headers(
+        &h,
+        "GET",
+        "/v1/stats",
+        &[("origin", "https://console.example")],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        header_value(&headers, "access-control-allow-origin"),
+        "https://console.example"
+    );
+    assert!(header_value(&headers, "vary")
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case("origin")));
+    assert!(is_request_id(header_value(&headers, "x-request-id")));
+
+    // Preflight: 204 with no body and the contract's CORS headers.
+    let preflight = [
+        ("origin", "https://console.example"),
+        ("access-control-request-method", "POST"),
+        (
+            "access-control-request-headers",
+            "authorization, content-type",
+        ),
+    ];
+    let (s, headers, body) = raw_with_headers(&h, "OPTIONS", "/v1/entities", &preflight, "").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert!(body.is_empty(), "preflight has no body: {body:?}");
+    assert_eq!(
+        header_value(&headers, "access-control-allow-origin"),
+        "https://console.example"
+    );
+    assert_eq!(
+        header_value(&headers, "access-control-allow-methods"),
+        "GET, POST, OPTIONS"
+    );
+    assert_eq!(
+        header_value(&headers, "access-control-allow-headers"),
+        "authorization, content-type, accept"
+    );
+    assert_eq!(header_value(&headers, "access-control-max-age"), "600");
+    assert!(header_value(&headers, "vary").contains("Origin"));
+    assert!(is_request_id(header_value(&headers, "x-request-id")));
+
+    // An allowed Origin without Access-Control-Request-Method is not a
+    // preflight and falls through to normal routing (OPTIONS -> 405).
+    let (s, headers, _) = raw_with_headers(
+        &h,
+        "OPTIONS",
+        "/v1/stats",
+        &[("origin", "https://console.example")],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        header_value(&headers, "access-control-allow-origin"),
+        "https://console.example"
+    );
+
+    // CORS configured but no Origin request header: Vary only, no allow-origin.
+    let (s, headers, _) = raw_with_headers(&h, "GET", "/v1/stats", &[], "").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(headers.get("access-control-allow-origin").is_none());
+    assert!(header_value(&headers, "vary")
+        .to_ascii_lowercase()
+        .contains("origin"));
+
+    // A disallowed Origin is 403 cors_origin_denied for GET, POST and preflight,
+    // with Vary: Origin and no Access-Control-Allow-Origin.
+    let cases: [(&str, &[(&str, &str)]); 3] = [
+        ("GET", &[("origin", "https://evil.example")]),
+        ("POST", &[("origin", "https://evil.example")]),
+        (
+            "OPTIONS",
+            &[
+                ("origin", "https://evil.example"),
+                ("access-control-request-method", "GET"),
+            ],
+        ),
+    ];
+    for (method, request_headers) in cases {
+        let (s, headers, body) =
+            raw_with_headers(&h, method, "/v1/stats", request_headers, "").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{method}: {body}");
+        let value = json_error(
+            s,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "cors_origin_denied",
+        );
+        assert_eq!(
+            value["error"]["message"],
+            "origin is not allowed by NC_CORS_ORIGINS"
+        );
+        assert!(
+            headers.get("access-control-allow-origin").is_none(),
+            "{method}: a denied origin must not get ACAO"
+        );
+        assert!(header_value(&headers, "vary")
+            .to_ascii_lowercase()
+            .contains("origin"));
+        assert!(is_request_id(header_value(&headers, "x-request-id")));
+    }
+}
+
+#[tokio::test]
+async fn cors_wildcard_allows_any_origin_and_echoes_star() {
+    let (_d, h) = harness_with(|cfg| cfg.cors_origins = vec!["*".to_string()]);
+    let (s, headers, body) = raw_with_headers(
+        &h,
+        "GET",
+        "/v1/stats",
+        &[("origin", "https://anything.example")],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(header_value(&headers, "access-control-allow-origin"), "*");
+    assert!(header_value(&headers, "vary")
+        .to_ascii_lowercase()
+        .contains("origin"));
+
+    let (s, headers, _) = raw_with_headers(
+        &h,
+        "OPTIONS",
+        "/v1/entities",
+        &[
+            ("origin", "http://localhost:5173"),
+            ("access-control-request-method", "POST"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(header_value(&headers, "access-control-allow-origin"), "*");
+    assert_eq!(header_value(&headers, "access-control-max-age"), "600");
+
+    let (_, health) = get(&h, "/v1/health").await;
+    assert_eq!(health["security"]["cors_enabled"], true);
+    assert_eq!(health["security"]["cors_origins"], json!(["*"]));
+}
+
+#[tokio::test]
+async fn cors_preflight_bypasses_auth_and_cors_errors_precede_auth() {
+    let (_d, h) = harness_with(|cfg| {
+        cfg.api_token = Some("cors-token".to_string());
+        cfg.cors_origins = vec!["https://console.example".to_string()];
+    });
+
+    // Allowed preflight without any token: 204, before auth.
+    let (s, headers, body) = raw_with_headers(
+        &h,
+        "OPTIONS",
+        "/v1/entities",
+        &[
+            ("origin", "https://console.example"),
+            ("access-control-request-method", "POST"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        header_value(&headers, "access-control-allow-origin"),
+        "https://console.example"
+    );
+
+    // Disallowed origin: 403 (not 401) even without a token.
+    let (s, headers, body) = raw_with_headers(
+        &h,
+        "POST",
+        "/v1/entities",
+        &[
+            ("origin", "https://evil.example"),
+            ("content-type", "application/json"),
+        ],
+        "{}",
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    json_error(
+        s,
+        &headers,
+        &body,
+        StatusCode::FORBIDDEN,
+        "cors_origin_denied",
+    );
+    assert!(headers.get("access-control-allow-origin").is_none());
+
+    // Allowed origin, missing token: 401 still carries the CORS header.
+    let (s, headers, body) = raw_with_headers(
+        &h,
+        "GET",
+        "/v1/stats",
+        &[("origin", "https://console.example")],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(
+        header_value(&headers, "access-control-allow-origin"),
+        "https://console.example"
+    );
+    assert_eq!(
+        header_value(&headers, "www-authenticate"),
+        "Bearer realm=\"netchronicle\""
+    );
+
+    // Allowed origin plus a valid token succeeds.
+    let (s, headers, body) = raw_with_headers(
+        &h,
+        "GET",
+        "/v1/stats",
+        &[
+            ("origin", "https://console.example"),
+            ("authorization", "Bearer cors-token"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        header_value(&headers, "access-control-allow-origin"),
+        "https://console.example"
+    );
+}
+
+#[tokio::test]
+async fn cors_is_off_by_default_and_options_keeps_existing_405() {
+    let (_d, h) = harness();
+    let (s, headers, body) = raw_with_headers(
+        &h,
+        "GET",
+        "/v1/stats",
+        &[("origin", "https://console.example")],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    for name in [
+        "access-control-allow-origin",
+        "access-control-allow-methods",
+        "access-control-allow-headers",
+        "vary",
+    ] {
+        assert!(headers.get(name).is_none(), "unexpected CORS header {name}");
+    }
+
+    let (s, headers, body) = raw_with_headers(
+        &h,
+        "OPTIONS",
+        "/v1/stats",
+        &[
+            ("origin", "https://console.example"),
+            ("access-control-request-method", "GET"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "{body}");
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["error"]["code"], "method_not_allowed");
+    assert!(headers.get("access-control-allow-origin").is_none());
+    assert!(headers.get("vary").is_none());
+    assert!(is_request_id(header_value(&headers, "x-request-id")));
+}
+
+#[tokio::test]
+async fn rate_limit_returns_429_with_retry_headers_and_exempts_health() {
+    let (_d, h) = harness_with(|cfg| {
+        cfg.rate_limit_rps = 1;
+        cfg.rate_limit_burst = 1;
+    });
+
+    // Health probes are exempt even before the bucket is consumed.
+    for path in ["/v1/health", "/v1/health/live", "/v1/health/ready"] {
+        let (s, headers, body) = raw_with_headers(&h, "GET", path, &[], "").await;
+        assert_eq!(s, StatusCode::OK, "{path}: {body}");
+        assert!(
+            headers.get("x-ratelimit-limit").is_none(),
+            "health probes are not rate limited: {path}"
+        );
+    }
+
+    // First non-health request consumes the single token.
+    let (s, headers, body) = raw_with_headers(&h, "GET", "/v1/stats", &[], "").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(header_value(&headers, "x-ratelimit-limit"), "1");
+    assert_eq!(header_value(&headers, "x-ratelimit-remaining"), "0");
+
+    // The next one is limited.
+    let (s, headers, body) = raw_with_headers(&h, "GET", "/v1/stats", &[], "").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let value = json_error(
+        s,
+        &headers,
+        &body,
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+    );
+    assert_eq!(
+        value["error"]["message"],
+        "rate limit exceeded; retry later"
+    );
+    let retry_after: u64 = header_value(&headers, "retry-after")
+        .parse()
+        .expect("Retry-After must be a numeric number of seconds");
+    assert!(retry_after >= 1, "retry-after must be at least one second");
+    assert_eq!(header_value(&headers, "x-ratelimit-limit"), "1");
+    assert_eq!(header_value(&headers, "x-ratelimit-remaining"), "0");
+    assert!(is_request_id(header_value(&headers, "x-request-id")));
+    assert_eq!(header_value(&headers, "x-content-type-options"), "nosniff");
+
+    // Health probes still bypass the exhausted bucket.
+    for path in ["/v1/health", "/v1/health/live", "/v1/health/ready"] {
+        let (s, _, body) = raw_with_headers(&h, "GET", path, &[], "").await;
+        assert_eq!(s, StatusCode::OK, "{path}: {body}");
+    }
+
+    // /metrics is not exempt: it shares the same per-peer bucket.
+    let (s, headers, body) = raw_with_headers(&h, "GET", "/metrics", &[], "").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(header_value(&headers, "retry-after").parse::<u64>().is_ok());
+}
+
+#[tokio::test]
+async fn rate_limit_keys_buckets_by_connect_info_peer_ip() {
+    let (_d, h) = harness_with(|cfg| {
+        cfg.rate_limit_rps = 1;
+        cfg.rate_limit_burst = 1;
+    });
+    let request = |ip: &str| {
+        let addr: std::net::SocketAddr = format!("{ip}:40000").parse().unwrap();
+        let mut req = Request::builder()
+            .uri("/v1/stats")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(addr));
+        req
+    };
+
+    let first = h.app.clone().oneshot(request("203.0.113.7")).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = h.app.clone().oneshot(request("203.0.113.7")).await.unwrap();
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    let other = h.app.clone().oneshot(request("203.0.113.8")).await.unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn readiness_reports_corrupt_snapshot_and_torn_wal_while_health_stays_200() {
+    let (_d, h) = harness();
+    let (s, _) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "a", "valid_from": 1000, "props": {} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    h.state.db.checkpoint_graph().unwrap().expect("snapshot");
+
+    let data_dir = h.state.config.data_dir.clone();
+    let snapshot_path = data_dir.join("engine").join("graph").join("snapshot.ncs");
+    let snapshot_bytes = std::fs::read(&snapshot_path).unwrap();
+    assert!(snapshot_bytes.len() > 16);
+
+    let (s, ready) = get(&h, "/v1/health/ready").await;
+    assert_eq!(s, StatusCode::OK, "{ready}");
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["storage"]["snapshot_present"], true);
+    assert!(ready["storage"]["snapshot_commit_seq"].as_u64().is_some());
+
+    // Corrupt the snapshot while the database is live.
+    std::fs::write(&snapshot_path, b"corrupted snapshot bytes").unwrap();
+    let (s, health) = get(&h, "/v1/health").await;
+    assert_eq!(s, StatusCode::OK, "{health}");
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["ready"], false);
+    assert_eq!(health["live"], true);
+    assert_eq!(health["metadata_ok"], true);
+    assert_eq!(health["metrics_ok"], true);
+    assert_eq!(health["storage_ok"], false);
+    assert_eq!(health["storage"]["ok"], false);
+    assert_eq!(health["storage"]["snapshot_present"], true);
+    assert!(health["storage"]["snapshot_commit_seq"].is_null());
+    assert!(
+        health["storage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue.as_str().unwrap().contains("snapshot")),
+        "{health}"
+    );
+    assert!(
+        health["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("snapshot")),
+        "storage issues surface as warnings: {health}"
+    );
+    assert_eq!(health["checks"]["storage"], false);
+
+    let (s, ready) = get(&h, "/v1/health/ready").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
+    assert_eq!(ready["status"], "not_ready");
+    assert_eq!(ready["ready"], false);
+    assert_eq!(ready["live"], true);
+    assert_eq!(ready["storage_ok"], false);
+    assert!(
+        ready.get("error").is_none(),
+        "a not-ready 503 carries the health payload, not ErrorEnvelope: {ready}"
+    );
+    assert_eq!(ready["storage"]["ok"], false);
+
+    // Liveness is unaffected by storage corruption.
+    let (s, live) = get(&h, "/v1/health/live").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(live["status"], "ok");
+    assert_eq!(live["live"], true);
+    assert_eq!(live["shutting_down"], false);
+
+    // Restoring the snapshot restores readiness: the probe re-reads every call.
+    std::fs::write(&snapshot_path, &snapshot_bytes).unwrap();
+    let (s, ready) = get(&h, "/v1/health/ready").await;
+    assert_eq!(s, StatusCode::OK, "{ready}");
+    assert_eq!(ready["status"], "ready");
+
+    // Torn WAL tail: append junk bytes while the database is live.
+    let wal_path = data_dir.join("engine").join("graph").join("graph.wal");
+    let before = std::fs::metadata(&wal_path).unwrap().len();
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .unwrap();
+        file.write_all(&[0xde, 0xad, 0xbe, 0xef]).unwrap();
+        file.sync_all().unwrap();
+    }
+    let (s, ready) = get(&h, "/v1/health/ready").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
+    assert_eq!(ready["status"], "not_ready");
+    assert_eq!(ready["storage"]["wal_truncated_tail"], true);
+    assert_eq!(ready["storage"]["wal_bytes"], before + 4);
+    assert!(ready["storage"]["wal_valid_bytes"].as_u64().unwrap() < before + 4);
+    assert!(
+        ready["storage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue.as_str().unwrap().contains("WAL has a torn tail")),
+        "{ready}"
+    );
+    let (s, health) = get(&h, "/v1/health").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["storage_ok"], false);
+    assert_eq!(health["checks"]["storage"], false);
+
+    // Truncating the junk tail restores readiness again.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal_path)
+        .unwrap();
+    file.set_len(before).unwrap();
+    drop(file);
+    let (s, ready) = get(&h, "/v1/health/ready").await;
+    assert_eq!(s, StatusCode::OK, "{ready}");
+    assert_eq!(ready["status"], "ready");
+}
+
+#[tokio::test]
+async fn readiness_reports_missing_metric_segment() {
+    let (_d, h) = harness();
+    h.state
+        .db
+        .ingest_metrics(&[MetricSample {
+            owner: Owner::Relation(RelationId(1)),
+            metric: "rps".into(),
+            ts: 1_000,
+            value: 42.0,
+        }])
+        .unwrap();
+    h.state.db.flush_metrics().unwrap().expect("segment");
+    let meta = h.state.db.metrics().segments()[0].clone();
+    std::fs::remove_file(&meta.path).unwrap();
+
+    let (s, ready) = get(&h, "/v1/health/ready").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
+    assert_eq!(ready["status"], "not_ready");
+    assert_eq!(ready["ready"], false);
+    assert_eq!(
+        ready["metrics_ok"], true,
+        "startup reconciliation was healthy"
+    );
+    assert_eq!(ready["storage_ok"], false);
+    assert_eq!(ready["storage"]["ok"], false);
+    assert_eq!(ready["storage"]["segments"], 1);
+    assert_eq!(ready["storage"]["missing_segments"], json!([meta.id]));
+    assert!(
+        ready["storage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue.as_str().unwrap().contains("metric segment")),
+        "{ready}"
+    );
+
+    let (s, health) = get(&h, "/v1/health").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["metadata_ok"], true);
+    assert_eq!(health["metrics_ok"], true);
+    assert_eq!(health["storage_ok"], false);
+    assert_eq!(health["ready"], false);
+}
+
+#[tokio::test]
+async fn graceful_shutdown_flips_readiness_but_liveness_stays_ok() {
+    let (_d, h) = harness();
+    h.state.request_shutdown();
+
+    let (s, health) = get(&h, "/v1/health").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["shutting_down"], true);
+    assert_eq!(health["ready"], false);
+    assert_eq!(health["live"], true);
+    assert_eq!(health["checks"]["shutting_down"], true);
+    assert!(
+        health["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning == "server is shutting down"),
+        "{health}"
+    );
+
+    let (s, ready) = get(&h, "/v1/health/ready").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
+    assert_eq!(ready["status"], "not_ready");
+    assert_eq!(ready["shutting_down"], true);
+    assert_eq!(ready["ready"], false);
+
+    let (s, live) = get(&h, "/v1/health/live").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(live["status"], "ok");
+    assert_eq!(live["live"], true);
+    assert_eq!(live["shutting_down"], true);
+}
+
+#[tokio::test]
+async fn health_reports_effective_security_and_limits() {
+    let (_d, h) = harness_with(|cfg| {
+        cfg.api_token = Some("limits-token".to_string());
+        cfg.cors_origins = vec!["https://console.example".to_string()];
+        cfg.request_timeout_ms = 5_000;
+        cfg.rate_limit_rps = 10;
+        cfg.rate_limit_burst = 0;
+        cfg.max_in_flight = 4;
+    });
+    let (s, health) = get(&h, "/v1/health").await;
+    assert_eq!(s, StatusCode::OK, "{health}");
+    assert_eq!(health["security"]["bearer_token_required"], true);
+    assert_eq!(health["security"]["cors_enabled"], true);
+    assert_eq!(
+        health["security"]["cors_origins"],
+        json!(["https://console.example"])
+    );
+    assert_eq!(health["limits"]["max_body_bytes"], 32 * 1024 * 1024);
+    assert_eq!(health["limits"]["request_timeout_ms"], 5_000);
+    assert_eq!(health["limits"]["rate_limit_rps"], 10);
+    assert_eq!(
+        health["limits"]["rate_limit_burst"], 10,
+        "burst 0 means use rps"
+    );
+    assert_eq!(health["limits"]["max_in_flight"], 4);
+    assert!(
+        !health.to_string().contains("limits-token"),
+        "the token must never appear in the health payload"
+    );
+}
+
+fn sample_value(body: &str, prefix: &str) -> Option<f64> {
+    body.lines().find_map(|line| {
+        line.strip_prefix(prefix)
+            .and_then(|rest| rest.trim().parse::<f64>().ok())
+    })
+}
+
+/// Basic Prometheus text exposition sanity: HELP/TYPE pairing, resolvable
+/// families, unique samples, finite numeric values and LF termination.
+fn assert_valid_prometheus_exposition(body: &str) {
+    assert!(
+        body.ends_with('\n'),
+        "exposition must be newline-terminated"
+    );
+    assert!(!body.contains('\r'), "LF line endings expected");
+    let mut help: BTreeSet<String> = BTreeSet::new();
+    let mut types: BTreeSet<String> = BTreeSet::new();
+    let mut samples: BTreeSet<String> = BTreeSet::new();
+    for line in body.lines() {
+        assert!(!line.is_empty(), "unexpected blank line");
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let name = rest.split_whitespace().next().expect("HELP metric name");
+            assert!(help.insert(name.to_string()), "duplicate HELP for {name}");
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let mut parts = rest.split_whitespace();
+            let name = parts.next().expect("TYPE metric name");
+            let kind = parts.next().expect("TYPE metric kind");
+            assert!(
+                matches!(
+                    kind,
+                    "counter" | "gauge" | "summary" | "histogram" | "untyped"
+                ),
+                "unexpected metric type {kind:?} for {name}"
+            );
+            assert!(types.insert(name.to_string()), "duplicate TYPE for {name}");
+            continue;
+        }
+        assert!(!line.starts_with('#'), "unexpected comment: {line}");
+        let (left, right) = line.rsplit_once(' ').expect("sample must have a value");
+        let value: f64 = right
+            .parse()
+            .unwrap_or_else(|_| panic!("bad sample value: {line}"));
+        assert!(value.is_finite(), "non-finite sample value: {line}");
+        let (sample_name, labels) = match left.split_once('{') {
+            Some((name, rest)) => {
+                assert!(rest.ends_with('}'), "unbalanced labels: {line}");
+                (name, Some(rest))
+            }
+            None => (left, None),
+        };
+        assert!(!sample_name.is_empty());
+        let family = if types.contains(sample_name) {
+            sample_name.to_string()
+        } else if let Some(stem) = sample_name
+            .strip_suffix("_sum")
+            .or_else(|| sample_name.strip_suffix("_count"))
+        {
+            assert!(
+                types.contains(stem),
+                "sample {sample_name} has no TYPE for summary family {stem}"
+            );
+            stem.to_string()
+        } else {
+            panic!("sample {sample_name} has no TYPE");
+        };
+        assert!(help.contains(&family), "family {family} has no HELP");
+        let identity = match labels {
+            Some(labels) => format!("{sample_name}{labels}"),
+            None => sample_name.to_string(),
+        };
+        assert!(samples.insert(identity), "duplicate sample: {line}");
+    }
+    assert_eq!(help, types, "every family must have both HELP and TYPE");
+    assert!(!samples.is_empty(), "exposition has no samples");
+}
+
+#[tokio::test]
+async fn metrics_endpoint_exposes_prometheus_text_with_request_query_job_and_storage_series() {
+    let (_d, h) = harness();
+
+    // First scrape: all static series (zero-valued query/job series and storage
+    // gauges) are present before any traffic has been counted.
+    let (s, headers, body) = raw_with_headers(&h, "GET", "/metrics", &[], "").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        header_value(&headers, "content-type"),
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    assert!(is_request_id(header_value(&headers, "x-request-id")));
+    assert_valid_prometheus_exposition(&body);
+    assert!(body.contains("# TYPE netchronicle_build_info gauge"));
+    assert!(body.contains("# TYPE netchronicle_http_requests_total counter"));
+    assert!(body.contains("# TYPE netchronicle_http_request_duration_seconds summary"));
+    assert_eq!(
+        sample_value(
+            &body,
+            &format!(
+                "netchronicle_build_info{{version=\"{}\"}} ",
+                nc_core::VERSION
+            )
+        ),
+        Some(1.0)
+    );
+    assert!(sample_value(&body, "netchronicle_uptime_seconds ").unwrap() >= 0.0);
+    assert!(sample_value(&body, "netchronicle_http_requests_in_flight ").unwrap() >= 0.0);
+    assert_eq!(
+        sample_value(&body, "netchronicle_metrics_recovery_healthy "),
+        Some(1.0)
+    );
+    for name in [
+        "netchronicle_graph_entities",
+        "netchronicle_graph_relations",
+        "netchronicle_graph_versions",
+        "netchronicle_graph_anchors",
+        "netchronicle_graph_commit_seq",
+        "netchronicle_metric_series",
+        "netchronicle_metric_segments",
+        "netchronicle_metric_buffered_points",
+        "netchronicle_metric_segment_bytes",
+    ] {
+        assert_eq!(
+            sample_value(&body, &format!("{name} ")),
+            Some(0.0),
+            "{name} must be present at zero on a fresh database"
+        );
+    }
+    assert_eq!(
+        sample_value(&body, "netchronicle_graph_wal_bytes "),
+        Some(8.0),
+        "a fresh WAL contains only its 8-byte header"
+    );
+    for route in [
+        "/v1/graph/as-of",
+        "/v1/graph/during",
+        "/v1/graph/diff",
+        "/v1/query/traverse",
+        "/v1/query/path",
+        "/v1/entities/{kind}/{key}/history",
+        "/v1/relations/{id}/metrics",
+        "/v1/changes",
+    ] {
+        assert_eq!(
+            sample_value(
+                &body,
+                &format!("netchronicle_query_duration_seconds_count{{route=\"{route}\"}} ")
+            ),
+            Some(0.0),
+            "{route} count"
+        );
+        assert_eq!(
+            sample_value(
+                &body,
+                &format!("netchronicle_query_duration_seconds_sum{{route=\"{route}\"}} ")
+            ),
+            Some(0.0),
+            "{route} sum"
+        );
+    }
+    for job in [
+        "metrics.flush",
+        "graph.checkpoint",
+        "catalog.persist",
+        "retention.gc",
+    ] {
+        for status in ["succeeded", "failed"] {
+            assert_eq!(
+                sample_value(
+                    &body,
+                    &format!("netchronicle_job_runs_total{{job=\"{job}\",status=\"{status}\"}} ")
+                ),
+                Some(0.0),
+                "{job}/{status}"
+            );
+        }
+        assert_eq!(
+            sample_value(
+                &body,
+                &format!("netchronicle_job_duration_seconds_count{{job=\"{job}\"}} ")
+            ),
+            Some(0.0),
+            "{job} duration count"
+        );
+    }
+
+    // Traffic: a health read, a query-route read, a synchronous manual job run
+    // (the harness has workers disabled) and one graph write.
+    let (s, _) = get(&h, "/v1/health").await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = get(&h, "/v1/changes").await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, job) = post(&h, "/v1/jobs/metrics.flush/run", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{job}");
+    let (s, _) = post(
+        &h,
+        "/v1/entities",
+        entities_body(json!([
+            { "kind": "container", "key": "a", "valid_from": 1000, "props": {} }
+        ])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, _, body) = raw_with_headers(&h, "GET", "/metrics", &[], "").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_valid_prometheus_exposition(&body);
+    assert_eq!(
+        sample_value(
+            &body,
+            "netchronicle_http_requests_total{method=\"GET\",route=\"/v1/health\",status=\"200\"} "
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        sample_value(
+            &body,
+            "netchronicle_http_requests_total{method=\"GET\",route=\"/v1/changes\",status=\"200\"} "
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        sample_value(
+            &body,
+            "netchronicle_http_request_duration_seconds_count{method=\"GET\",route=\"/v1/health\"} "
+        ),
+        Some(1.0)
+    );
+    assert!(sample_value(
+        &body,
+        "netchronicle_http_request_duration_seconds_sum{method=\"GET\",route=\"/v1/health\"} "
+    )
+    .is_some());
+    assert_eq!(
+        sample_value(
+            &body,
+            "netchronicle_query_duration_seconds_count{route=\"/v1/changes\"} "
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        sample_value(
+            &body,
+            "netchronicle_query_duration_seconds_count{route=\"/v1/graph/as-of\"} "
+        ),
+        Some(0.0)
+    );
+    assert_eq!(
+        sample_value(
+            &body,
+            "netchronicle_job_runs_total{job=\"metrics.flush\",status=\"succeeded\"} "
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        sample_value(
+            &body,
+            "netchronicle_job_duration_seconds_count{job=\"metrics.flush\"} "
+        ),
+        Some(1.0)
+    );
+    assert!(sample_value(
+        &body,
+        "netchronicle_job_duration_seconds_sum{job=\"metrics.flush\"} "
+    )
+    .is_some());
+    assert_eq!(
+        sample_value(&body, "netchronicle_graph_entities "),
+        Some(1.0)
+    );
+    assert_eq!(
+        sample_value(&body, "netchronicle_graph_versions "),
+        Some(1.0)
+    );
+    assert_eq!(
+        sample_value(&body, "netchronicle_graph_commit_seq "),
+        Some(1.0)
+    );
+    assert!(sample_value(&body, "netchronicle_graph_wal_bytes ").unwrap() > 8.0);
+
+    // The first /metrics scrape is counted on the next scrape, since requests
+    // are recorded after their response has been produced.
+    assert_eq!(
+        sample_value(
+            &body,
+            "netchronicle_http_requests_total{method=\"GET\",route=\"/metrics\",status=\"200\"} "
+        ),
+        Some(1.0)
+    );
+}
+
+#[tokio::test]
+async fn every_response_carries_a_fresh_request_id() {
+    let (_d, h) = harness();
+    let (s, headers, _) = raw_with_headers(&h, "GET", "/v1/health", &[], "").await;
+    assert_eq!(s, StatusCode::OK);
+    let first = header_value(&headers, "x-request-id").to_string();
+    assert!(
+        is_request_id(&first),
+        "not 32 lowercase hex chars: {first:?}"
+    );
+    assert_eq!(header_value(&headers, "x-content-type-options"), "nosniff");
+
+    let (_, headers, _) = raw_with_headers(&h, "GET", "/v1/health", &[], "").await;
+    let second = header_value(&headers, "x-request-id").to_string();
+    assert!(is_request_id(&second));
+    assert_ne!(first, second, "every request gets a fresh id");
+
+    // Error responses carry the same header: 404 fallback, 405 and 400.
+    let (s, headers, body) = raw_with_headers(&h, "GET", "/v1/nope", &[], "").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    json_error(s, &headers, &body, StatusCode::NOT_FOUND, "route_not_found");
+    let not_found_id = header_value(&headers, "x-request-id").to_string();
+    assert!(is_request_id(&not_found_id));
+    assert_ne!(not_found_id, first);
+
+    let (s, headers, _) = raw_with_headers(&h, "DELETE", "/v1/stats", &[], "").await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(is_request_id(header_value(&headers, "x-request-id")));
+
+    let (s, headers, body) = raw_with_headers(
+        &h,
+        "POST",
+        "/v1/entities",
+        &[("content-type", "application/json")],
+        "{not json",
+    )
+    .await;
+    json_error(
+        s,
+        &headers,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    assert!(is_request_id(header_value(&headers, "x-request-id")));
+}
+
+#[tokio::test]
+async fn worker_runtime_records_job_metrics_from_terminal_execute_outcomes() {
+    let (_d, h) = harness_with(|cfg| {
+        cfg.workers = true;
+        cfg.metrics_flush_secs = 1;
+    });
+    let handle = nc_server::workers::spawn(h.state.clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut body;
+    loop {
+        let (s, _, text) = raw_with_headers(&h, "GET", "/metrics", &[], "").await;
+        assert_eq!(s, StatusCode::OK);
+        body = text;
+        if sample_value(
+            &body,
+            "netchronicle_job_runs_total{job=\"metrics.flush\",status=\"succeeded\"} ",
+        )
+        .unwrap_or(0.0)
+            >= 1.0
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker runtime did not run metrics.flush in time:\n{body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    h.state.request_shutdown();
+    handle.await.expect("worker runtime should stop cleanly");
+
+    assert!(
+        sample_value(
+            &body,
+            "netchronicle_job_duration_seconds_count{job=\"metrics.flush\"} "
+        )
+        .unwrap_or(0.0)
+            >= 1.0,
+        "worker job runs must be reflected in job duration count:\n{body}"
+    );
+    assert!(
+        sample_value(
+            &body,
+            "netchronicle_job_duration_seconds_sum{job=\"metrics.flush\"} "
+        )
+        .is_some(),
+        "worker job runs must be reflected in job duration sum:\n{body}"
+    );
 }

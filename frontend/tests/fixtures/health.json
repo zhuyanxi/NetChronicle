@@ -1,1 +1,61 @@
-{"commit_seq":8,"metadata_ok":true,"metrics_ok":true,"metrics_reconciliation":{"catalog_segments":0,"healthy":true,"imported_orphans":0,"issues":[],"orphan_sidecars_removed":0,"quarantined_files":0,"removed_corrupt_rows":0,"removed_missing_rows":0,"repaired_segment_rows":0,"scanned_files":0,"sidecars_recovered":0,"stale_temps_removed":0,"valid_segments":0},"started_at":1797343551706000,"status":"ok","version":"0.1.0","warnings":[],"worker_id":"host-80592","workers_enabled":true}
+{
+  "checks": {
+    "liveness": true,
+    "metadata": true,
+    "metrics": true,
+    "shutting_down": false,
+    "storage": true
+  },
+  "commit_seq": 8,
+  "limits": {
+    "max_body_bytes": 33554432,
+    "max_in_flight": 0,
+    "rate_limit_burst": 0,
+    "rate_limit_rps": 0,
+    "request_timeout_ms": 30000
+  },
+  "live": true,
+  "metadata_ok": true,
+  "metrics_ok": true,
+  "metrics_reconciliation": {
+    "catalog_segments": 0,
+    "healthy": true,
+    "imported_orphans": 0,
+    "issues": [],
+    "orphan_sidecars_removed": 0,
+    "quarantined_files": 0,
+    "removed_corrupt_rows": 0,
+    "removed_missing_rows": 0,
+    "repaired_segment_rows": 0,
+    "scanned_files": 0,
+    "sidecars_recovered": 0,
+    "stale_temps_removed": 0,
+    "valid_segments": 0
+  },
+  "ready": true,
+  "security": {
+    "bearer_token_required": false,
+    "cors_enabled": false,
+    "cors_origins": []
+  },
+  "shutting_down": false,
+  "started_at": 1797343551706000,
+  "status": "ok",
+  "storage": {
+    "issues": [],
+    "missing_segments": [],
+    "ok": true,
+    "segments": 0,
+    "snapshot_commit_seq": null,
+    "snapshot_present": false,
+    "wal_bytes": 1890,
+    "wal_records": 8,
+    "wal_truncated_tail": false,
+    "wal_valid_bytes": 1890
+  },
+  "storage_ok": true,
+  "version": "0.1.0",
+  "warnings": [],
+  "worker_id": "host-80592",
+  "workers_enabled": true
+}

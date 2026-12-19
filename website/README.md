@@ -9,7 +9,7 @@ hard-coded frames (six demo nodes and three snapshots), not live data. There is 
 no bundler, no external font/CDN request and no server-side code in this directory.
 
 The complete interactive UI is the existing **Topcoat console** in [`frontend/`](../frontend/README.md):
-a Rust server-rendered app with 10 pages covering all 17 JSON endpoints, which calls the engine
+a Rust server-rendered app with 10 pages covering all 19 JSON endpoints, which calls the engine
 server-side. There is no plan to build a second UI inside `website/`. Embedding live console data
 in this static site is a Backlog idea only — see
 [`docs/remediation-tasks.md`](../docs/remediation-tasks.md).
@@ -71,7 +71,7 @@ website renders under **Docs → Console guide** (`#docs/console`).
 | Layer | Entry | What it does |
 |---|---|---|
 | Static website (this directory) | `python3 -m http.server 8000` → `/website/` | Explainer + docs browser; no API calls; illustrative canvas/timeline |
-| Full interactive UI | `cd frontend && ./scripts/dev.sh` | Topcoat console: 10 pages, all 17 JSON endpoints, writes/seed/jobs; calls the backend server-side |
+| Full interactive UI | `cd frontend && ./scripts/dev.sh` | Topcoat console: 10 pages, all 19 JSON endpoints, writes/seed/jobs; calls the backend server-side |
 | API-only smoke test | `examples/smoke.sh` or `examples/smoke.ps1` | Seeds `examples/sweep.json` against a bare engine and asserts the five query shapes |
 | Console HTTP regression | `cd frontend && ./scripts/smoke.sh` | 214 checks against a real backend + console stack |
 | Console browser E2E | `cd frontend && ./scripts/e2e.sh` | 47 Playwright tests against a real seeded stack |

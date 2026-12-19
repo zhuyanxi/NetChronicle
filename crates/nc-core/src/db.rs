@@ -26,6 +26,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{NcError, NcResult};
 use crate::graph::snapshot::GraphSnapshot;
 use crate::graph::store::{
@@ -209,6 +211,41 @@ impl MetricRecovery {
     pub fn healthy(&self) -> bool {
         self.issues.is_empty()
     }
+}
+
+/// Result of the read-only storage readiness probe.
+///
+/// [`Database::storage_check`] loads the graph snapshot (an absent snapshot is
+/// normal), scans the graph WAL for a torn tail and verifies that every metric
+/// segment in the live catalog still has a readable file. The probe is not
+/// cached: readiness checks re-read the snapshot and WAL so corruption that
+/// appears after startup is still reported. Snapshot/WAL reads are blocking
+/// file I/O and scale with the size of those files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageCheck {
+    /// True when no issue was found.
+    pub ok: bool,
+    /// Whether a graph snapshot file is present.
+    ///
+    /// True for a cleanly loaded snapshot and also for a file that exists but
+    /// failed to load (the failure is then listed in [`Self::issues`]).
+    pub snapshot_present: bool,
+    /// Commit sequence covered by the snapshot when it loaded cleanly.
+    pub snapshot_commit_seq: Option<u64>,
+    /// Current size of `graph/graph.wal` in bytes.
+    pub wal_bytes: u64,
+    /// Offset of the end of the last intact WAL frame (`0` if missing/torn header).
+    pub wal_valid_bytes: u64,
+    /// Number of intact records found in the WAL.
+    pub wal_records: usize,
+    /// True when the WAL ends with a partial or corrupt frame/header.
+    pub wal_truncated_tail: bool,
+    /// Number of metric segments listed in the live catalog.
+    pub segments: usize,
+    /// Segment ids whose file is missing or unreadable.
+    pub missing_segments: Vec<u64>,
+    /// Human-readable problems; empty when [`Self::ok`].
+    pub issues: Vec<String>,
 }
 
 struct MetricDirtyState {
@@ -472,6 +509,119 @@ impl Database {
     /// Startup metric-store reconciliation report.
     pub fn metrics_recovery(&self) -> &MetricRecovery {
         &self.metric_recovery
+    }
+
+    /// Read-only storage readiness probe: snapshot, WAL and metric segments.
+    ///
+    /// * loads `graph/snapshot.ncs` with [`GraphSnapshot::load`] (absent is
+    ///   fine; a load error becomes an issue and leaves the commit sequence
+    ///   unknown);
+    /// * scans `graph/graph.wal` with [`wal::scan`] (a scan error is an issue;
+    ///   a torn tail is an issue that includes the valid and file byte counts);
+    /// * checks every metric segment in the live catalog has a readable regular
+    ///   file, reporting missing ids.
+    ///
+    /// The WAL is scanned while holding the graph read lock, so a concurrent
+    /// commit (which appends under the write lock) is never observed
+    /// mid-frame. Segment files are checked while holding the metric
+    /// maintenance lock, so a concurrent flush or GC cannot produce a false
+    /// "missing segment" result. The method performs blocking file I/O.
+    pub fn storage_check(&self) -> StorageCheck {
+        let graph_dir = self.dir.join("graph");
+        let snapshot_path = graph_dir.join("snapshot.ncs");
+        let wal_path = graph_dir.join("graph.wal");
+        let mut issues: Vec<String> = Vec::new();
+
+        // Snapshot: an absent file is the normal first-run state. A file that
+        // exists but fails to load is reported and leaves the sequence unknown.
+        let snapshot_present;
+        let mut snapshot_commit_seq = None;
+        match GraphSnapshot::load(&snapshot_path) {
+            Ok(Some(snapshot)) => {
+                snapshot_present = true;
+                snapshot_commit_seq = Some(snapshot.commit_seq);
+            }
+            Ok(None) => snapshot_present = false,
+            Err(err) => {
+                snapshot_present = snapshot_path.exists();
+                issues.push(format!("snapshot check failed: {err}"));
+            }
+        }
+
+        // WAL: hold the graph read lock across the scan so an in-progress
+        // commit (WAL append under the write lock) cannot look like a torn tail.
+        let (scan_result, metadata_result) = self.graph.read(|_| {
+            (
+                wal::scan(&wal_path),
+                std::fs::metadata(&wal_path).map(|meta| meta.len()),
+            )
+        });
+        let mut wal_bytes = 0u64;
+        match metadata_result {
+            Ok(bytes) => wal_bytes = bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => issues.push(format!("WAL metadata check failed: {err}")),
+        }
+        let mut wal_valid_bytes = 0u64;
+        let mut wal_records = 0usize;
+        let mut wal_truncated_tail = false;
+        match scan_result {
+            Ok(scan) => {
+                wal_valid_bytes = scan.valid_bytes;
+                wal_records = scan.records.len();
+                wal_truncated_tail = scan.truncated_tail;
+                if scan.truncated_tail {
+                    issues.push(format!(
+                        "WAL has a torn tail: {} valid bytes of {} file bytes; recovery truncates to the last intact record",
+                        scan.valid_bytes, wal_bytes
+                    ));
+                }
+            }
+            Err(err) => issues.push(format!("WAL check failed: {err}")),
+        }
+
+        // Metric segments: check every segment the live catalog believes in.
+        let mut missing_segments = Vec::new();
+        let segments;
+        {
+            let _maintenance = self.metric_maintenance.lock();
+            let metas = self.metrics.segments();
+            segments = metas.len();
+            for meta in &metas {
+                match std::fs::metadata(&meta.path) {
+                    Ok(metadata) if metadata.is_file() => {}
+                    Ok(_) => {
+                        missing_segments.push(meta.id);
+                        issues.push(format!(
+                            "metric segment {} at {} is not a regular file",
+                            meta.id,
+                            meta.path.display()
+                        ));
+                    }
+                    Err(err) => {
+                        missing_segments.push(meta.id);
+                        issues.push(format!(
+                            "metric segment {} at {} is missing or unreadable: {err}",
+                            meta.id,
+                            meta.path.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        StorageCheck {
+            ok: issues.is_empty(),
+            snapshot_present,
+            snapshot_commit_seq,
+            wal_bytes,
+            wal_valid_bytes,
+            wal_records,
+            wal_truncated_tail,
+            segments,
+            missing_segments,
+            issues,
+        }
     }
 
     /// Builds a read-only query engine over this database.
@@ -829,7 +979,7 @@ impl Database {
 mod tests {
     use super::*;
     use crate::graph::store::EntityEvent;
-    use crate::model::{EntityRef, PropValue, Props};
+    use crate::model::{EntityRef, PropValue, Props, RelationId};
 
     fn props(pairs: &[(&str, &str)]) -> Props {
         pairs
@@ -856,6 +1006,226 @@ mod tests {
             stats.delta_versions,
             stats.absent_markers,
         )
+    }
+
+    fn storage_db(dir: &Path) -> Database {
+        Database::open(dir.join("engine"), DbConfig::default(), None).unwrap()
+    }
+
+    fn metric_sample(ts: Tick) -> MetricSample {
+        MetricSample {
+            owner: Owner::Relation(RelationId(1)),
+            metric: "rps".into(),
+            ts,
+            value: 42.0,
+        }
+    }
+
+    #[test]
+    fn storage_check_is_clean_for_a_healthy_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = storage_db(dir.path());
+
+        // A freshly opened database has no snapshot and only the WAL header.
+        let fresh = db.storage_check();
+        assert!(fresh.ok, "{fresh:?}");
+        assert!(fresh.issues.is_empty());
+        assert!(!fresh.snapshot_present);
+        assert_eq!(fresh.snapshot_commit_seq, None);
+        assert_eq!(fresh.wal_bytes, 8);
+        assert_eq!(fresh.wal_valid_bytes, 8);
+        assert_eq!(fresh.wal_records, 0);
+        assert!(!fresh.wal_truncated_tail);
+        assert_eq!(fresh.segments, 0);
+        assert!(fresh.missing_segments.is_empty());
+
+        // One commit plus one sealed metric segment must not look unhealthy.
+        db.ingest_graph(&[entity("A", 100, Some(props(&[("v", "1")])))], &[])
+            .unwrap();
+        db.ingest_metrics(&[metric_sample(1_000)]).unwrap();
+        db.flush_metrics().unwrap().expect("segment");
+        let live = db.storage_check();
+        assert!(live.ok, "{live:?}");
+        assert!(live.issues.is_empty());
+        assert_eq!(live.wal_records, 1);
+        assert_eq!(live.wal_valid_bytes, live.wal_bytes);
+        assert!(live.wal_bytes > 8);
+        assert_eq!(live.segments, 1);
+        assert!(live.missing_segments.is_empty());
+
+        // After a checkpoint the snapshot is readable and the WAL is empty.
+        db.checkpoint_graph().unwrap().expect("snapshot");
+        let checkpointed = db.storage_check();
+        assert!(checkpointed.ok, "{checkpointed:?}");
+        assert!(checkpointed.issues.is_empty());
+        assert!(checkpointed.snapshot_present);
+        assert_eq!(
+            checkpointed.snapshot_commit_seq,
+            Some(db.stats().commit_seq)
+        );
+        assert_eq!(checkpointed.wal_records, 0);
+        assert_eq!(checkpointed.wal_valid_bytes, checkpointed.wal_bytes);
+        assert_eq!(checkpointed.segments, 1);
+    }
+
+    #[test]
+    fn storage_check_detects_a_corrupt_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = storage_db(dir.path());
+        db.ingest_graph(&[entity("A", 100, Some(props(&[("v", "1")])))], &[])
+            .unwrap();
+        db.checkpoint_graph().unwrap().expect("snapshot");
+        assert!(db.storage_check().ok);
+
+        let snapshot_path = dir.path().join("engine").join("graph").join("snapshot.ncs");
+        std::fs::write(&snapshot_path, b"this is not a valid snapshot").unwrap();
+
+        let check = db.storage_check();
+        assert!(!check.ok, "{check:?}");
+        assert!(check.snapshot_present);
+        assert_eq!(check.snapshot_commit_seq, None);
+        assert!(
+            check
+                .issues
+                .iter()
+                .any(|issue| issue.contains("snapshot check failed")),
+            "{:?}",
+            check.issues
+        );
+        // The WAL and segments remain healthy: only the snapshot is damaged.
+        assert!(!check.wal_truncated_tail);
+        assert!(check.missing_segments.is_empty());
+    }
+
+    #[test]
+    fn storage_check_detects_a_torn_wal_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = storage_db(dir.path());
+        db.ingest_graph(&[entity("A", 100, Some(props(&[("v", "1")])))], &[])
+            .unwrap();
+        let healthy = db.storage_check();
+        assert!(healthy.ok, "{healthy:?}");
+        assert_eq!(healthy.wal_records, 1);
+
+        let wal_path = dir.path().join("engine").join("graph").join("graph.wal");
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .unwrap();
+            file.write_all(&[0xde, 0xad, 0xbe, 0xef, 0x00]).unwrap();
+            file.sync_all().unwrap();
+        }
+        let check = db.storage_check();
+        assert!(!check.ok, "{check:?}");
+        assert!(check.wal_truncated_tail);
+        assert_eq!(check.wal_records, 1);
+        assert_eq!(check.wal_bytes, healthy.wal_bytes + 5);
+        assert!(check.wal_valid_bytes < check.wal_bytes);
+        let issue = check
+            .issues
+            .iter()
+            .find(|issue| issue.contains("WAL has a torn tail"))
+            .expect("torn-tail issue");
+        assert!(
+            issue.contains(&check.wal_valid_bytes.to_string()),
+            "issue must include the valid byte count: {issue}"
+        );
+        assert!(
+            issue.contains(&check.wal_bytes.to_string()),
+            "issue must include the file byte count: {issue}"
+        );
+    }
+
+    #[test]
+    fn storage_check_detects_a_corrupt_wal_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = storage_db(dir.path());
+        db.ingest_graph(&[entity("A", 100, Some(props(&[("v", "1")])))], &[])
+            .unwrap();
+        let healthy = db.storage_check();
+        assert!(healthy.ok, "{healthy:?}");
+
+        let wal_path = dir.path().join("engine").join("graph").join("graph.wal");
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&wal_path)
+                .unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.write_all(b"BADMAGIC").unwrap();
+            file.sync_all().unwrap();
+        }
+
+        let check = db.storage_check();
+        assert!(!check.ok, "{check:?}");
+        assert!(!check.wal_truncated_tail);
+        assert_eq!(check.wal_records, 0);
+        assert_eq!(check.wal_valid_bytes, 0);
+        assert_eq!(check.wal_bytes, healthy.wal_bytes);
+        assert!(
+            check
+                .issues
+                .iter()
+                .any(|issue| issue.contains("WAL check failed")),
+            "{:?}",
+            check.issues
+        );
+    }
+
+    #[test]
+    fn storage_check_detects_missing_metric_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = storage_db(dir.path());
+        db.ingest_metrics(&[metric_sample(1_000)]).unwrap();
+        db.flush_metrics().unwrap().expect("segment");
+        let meta = db.metrics().segments()[0].clone();
+        assert!(db.storage_check().ok);
+
+        std::fs::remove_file(&meta.path).unwrap();
+
+        let check = db.storage_check();
+        assert!(!check.ok, "{check:?}");
+        assert_eq!(check.segments, 1);
+        assert_eq!(check.missing_segments, vec![meta.id]);
+        assert!(
+            check
+                .issues
+                .iter()
+                .any(|issue| issue.contains("metric segment")),
+            "{:?}",
+            check.issues
+        );
+        // Snapshot and WAL are unaffected by a missing segment file.
+        assert!(!check.wal_truncated_tail);
+        assert!(!check.snapshot_present || check.snapshot_commit_seq.is_some());
+    }
+
+    #[test]
+    fn storage_check_is_clean_after_reopen_with_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let expected_seq;
+        {
+            let db = Database::open(&engine_dir, DbConfig::default(), None).unwrap();
+            db.ingest_graph(&[entity("A", 100, Some(props(&[("v", "1")])))], &[])
+                .unwrap();
+            db.checkpoint_graph().unwrap().expect("snapshot");
+            expected_seq = db.stats().commit_seq;
+        }
+
+        let reopened = Database::open(&engine_dir, DbConfig::default(), None).unwrap();
+        let check = reopened.storage_check();
+        assert!(check.ok, "{check:?}");
+        assert!(check.issues.is_empty());
+        assert!(check.snapshot_present);
+        assert_eq!(check.snapshot_commit_seq, Some(expected_seq));
+        assert_eq!(check.segments, 0);
+        assert!(check.missing_segments.is_empty());
+        assert_eq!(check.wal_valid_bytes, check.wal_bytes);
+        assert!(!check.wal_truncated_tail);
     }
 
     #[test]

@@ -54,10 +54,17 @@ async fn home_renders_shell_stats_and_demo_shortcuts() {
             "<span class=\"stat-label\">Relations</span>",
             "<span class=\"stat-label\">Metric series</span>",
             "14 anchors · 70.0% full snapshots · 4 absent markers",
-            "1 segments · 0 buffered points",
+            "0 segments · 372 buffered points",
             "372",
             // Health.
             "health",
+            "Liveness",
+            "Readiness",
+            "Storage check",
+            "Shutting down",
+            "snapshot absent",
+            "WAL",
+            "missing segments: none",
             "Metadata probe",
             "Metric reconciliation",
             "host-80592",
@@ -177,7 +184,7 @@ async fn overview_shows_degraded_health_warnings_without_failing() {
     let app = TestApp::with_handler(|request| {
         if request.path == "/v1/health" {
             return MockResponse::ok(
-                r#"{"status":"degraded","version":"0.1.0","worker_id":"host-1","started_at":1705314600000000,"commit_seq":8,"metadata_ok":true,"metrics_ok":false,"metrics_reconciliation":{"healthy":false,"scanned_files":2,"catalog_segments":1,"valid_segments":1,"imported_orphans":0,"repaired_segment_rows":0,"removed_missing_rows":0,"removed_corrupt_rows":1,"quarantined_files":1,"sidecars_recovered":0,"orphan_sidecars_removed":0,"stale_temps_removed":0,"issues":["quarantined corrupt segment seg-0000000002.ncm"]},"warnings":["quarantined corrupt segment seg-0000000002.ncm"],"workers_enabled":false}"#,
+                r#"{"status":"degraded","version":"0.1.0","worker_id":"host-1","started_at":1705314600000000,"commit_seq":8,"metadata_ok":true,"metrics_ok":false,"metrics_reconciliation":{"healthy":false,"scanned_files":2,"catalog_segments":1,"valid_segments":1,"imported_orphans":0,"repaired_segment_rows":0,"removed_missing_rows":0,"removed_corrupt_rows":1,"quarantined_files":1,"sidecars_recovered":0,"orphan_sidecars_removed":0,"stale_temps_removed":0,"issues":["quarantined corrupt segment seg-0000000002.ncm"]},"warnings":["quarantined corrupt segment seg-0000000002.ncm"],"workers_enabled":false,"live":true,"ready":false,"storage_ok":false,"shutting_down":false,"storage":{"ok":false,"snapshot_present":true,"snapshot_commit_seq":8,"wal_bytes":2048,"wal_valid_bytes":2000,"wal_records":10,"wal_truncated_tail":true,"segments":2,"missing_segments":[2],"issues":["missing metric segment seg-0000000002.ncm","WAL has a truncated tail"]},"security":{"bearer_token_required":false,"cors_enabled":false,"cors_origins":[]},"limits":{"max_body_bytes":33554432,"request_timeout_ms":30000,"rate_limit_rps":0,"rate_limit_burst":0,"max_in_flight":0},"checks":{"liveness":true,"metadata":true,"storage":false,"metrics":false,"shutting_down":false}}"#,
             );
         }
         canonical_handler(request)
@@ -194,6 +201,16 @@ async fn overview_shows_degraded_health_warnings_without_failing() {
             "issues",
             "Workers",
             "disabled",
+            "Liveness",
+            "Readiness",
+            "not ready",
+            "Storage check",
+            "Storage issues",
+            "missing metric segment seg-0000000002.ncm",
+            "WAL has a truncated tail",
+            "missing segments: 2",
+            "truncated tail",
+            "Checks",
         ],
     );
 }
@@ -564,7 +581,7 @@ async fn graph_backend_errors_mirror_status_and_render_an_error_panel() {
     body_needles(
         &response.body,
         &[
-            "Storage refused the request",
+            "Backend is busy or storage is unavailable",
             "snapshot file is corrupt",
             "503 unavailable",
             "GET /v1/graph/as-of",
@@ -626,6 +643,11 @@ async fn fixture_sanity_check_matches_the_canonical_scenario() {
     assert_eq!(stats["graph"]["relations"], 7);
     assert_eq!(stats["metrics"]["series"], 21);
     assert_eq!(stats["metrics"]["points_ingested_since_start"], 372);
+    // Freshly seeded NC-021 state: no metrics flush yet (372 buffered points,
+    // no segments) and the seed's WAL bytes are still in place.
+    assert_eq!(stats["metrics"]["segments"], 0);
+    assert_eq!(stats["metrics"]["buffered_points"], 372);
+    assert_eq!(stats["graph"]["wal_bytes"], 1890);
     let diff: serde_json::Value = serde_json::from_str(fixture("diff-k5-k17")).unwrap();
     assert!(diff["tx"].is_null());
     assert_eq!(diff["summary"]["nodes_changed"], 2);
@@ -674,6 +696,35 @@ async fn fixture_sanity_check_matches_the_canonical_scenario() {
             );
         }
     }
+
+    // NC-021: health carries the new liveness/readiness/storage/security/limits
+    // fields, and capabilities advertises both health probes (19 JSON endpoints).
+    let health: serde_json::Value = serde_json::from_str(fixture("health")).unwrap();
+    assert_eq!(health["live"], true);
+    assert_eq!(health["ready"], true);
+    assert_eq!(health["storage_ok"], true);
+    assert_eq!(health["shutting_down"], false);
+    assert_eq!(health["storage"]["ok"], true);
+    assert!(
+        health["storage"]["issues"]
+            .as_array()
+            .is_some_and(|issues| issues.is_empty())
+    );
+    assert_eq!(health["security"]["bearer_token_required"], false);
+    assert_eq!(health["security"]["cors_enabled"], false);
+    assert!(health["limits"]["max_body_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(health["checks"]["liveness"], true);
+    assert_eq!(health["checks"]["storage"], true);
+    let capabilities: serde_json::Value = serde_json::from_str(fixture("capabilities")).unwrap();
+    let read_endpoints: Vec<&str> = capabilities["read_endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(read_endpoints.contains(&"GET /v1/health/live"));
+    assert!(read_endpoints.contains(&"GET /v1/health/ready"));
+    assert!(read_endpoints.contains(&"GET /v1/health"));
 }
 
 fn extract_url(body: &str, needle: &str) -> String {
@@ -949,4 +1000,369 @@ async fn backend_error_panels_cover_unified_4xx_statuses() {
             &[title, message, label, "Retry", "API reference"],
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// NC-021: bearer auth, timeouts, error context and the CSRF/origin guard
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn api_client_attaches_bearer_token_server_side_and_never_leaks_it() {
+    let token = "nc-console-test-secret-token-0123456789abcdef";
+    let app = TestApp::with_handler_and_token(canonical_handler, token);
+
+    let home = app.get("/").await;
+    assert_eq!(home.status, StatusCode::OK);
+    assert!(!home.contains(token), "the token must not appear on /");
+    let api = app.get("/api").await;
+    assert_eq!(api.status, StatusCode::OK);
+    assert!(!api.contains(token), "the token must not appear on /api");
+    for (name, value) in &home.headers {
+        assert!(
+            !value.to_str().unwrap_or("").contains(token),
+            "response header {name} leaked the token"
+        );
+    }
+
+    let requests = app.backend.requests();
+    assert!(
+        requests.len() >= 7,
+        "expected all page calls: {}",
+        requests.len()
+    );
+    let expected = format!("Bearer {token}");
+    for request in &requests {
+        assert_eq!(
+            request.header("authorization"),
+            Some(expected.as_str()),
+            "missing bearer auth on {} {}",
+            request.method,
+            request.target
+        );
+        assert!(
+            !request.target.contains(token),
+            "token must never be placed in a URL: {}",
+            request.target
+        );
+    }
+}
+
+#[tokio::test]
+async fn api_client_auth_failure_never_echoes_the_token_and_explains_nc_api_token() {
+    let token = "nc-console-auth-failure-secret-token-xyz";
+    let app = TestApp::with_handler_and_token(
+        |request| {
+            if request.path == "/v1/graph/as-of" {
+                MockResponse::error(401, "invalid_token", "invalid bearer token")
+                    .with_header("x-request-id", "req-401-auth")
+            } else {
+                canonical_handler(request)
+            }
+        },
+        token,
+    );
+    let response = app
+        .get("/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z")
+        .await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    body_needles(
+        &response.body,
+        &[
+            "Backend authentication is required",
+            "invalid bearer token",
+            "401 invalid_token",
+            "x-request-id: req-401-auth",
+            "Set the server-side NC_API_TOKEN",
+            "Authorization: Bearer",
+            "never rendered into this page",
+            "Retry",
+        ],
+    );
+    assert!(
+        !response.contains(token),
+        "the server-side token must never appear in the 401 page"
+    );
+}
+
+#[tokio::test]
+async fn client_request_timeout_renders_504_and_a_timeout_panel() {
+    let app = TestApp::with_handler_config(
+        |_request| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            MockResponse::ok("{}")
+        },
+        |config| {
+            config.connect_timeout = std::time::Duration::from_millis(100);
+            config.request_timeout = std::time::Duration::from_millis(100);
+        },
+    );
+    let response = app.get("/").await;
+    assert_eq!(response.status, StatusCode::GATEWAY_TIMEOUT);
+    body_needles(
+        &response.body,
+        &[
+            "The backend timed out this request",
+            "request timed out",
+            "Engine timed out",
+            "NC_API_TIMEOUT_MS",
+            "Retry",
+        ],
+    );
+    assert!(
+        !response.contains("Engine unreachable"),
+        "a client timeout must not be labelled unreachable"
+    );
+    assert!(!response.contains("NetChronicle backend is unreachable"));
+}
+
+#[tokio::test]
+async fn backend_error_panels_cover_auth_rate_limit_timeout_and_busy_statuses() {
+    for (status, code, message, title, label) in [
+        (
+            403,
+            "cors_origin_denied",
+            "origin not allowed by NC_CORS_ORIGINS",
+            "The backend refused this request",
+            "403 cors_origin_denied",
+        ),
+        (
+            408,
+            "request_timeout",
+            "request deadline exceeded",
+            "The backend timed out this request",
+            "408 request_timeout",
+        ),
+        (
+            429,
+            "rate_limited",
+            "too many requests",
+            "Rate limit reached",
+            "429 rate_limited",
+        ),
+        (
+            503,
+            "overloaded",
+            "too many in-flight requests",
+            "Backend is busy or storage is unavailable",
+            "503 overloaded",
+        ),
+    ] {
+        let app = TestApp::with_handler(move |request| {
+            if request.path == "/v1/graph/as-of" {
+                let mut response = MockResponse::error(status, code, message)
+                    .with_header("x-request-id", "req-nc021-test");
+                if matches!(status, 408 | 429 | 503) {
+                    response = response.with_header("retry-after", "5");
+                }
+                response
+            } else {
+                canonical_handler(request)
+            }
+        });
+        let response = app
+            .get("/graph?mode=as-of&t=2024-01-15T10%3A32%3A30Z")
+            .await;
+        assert_eq!(response.status.as_u16(), status);
+        body_needles(
+            &response.body,
+            &[title, message, label, "Retry", "API reference"],
+        );
+        if matches!(status, 408 | 429 | 503) {
+            body_needles(
+                &response.body,
+                &["Retry-After: 5 s", "x-request-id: req-nc021-test"],
+            );
+        }
+        assert!(!response.contains("Engine unreachable"));
+    }
+}
+
+#[tokio::test]
+async fn load_health_labels_auth_rate_limit_and_unavailable_without_saying_unreachable() {
+    for (status, code, label) in [
+        (401, "unauthorized", "Engine auth required"),
+        (403, "cors_origin_denied", "Engine access denied"),
+        (408, "request_timeout", "Engine timed out"),
+        (429, "rate_limited", "Engine rate-limited"),
+        (503, "overloaded", "Engine unavailable"),
+    ] {
+        let app = TestApp::with_handler(move |request| {
+            if request.path == "/v1/health" {
+                MockResponse::error(status, code, "injected health failure")
+            } else {
+                canonical_handler(request)
+            }
+        });
+        let response = app.get("/").await;
+        assert_eq!(response.status.as_u16(), status);
+        body_needles(&response.body, &[label, "injected health failure", "Retry"]);
+        assert!(
+            !response.contains("Engine unreachable"),
+            "{status} must not be labelled Engine unreachable"
+        );
+        assert!(!response.contains("NetChronicle backend is unreachable"));
+    }
+}
+
+#[tokio::test]
+async fn csrf_guard_allows_same_origin_and_headerless_state_changes() {
+    let app = TestApp::new();
+
+    // A browser form from the same origin carries both Origin and fetch metadata.
+    let response = app
+        .post_form_with_headers(
+            "/theme",
+            "theme=dark&return_to=%2F",
+            &[
+                ("origin", "http://127.0.0.1:3000"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::SEE_OTHER);
+    assert!(
+        response
+            .header("set-cookie")
+            .is_some_and(|cookie| cookie.contains("theme=dark"))
+    );
+
+    // Same-origin without fetch metadata also passes (older browsers).
+    let response = app
+        .post_form_with_headers(
+            "/theme",
+            "theme=light&return_to=%2F",
+            &[("origin", "http://127.0.0.1:3000")],
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::SEE_OTHER);
+
+    // Requests without Origin/Sec-Fetch-Site (curl, tests) keep working.
+    let response = app.post_form("/theme", "theme=system&return_to=%2F").await;
+    assert_eq!(response.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn csrf_guard_rejects_cross_origin_writes_without_reaching_the_backend() {
+    let app = TestApp::new();
+    let body = "action=entities&tab=entities&payload=%7B%22entities%22%3A%5B%5D%7D";
+    let response = app
+        .post_form_with_headers("/write", body, &[("origin", "https://evil.example")])
+        .await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        response.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+    assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+    assert!(response.header("location").is_none(), "must not redirect");
+    body_needles(
+        &response.body,
+        &[
+            "Request blocked",
+            "Origin does not match the console host",
+            "No state was changed",
+            "NC_CONSOLE_ALLOWED_ORIGINS",
+        ],
+    );
+    assert!(
+        app.backend.requests().is_empty(),
+        "a cross-origin write must be refused before any backend call: {:?}",
+        app.backend.requests()
+    );
+
+    // The theme POST is guarded too and sets no cookie.
+    let response = app
+        .post_form_with_headers(
+            "/theme",
+            "theme=dark&return_to=%2F",
+            &[("origin", "https://evil.example")],
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert!(response.header("set-cookie").is_none());
+
+    // The jobs POST is guarded too and never queues a run.
+    let response = app
+        .post_form_with_headers(
+            "/jobs",
+            "job=metrics.flush",
+            &[("origin", "https://evil.example")],
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert!(app.backend.requests().is_empty());
+}
+
+#[tokio::test]
+async fn csrf_guard_rejects_cross_site_fetch_metadata_even_with_a_matching_origin() {
+    let app = TestApp::new();
+    let response = app
+        .post_form_with_headers(
+            "/theme",
+            "theme=dark&return_to=%2F",
+            &[
+                ("origin", "http://127.0.0.1:3000"),
+                ("sec-fetch-site", "cross-site"),
+            ],
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    body_needles(
+        &response.body,
+        &["Sec-Fetch-Site: cross-site", "No state was changed"],
+    );
+    assert!(response.header("set-cookie").is_none());
+
+    let response = app
+        .post_form_with_headers(
+            "/jobs",
+            "job=metrics.flush",
+            &[("sec-fetch-site", "cross-site")],
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert!(app.backend.requests().is_empty());
+
+    // Safe methods are not blocked by fetch metadata.
+    let response = app
+        .get_with_headers("/", &[("sec-fetch-site", "cross-site")])
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn csrf_guard_honours_configured_allowed_origins() {
+    use netchronicle_console::CsrfPolicy;
+    let app = TestApp::with_policy(CsrfPolicy::new(["https://console.example.com"]));
+    let response = app
+        .post_form_with_headers(
+            "/theme",
+            "theme=dark&return_to=%2F",
+            &[("origin", "https://console.example.com")],
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::SEE_OTHER);
+
+    let response = app
+        .post_form_with_headers(
+            "/theme",
+            "theme=dark&return_to=%2F",
+            &[("origin", "https://evil.example")],
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+
+    // A Host header matching the Origin still passes without an allow-list entry.
+    let response = app
+        .post_form_with_headers(
+            "/theme",
+            "theme=light&return_to=%2F",
+            &[
+                ("origin", "http://127.0.0.1:3000"),
+                ("host", "127.0.0.1:3000"),
+            ],
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::SEE_OTHER);
 }

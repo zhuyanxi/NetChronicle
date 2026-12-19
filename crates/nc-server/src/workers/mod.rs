@@ -157,6 +157,9 @@ async fn execute(state: Arc<AppState>, run: JobRun) {
             let _ = heartbeat.await;
             let error = format!("catalog unavailable: {e}");
             record_failure(&state, &run, &worker, &error);
+            state
+                .observe
+                .record_job(&run.job_name, "failed", started.elapsed());
             return;
         }
     };
@@ -176,6 +179,7 @@ async fn execute(state: Arc<AppState>, run: JobRun) {
     let _ = heartbeat.await;
 
     let elapsed = started.elapsed().as_millis() as u64;
+    let duration = Duration::from_millis(elapsed);
     match outcome {
         Ok(Ok(detail)) => {
             tracing::debug!(job = %job_name, elapsed_ms = elapsed, detail = %detail, "job finished");
@@ -183,23 +187,31 @@ async fn execute(state: Arc<AppState>, run: JobRun) {
                 .scheduler
                 .complete_owned(run.id, &worker, run.attempt, Some(&detail))
             {
-                Ok(true) => {}
-                Ok(false) => tracing::warn!(
-                    run = run.id,
-                    attempt = run.attempt,
-                    "job finished after its lease was lost; result discarded"
-                ),
-                Err(e) => tracing::warn!(run = run.id, error = %e, "could not record job success"),
+                Ok(true) => state.observe.record_job(&job_name, "succeeded", duration),
+                Ok(false) => {
+                    tracing::warn!(
+                        run = run.id,
+                        attempt = run.attempt,
+                        "job finished after its lease was lost; result discarded"
+                    );
+                    state.observe.record_job(&job_name, "failed", duration);
+                }
+                Err(e) => {
+                    tracing::warn!(run = run.id, error = %e, "could not record job success");
+                    state.observe.record_job(&job_name, "failed", duration);
+                }
             }
         }
         Ok(Err(e)) => {
             tracing::warn!(job = %job_name, elapsed_ms = elapsed, error = %e, "job failed");
             record_failure(&state, &run, &worker, &e);
+            state.observe.record_job(&job_name, "failed", duration);
         }
         Err(e) => {
             let msg = format!("job panicked: {e}");
             tracing::error!(job = %job_name, msg = %msg);
             record_failure(&state, &run, &worker, &msg);
+            state.observe.record_job(&job_name, "failed", duration);
         }
     }
 }

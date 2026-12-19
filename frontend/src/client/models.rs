@@ -33,12 +33,110 @@ pub struct Health {
     #[serde(default)]
     pub warnings: Vec<String>,
     pub workers_enabled: bool,
+    /// Liveness verdict: the process is serving requests (NC-021).
+    #[serde(default)]
+    pub live: bool,
+    /// Readiness verdict: metadata, storage, metrics and shutdown state all OK.
+    #[serde(default)]
+    pub ready: bool,
+    /// Convenience mirror of `storage.ok` / `checks.storage`.
+    #[serde(default)]
+    pub storage_ok: bool,
+    #[serde(default)]
+    pub shutting_down: bool,
+    #[serde(default)]
+    pub storage: StorageStatus,
+    #[serde(default)]
+    pub security: HealthSecurity,
+    #[serde(default)]
+    pub limits: HealthLimits,
+    #[serde(default)]
+    pub checks: HealthChecks,
 }
 
 impl Health {
     pub fn is_ok(&self) -> bool {
         self.status == "ok"
     }
+
+    /// Readiness is separate from the always-200 `/v1/health` status: a
+    /// degraded engine (or one that is shutting down) reports `ready=false`.
+    pub fn is_ready(&self) -> bool {
+        self.ready && !self.shutting_down
+    }
+
+    /// Liveness verdict. Falls back to the legacy `status == "ok"` for
+    /// responses from a pre-NC-021 backend that omit the field (which
+    /// deserializes to `false`).
+    pub fn is_live(&self) -> bool {
+        self.live || self.is_ok()
+    }
+}
+
+/// Storage integrity details from `health.storage` (NC-021).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StorageStatus {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub snapshot_present: bool,
+    #[serde(default)]
+    pub snapshot_commit_seq: Option<u64>,
+    #[serde(default)]
+    pub wal_bytes: u64,
+    #[serde(default)]
+    pub wal_valid_bytes: u64,
+    #[serde(default)]
+    pub wal_records: u64,
+    #[serde(default)]
+    pub wal_truncated_tail: bool,
+    #[serde(default)]
+    pub segments: u64,
+    #[serde(default)]
+    pub missing_segments: Vec<u64>,
+    #[serde(default)]
+    pub issues: Vec<String>,
+}
+
+/// Runtime security mode reported by `health.security` (never the token).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HealthSecurity {
+    #[serde(default)]
+    pub bearer_token_required: bool,
+    #[serde(default)]
+    pub cors_enabled: bool,
+    #[serde(default)]
+    pub cors_origins: Vec<String>,
+}
+
+/// Effective backend resource limits reported by `health.limits`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HealthLimits {
+    #[serde(default)]
+    pub max_body_bytes: u64,
+    #[serde(default)]
+    pub request_timeout_ms: u64,
+    #[serde(default)]
+    pub rate_limit_rps: u64,
+    #[serde(default)]
+    pub rate_limit_burst: u64,
+    #[serde(default)]
+    pub max_in_flight: u64,
+}
+
+/// Per-area health verdicts reported by `health.checks`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HealthChecks {
+    #[serde(default)]
+    pub liveness: bool,
+    #[serde(default)]
+    pub metadata: bool,
+    #[serde(default)]
+    pub storage: bool,
+    #[serde(default)]
+    pub metrics: bool,
+    #[serde(default)]
+    pub shutting_down: bool,
 }
 
 /// Startup metric reconciliation verdict, embedded in health.

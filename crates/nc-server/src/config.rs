@@ -29,11 +29,35 @@
 //! | `NC_RETENTION_SECS` | [`ServerConfig::retention_secs`] | `300` | integer `1..=86400` |
 //! | `NC_RETENTION_DAYS` | [`ServerConfig::retention_days`] | `7` | integer `0..=3650` (`0` disables the sweep) |
 //! | `NC_LEASE_MS` | [`ServerConfig::lease_ms`] | `15000` | integer `50..=3600000` |
+//! | `NC_API_TOKEN` | [`ServerConfig::api_token`] | unset | bearer token, at most 4096 bytes, no ASCII whitespace/control characters (environment-only) |
+//! | `NC_CORS_ORIGINS` | [`ServerConfig::cors_origins`] | empty (CORS off) | comma-separated `*` or absolute `http(s)://host[:port]` origins |
+//! | `NC_REQUEST_TIMEOUT_MS` | [`ServerConfig::request_timeout_ms`] | `30000` | integer `0..=3600000` (`0` disables the timeout) |
+//! | `NC_RATE_LIMIT_RPS` | [`ServerConfig::rate_limit_rps`] | `0` (disabled) | integer `0..=100000` |
+//! | `NC_RATE_LIMIT_BURST` | [`ServerConfig::rate_limit_burst`] | `0` (use rps) | integer `0..=1000000` |
+//! | `NC_MAX_IN_FLIGHT` | [`ServerConfig::max_in_flight`] | `0` (disabled) | integer `0..=100000` |
 //!
 //! Booleans (`NC_COMPRESS_METRICS`, `NC_WORKERS`) accept, case-insensitively
 //! and ignoring surrounding whitespace: `true`/`false`, `1`/`0`, `yes`/`no`,
 //! `on`/`off`. Any other spelling is an error. `NC_WAL_SYNC` accepts only
 //! `always` or `deferred` (case-insensitively); any other value is an error.
+//!
+//! `NC_API_TOKEN` is environment-only: there is intentionally no CLI flag so
+//! the secret never appears in the process argument list. The raw value is
+//! trimmed and a blank value disables authentication. A configured token is
+//! required as `Authorization: Bearer <token>` for every `/v1/` route except
+//! the three health probes, and for `/metrics`; Swagger UI and the OpenAPI
+//! document stay public. Invalid-token errors name the variable and never echo
+//! the token value (they report `<redacted>`), and the token is never logged
+//! nor included in `info` output.
+//!
+//! `NC_CORS_ORIGINS` is a comma-separated allow-list; empty (the default)
+//! emits no CORS headers at all. Entries are `*` or an absolute
+//! `http(s)://host[:port]` origin with no path, query, fragment or userinfo.
+//! The scheme and host are lower-cased, default ports (`:80` for http, `:443`
+//! for https) and an optional trailing slash are removed, and duplicates are
+//! dropped while preserving order. `NC_RATE_LIMIT_BURST=0` means "use the
+//! refill rate" (`rps.max(1)`); the burst is ignored when rate limiting is
+//! disabled (`NC_RATE_LIMIT_RPS=0`).
 //!
 //! `NC_LOG` is not a [`ServerConfig`] field: the binary parses it as a
 //! `tracing` filter and, when it is invalid, warns on stderr and falls back to
@@ -45,6 +69,7 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use axum::http::Uri;
 use nc_core::graph::wal::SyncMode;
 
 /// Inclusive bounds for `NC_ANCHOR_STRIDE` (`--anchor-stride`).
@@ -63,6 +88,16 @@ pub const PERIOD_SECS_RANGE: RangeInclusive<i64> = 1..=86_400;
 pub const RETENTION_DAYS_RANGE: RangeInclusive<i64> = 0..=3_650;
 /// Inclusive bounds for `NC_LEASE_MS` (50 ms is the worker runtime's minimum lease).
 pub const LEASE_MS_RANGE: RangeInclusive<i64> = 50..=3_600_000;
+/// Inclusive bounds for `NC_REQUEST_TIMEOUT_MS` (`0` disables the timeout).
+pub const REQUEST_TIMEOUT_MS_RANGE: RangeInclusive<i64> = 0..=3_600_000;
+/// Inclusive bounds for `NC_RATE_LIMIT_RPS` (`0` disables rate limiting).
+pub const RATE_LIMIT_RPS_RANGE: RangeInclusive<i64> = 0..=100_000;
+/// Inclusive bounds for `NC_RATE_LIMIT_BURST` (`0` means "use the refill rate").
+pub const RATE_LIMIT_BURST_RANGE: RangeInclusive<i64> = 0..=1_000_000;
+/// Inclusive bounds for `NC_MAX_IN_FLIGHT` (`0` disables the limit).
+pub const MAX_IN_FLIGHT_RANGE: RangeInclusive<i64> = 0..=100_000;
+/// Longest accepted `NC_API_TOKEN` value in bytes.
+pub const API_TOKEN_MAX_BYTES: usize = 4096;
 
 /// Everything the process needs to know before it opens the data directory.
 ///
@@ -140,6 +175,42 @@ pub struct ServerConfig {
     ///
     /// Default `15000`; env `NC_LEASE_MS`; integer `50..=3600000`.
     pub lease_ms: i64,
+    /// Optional bearer token protecting the HTTP API.
+    ///
+    /// Default `None` (authentication disabled); env `NC_API_TOKEN`
+    /// (environment-only, no CLI flag). The raw value is trimmed; an empty
+    /// value means unset. A non-empty token may be at most 4096 bytes and must
+    /// not contain ASCII whitespace or control characters. The token is never
+    /// logged, never printed by `info`, and never included in an error message.
+    pub api_token: Option<String>,
+    /// CORS allow-list of normalized origins.
+    ///
+    /// Default empty (CORS disabled; no CORS headers are emitted); env
+    /// `NC_CORS_ORIGINS`. Comma-separated entries are `*` or an absolute
+    /// `http(s)://host[:port]` origin; trailing slashes are stripped and
+    /// duplicates are removed while preserving order.
+    pub cors_origins: Vec<String>,
+    /// Per-request timeout in milliseconds (`0` disables it).
+    ///
+    /// Default `30000`; env `NC_REQUEST_TIMEOUT_MS`; integer
+    /// `0..=3600000`. On expiry the server answers 408, though a write already
+    /// executing on a blocking thread may still complete.
+    pub request_timeout_ms: u64,
+    /// Per-IP token-bucket refill rate in requests per second.
+    ///
+    /// Default `0` (disabled); env `NC_RATE_LIMIT_RPS`; integer `0..=100000`.
+    pub rate_limit_rps: u32,
+    /// Per-IP token-bucket burst capacity.
+    ///
+    /// Default `0`, meaning "use the refill rate"; env `NC_RATE_LIMIT_BURST`;
+    /// integer `0..=1000000`. Ignored when `rate_limit_rps` is `0`. Use
+    /// [`Self::effective_rate_limit_burst`] for the capacity actually used.
+    pub rate_limit_burst: u32,
+    /// Maximum number of concurrently executing HTTP requests.
+    ///
+    /// Default `0` (disabled); env `NC_MAX_IN_FLIGHT`; integer `0..=100000`.
+    /// Health probes are exempt from this limit.
+    pub max_in_flight: u32,
 }
 
 impl Default for ServerConfig {
@@ -161,6 +232,12 @@ impl Default for ServerConfig {
             retention_secs: 300,
             retention_days: 7,
             lease_ms: 15_000,
+            api_token: None,
+            cors_origins: Vec::new(),
+            request_timeout_ms: 30_000,
+            rate_limit_rps: 0,
+            rate_limit_burst: 0,
+            max_in_flight: 0,
         }
     }
 }
@@ -259,6 +336,146 @@ fn parse_bind(key: &str, raw: &str) -> Result<String, ConfigError> {
     }
 }
 
+/// Validates and trims an `NC_API_TOKEN` value without ever echoing it.
+///
+/// The error value is always `<redacted>`; only the byte length is reported.
+fn parse_api_token(raw: &str) -> Result<Option<String>, ConfigError> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    validate_token_value(value)?;
+    Ok(Some(value.to_string()))
+}
+
+fn validate_token_value(token: &str) -> Result<(), ConfigError> {
+    let fail = |detail: String| ConfigError::new("NC_API_TOKEN", "<redacted>", detail);
+    if token.len() > API_TOKEN_MAX_BYTES {
+        return Err(fail(format!(
+            "token must be at most {API_TOKEN_MAX_BYTES} bytes (got {} bytes)",
+            token.len()
+        )));
+    }
+    if token
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err(fail(
+            "token must not contain ASCII whitespace or control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Canonicalizes a CORS origin to `scheme://host[:port]`.
+///
+/// Accepts only absolute `http://` / `https://` origins with a host and an
+/// optional port. A single trailing slash is tolerated and removed; paths,
+/// queries, fragments, userinfo, whitespace and control characters are
+/// rejected. The scheme and host are lower-cased and default ports are
+/// dropped so matching is exact and deterministic. `*` is handled by the
+/// caller (`NC_CORS_ORIGINS` allows it; a request `Origin` never does).
+pub(crate) fn normalize_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("origin must not be empty".to_string());
+    }
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| "origin must start with http:// or https://".to_string())?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("origin scheme must be http or https".to_string());
+    }
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() {
+        return Err("origin must include a host".to_string());
+    }
+    if authority.contains('/') {
+        return Err("origin must not include a path".to_string());
+    }
+    if authority.contains('?') || authority.contains('#') {
+        return Err("origin must not include a query or fragment".to_string());
+    }
+    if authority.contains('@') {
+        return Err("origin must not include userinfo".to_string());
+    }
+    if authority
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err("origin must not contain whitespace or control characters".to_string());
+    }
+    let candidate = format!("{scheme}://{authority}");
+    let uri: Uri = candidate
+        .parse()
+        .map_err(|err| format!("not a valid absolute origin: {err}"))?;
+    // An absolute URI without a path reports either "" or "/" depending on
+    // how it was parsed; both are the root here because any real path would
+    // have contained a second '/' or a '?'/'#' and been rejected above.
+    if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+        return Err("origin must not include a path, query or fragment".to_string());
+    }
+    let parsed = uri
+        .authority()
+        .ok_or_else(|| "origin must include a host".to_string())?;
+    let host = parsed.host();
+    if host.is_empty() {
+        return Err("origin must include a host".to_string());
+    }
+    // `Authority::port_u16` collapses invalid/out-of-range ports to `None`,
+    // which would silently turn `https://host:99999` into `https://host`.
+    // Parse the suffix after the host ourselves so bad ports are rejected.
+    let suffix = &parsed.as_str()[host.len()..];
+    let port = if suffix.is_empty() {
+        None
+    } else if let Some(port_text) = suffix.strip_prefix(':') {
+        if port_text.is_empty() {
+            return Err("origin has an empty port".to_string());
+        }
+        let port: u16 = port_text
+            .parse()
+            .map_err(|_| "origin has an invalid port".to_string())?;
+        Some(port)
+    } else {
+        return Err("origin has an invalid authority".to_string());
+    };
+    let mut normalized = format!("{scheme}://{}", host.to_ascii_lowercase());
+    if let Some(port) = port {
+        let default_port = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
+        if !default_port {
+            normalized.push(':');
+            normalized.push_str(&port.to_string());
+        }
+    }
+    Ok(normalized)
+}
+
+fn parse_cors_origins(raw: &str) -> Result<Vec<String>, ConfigError> {
+    let mut origins = Vec::new();
+    for item in raw.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let normalized = if item == "*" {
+            "*".to_string()
+        } else {
+            normalize_origin(item).map_err(|detail| {
+                ConfigError::new(
+                    "NC_CORS_ORIGINS",
+                    item,
+                    format!("invalid CORS origin: {detail}"),
+                )
+            })?
+        };
+        if !origins.contains(&normalized) {
+            origins.push(normalized);
+        }
+    }
+    Ok(origins)
+}
+
 fn validate_integer(key: &str, value: i64, range: RangeInclusive<i64>) -> Result<(), ConfigError> {
     if range.contains(&value) {
         Ok(())
@@ -348,6 +565,27 @@ impl ServerConfig {
         }
         if let Some(raw) = get("NC_LEASE_MS") {
             c.lease_ms = parse_integer("NC_LEASE_MS", &raw, LEASE_MS_RANGE)?;
+        }
+        if let Some(raw) = get("NC_API_TOKEN") {
+            c.api_token = parse_api_token(&raw)?;
+        }
+        if let Some(raw) = get("NC_CORS_ORIGINS") {
+            c.cors_origins = parse_cors_origins(&raw)?;
+        }
+        if let Some(raw) = get("NC_REQUEST_TIMEOUT_MS") {
+            c.request_timeout_ms =
+                parse_integer("NC_REQUEST_TIMEOUT_MS", &raw, REQUEST_TIMEOUT_MS_RANGE)? as u64;
+        }
+        if let Some(raw) = get("NC_RATE_LIMIT_RPS") {
+            c.rate_limit_rps =
+                parse_integer("NC_RATE_LIMIT_RPS", &raw, RATE_LIMIT_RPS_RANGE)? as u32;
+        }
+        if let Some(raw) = get("NC_RATE_LIMIT_BURST") {
+            c.rate_limit_burst =
+                parse_integer("NC_RATE_LIMIT_BURST", &raw, RATE_LIMIT_BURST_RANGE)? as u32;
+        }
+        if let Some(raw) = get("NC_MAX_IN_FLIGHT") {
+            c.max_in_flight = parse_integer("NC_MAX_IN_FLIGHT", &raw, MAX_IN_FLIGHT_RANGE)? as u32;
         }
 
         c.validate()?;
@@ -441,7 +679,71 @@ impl ServerConfig {
             RETENTION_DAYS_RANGE,
         )?;
         validate_integer("NC_LEASE_MS", self.lease_ms, LEASE_MS_RANGE)?;
+        if let Some(token) = self.api_token.as_deref() {
+            if token.trim().is_empty() {
+                return Err(ConfigError::new(
+                    "NC_API_TOKEN",
+                    "<redacted>",
+                    "token must not be empty or whitespace-only",
+                ));
+            }
+            if token != token.trim() {
+                return Err(ConfigError::new(
+                    "NC_API_TOKEN",
+                    "<redacted>",
+                    "token must not have leading or trailing whitespace",
+                ));
+            }
+            validate_token_value(token)?;
+        }
+        for origin in &self.cors_origins {
+            if origin == "*" {
+                continue;
+            }
+            if let Err(detail) = normalize_origin(origin) {
+                return Err(ConfigError::new(
+                    "NC_CORS_ORIGINS",
+                    origin,
+                    format!("invalid CORS origin: {detail}"),
+                ));
+            }
+        }
+        validate_integer(
+            "NC_REQUEST_TIMEOUT_MS",
+            i64::try_from(self.request_timeout_ms).unwrap_or(i64::MAX),
+            REQUEST_TIMEOUT_MS_RANGE,
+        )?;
+        validate_integer(
+            "NC_RATE_LIMIT_RPS",
+            i64::from(self.rate_limit_rps),
+            RATE_LIMIT_RPS_RANGE,
+        )?;
+        validate_integer(
+            "NC_RATE_LIMIT_BURST",
+            i64::from(self.rate_limit_burst),
+            RATE_LIMIT_BURST_RANGE,
+        )?;
+        validate_integer(
+            "NC_MAX_IN_FLIGHT",
+            i64::from(self.max_in_flight),
+            MAX_IN_FLIGHT_RANGE,
+        )?;
         Ok(())
+    }
+
+    /// Effective token-bucket capacity for the configured rate limit.
+    ///
+    /// Returns `0` when rate limiting is disabled (`rate_limit_rps == 0`);
+    /// otherwise the configured burst, or the refill rate when the burst is
+    /// zero (never less than one token).
+    pub fn effective_rate_limit_burst(&self) -> u32 {
+        if self.rate_limit_rps == 0 {
+            0
+        } else if self.rate_limit_burst == 0 {
+            self.rate_limit_rps.max(1)
+        } else {
+            self.rate_limit_burst
+        }
     }
 
     /// Job schedule expressed as (name, kind, period).
@@ -502,6 +804,13 @@ mod tests {
         assert_eq!(cfg.retention_secs, 300);
         assert_eq!(cfg.retention_days, 7);
         assert_eq!(cfg.lease_ms, 15_000);
+        assert_eq!(cfg.api_token, None);
+        assert!(cfg.cors_origins.is_empty());
+        assert_eq!(cfg.request_timeout_ms, 30_000);
+        assert_eq!(cfg.rate_limit_rps, 0);
+        assert_eq!(cfg.rate_limit_burst, 0);
+        assert_eq!(cfg.max_in_flight, 0);
+        assert_eq!(cfg.effective_rate_limit_burst(), 0);
     }
 
     #[test]
@@ -523,6 +832,15 @@ mod tests {
             ("NC_RETENTION_SECS", "301"),
             ("NC_RETENTION_DAYS", "0"),
             ("NC_LEASE_MS", "2000"),
+            ("NC_API_TOKEN", "  s3cr3t-token  "),
+            (
+                "NC_CORS_ORIGINS",
+                " https://Console.Example/ , http://localhost:5173, https://console.example ",
+            ),
+            ("NC_REQUEST_TIMEOUT_MS", "1200"),
+            ("NC_RATE_LIMIT_RPS", "25"),
+            ("NC_RATE_LIMIT_BURST", "60"),
+            ("NC_MAX_IN_FLIGHT", "16"),
         ])
         .expect("all values are valid");
 
@@ -542,6 +860,16 @@ mod tests {
         assert_eq!(cfg.retention_secs, 301);
         assert_eq!(cfg.retention_days, 0);
         assert_eq!(cfg.lease_ms, 2000);
+        assert_eq!(cfg.api_token.as_deref(), Some("s3cr3t-token"));
+        assert_eq!(
+            cfg.cors_origins,
+            ["https://console.example", "http://localhost:5173"]
+        );
+        assert_eq!(cfg.request_timeout_ms, 1200);
+        assert_eq!(cfg.rate_limit_rps, 25);
+        assert_eq!(cfg.rate_limit_burst, 60);
+        assert_eq!(cfg.max_in_flight, 16);
+        assert_eq!(cfg.effective_rate_limit_burst(), 60);
     }
 
     #[test]
@@ -615,6 +943,12 @@ mod tests {
             ("NC_RETENTION_SECS", ""),
             ("NC_RETENTION_DAYS", ""),
             ("NC_LEASE_MS", ""),
+            ("NC_API_TOKEN", " \t "),
+            ("NC_CORS_ORIGINS", " , "),
+            ("NC_REQUEST_TIMEOUT_MS", ""),
+            ("NC_RATE_LIMIT_RPS", ""),
+            ("NC_RATE_LIMIT_BURST", ""),
+            ("NC_MAX_IN_FLIGHT", ""),
         ])
         .expect("blank values mean unset");
         assert_eq!(cfg, ServerConfig::default());
@@ -658,7 +992,7 @@ mod tests {
 
     #[test]
     fn out_of_range_numbers_are_rejected_with_the_range() {
-        let cases: [(&str, &str, &str); 11] = [
+        let cases: [(&str, &str, &str); 23] = [
             ("NC_CHANGE_RING", "0", "1..=1048576"),
             ("NC_CHANGE_RING", "1048577", "1..=1048576"),
             ("NC_WORKER_CONCURRENCY", "0", "1..=1024"),
@@ -670,6 +1004,18 @@ mod tests {
             ("NC_METRICS_FLUSH_SECS", "0", "1..=86400"),
             ("NC_CHECKPOINT_SECS", "86401", "1..=86400"),
             ("NC_LEASE_MS", "49", "50..=3600000"),
+            ("NC_REQUEST_TIMEOUT_MS", "-1", "0..=3600000"),
+            ("NC_REQUEST_TIMEOUT_MS", "3600001", "0..=3600000"),
+            ("NC_REQUEST_TIMEOUT_MS", "nope", "0..=3600000"),
+            ("NC_RATE_LIMIT_RPS", "-1", "0..=100000"),
+            ("NC_RATE_LIMIT_RPS", "100001", "0..=100000"),
+            ("NC_RATE_LIMIT_RPS", "1.5", "0..=100000"),
+            ("NC_RATE_LIMIT_BURST", "-1", "0..=1000000"),
+            ("NC_RATE_LIMIT_BURST", "1000001", "0..=1000000"),
+            ("NC_RATE_LIMIT_BURST", "x", "0..=1000000"),
+            ("NC_MAX_IN_FLIGHT", "-1", "0..=100000"),
+            ("NC_MAX_IN_FLIGHT", "100001", "0..=100000"),
+            ("NC_MAX_IN_FLIGHT", "many", "0..=100000"),
         ];
         for (key, raw, range) in cases {
             let err = error_from(&[(key, raw)]);
@@ -827,5 +1173,212 @@ mod tests {
                 ("retention.gc", "retention_gc", 301),
             ]
         );
+    }
+
+    #[test]
+    fn api_token_is_trimmed_and_errors_never_echo_it() {
+        let cfg = config_from(&[("NC_API_TOKEN", "  bearer-secret-123  ")]).unwrap();
+        assert_eq!(cfg.api_token.as_deref(), Some("bearer-secret-123"));
+        assert_eq!(
+            config_from(&[("NC_API_TOKEN", "   ")]).unwrap().api_token,
+            None
+        );
+        assert_eq!(
+            config_from(&[("NC_API_TOKEN", "")]).unwrap().api_token,
+            None
+        );
+
+        for raw in [
+            "secret value",
+            "secret\ttab",
+            "secret\nbreak",
+            "secret\0byte",
+        ] {
+            let err = error_from(&[("NC_API_TOKEN", raw)]);
+            assert_eq!(err.key(), "NC_API_TOKEN");
+            assert_eq!(err.value(), "<redacted>");
+            let message = err.to_string();
+            assert!(message.contains("NC_API_TOKEN"), "{message}");
+            assert!(message.contains("<redacted>"), "{message}");
+            assert!(
+                !message.contains("secret"),
+                "token material must not leak into the error: {message}"
+            );
+        }
+
+        let longest = "a".repeat(API_TOKEN_MAX_BYTES);
+        assert_eq!(
+            config_from(&[("NC_API_TOKEN", &longest)])
+                .unwrap()
+                .api_token
+                .as_deref(),
+            Some(longest.as_str())
+        );
+
+        let too_long = "b".repeat(API_TOKEN_MAX_BYTES + 1);
+        let err = error_from(&[("NC_API_TOKEN", &too_long)]);
+        assert_eq!(err.key(), "NC_API_TOKEN");
+        assert_eq!(err.value(), "<redacted>");
+        let message = err.to_string();
+        assert!(message.contains("4096"), "{message}");
+        assert!(
+            !message.contains(&"b".repeat(64)),
+            "a long token must not leak into the error: {message}"
+        );
+    }
+
+    #[test]
+    fn cors_origins_are_normalized_deduplicated_and_strict() {
+        let cfg = config_from(&[(
+            "NC_CORS_ORIGINS",
+            " https://Console.Example/ , http://localhost:5173, https://console.example,*, \
+             http://host:80, https://host:443, http://[::1]:3000/, , ",
+        )])
+        .unwrap();
+        assert_eq!(
+            cfg.cors_origins,
+            [
+                "https://console.example",
+                "http://localhost:5173",
+                "*",
+                "http://host",
+                "https://host",
+                "http://[::1]:3000",
+            ]
+        );
+        assert_eq!(
+            config_from(&[("NC_CORS_ORIGINS", "*")])
+                .unwrap()
+                .cors_origins,
+            ["*"]
+        );
+        assert!(config_from(&[("NC_CORS_ORIGINS", " , ")])
+            .unwrap()
+            .cors_origins
+            .is_empty());
+
+        for raw in [
+            "console.example",
+            "ftp://console.example",
+            "https://console.example/path",
+            "https://console.example?x=1",
+            "https://console.example#frag",
+            "https://user@console.example",
+            "https://",
+            "http://host:",
+            "https://console.example//",
+            "https://console.example:99999",
+            " https://console.example/app ",
+        ] {
+            let err = error_from(&[("NC_CORS_ORIGINS", raw)]);
+            assert_eq!(err.key(), "NC_CORS_ORIGINS", "{raw:?}");
+            assert!(
+                err.to_string().contains("origin"),
+                "error should explain the origin expectation: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn security_numeric_knobs_accept_boundaries_and_effective_burst_follows_rps() {
+        for (key, raw) in [
+            ("NC_REQUEST_TIMEOUT_MS", "0"),
+            ("NC_REQUEST_TIMEOUT_MS", "3600000"),
+            ("NC_RATE_LIMIT_RPS", "0"),
+            ("NC_RATE_LIMIT_RPS", "100000"),
+            ("NC_RATE_LIMIT_BURST", "0"),
+            ("NC_RATE_LIMIT_BURST", "1000000"),
+            ("NC_MAX_IN_FLIGHT", "0"),
+            ("NC_MAX_IN_FLIGHT", "100000"),
+        ] {
+            config_from(&[(key, raw)])
+                .unwrap_or_else(|err| panic!("{key}={raw} should be accepted: {err}"));
+        }
+        assert_eq!(
+            config_from(&[("NC_REQUEST_TIMEOUT_MS", "0")])
+                .unwrap()
+                .request_timeout_ms,
+            0
+        );
+        assert_eq!(
+            config_from(&[("NC_REQUEST_TIMEOUT_MS", "3600000")])
+                .unwrap()
+                .request_timeout_ms,
+            3_600_000
+        );
+
+        let rps_only = config_from(&[("NC_RATE_LIMIT_RPS", "10")]).unwrap();
+        assert_eq!(rps_only.effective_rate_limit_burst(), 10);
+        let explicit_burst =
+            config_from(&[("NC_RATE_LIMIT_RPS", "10"), ("NC_RATE_LIMIT_BURST", "25")]).unwrap();
+        assert_eq!(explicit_burst.effective_rate_limit_burst(), 25);
+        let disabled = config_from(&[("NC_RATE_LIMIT_BURST", "25")]).unwrap();
+        assert_eq!(disabled.effective_rate_limit_burst(), 0);
+    }
+
+    #[test]
+    fn validate_rejects_programmatic_security_out_of_range_values() {
+        let cases: [(&str, ServerConfig); 4] = [
+            (
+                "NC_REQUEST_TIMEOUT_MS",
+                ServerConfig {
+                    request_timeout_ms: 3_600_001,
+                    ..ServerConfig::default()
+                },
+            ),
+            (
+                "NC_RATE_LIMIT_RPS",
+                ServerConfig {
+                    rate_limit_rps: 100_001,
+                    ..ServerConfig::default()
+                },
+            ),
+            (
+                "NC_RATE_LIMIT_BURST",
+                ServerConfig {
+                    rate_limit_burst: 1_000_001,
+                    ..ServerConfig::default()
+                },
+            ),
+            (
+                "NC_MAX_IN_FLIGHT",
+                ServerConfig {
+                    max_in_flight: 100_001,
+                    ..ServerConfig::default()
+                },
+            ),
+        ];
+        for (key, cfg) in cases {
+            assert_eq!(cfg.validate().unwrap_err().key(), key);
+        }
+
+        let err = ServerConfig {
+            api_token: Some("token with space".to_string()),
+            ..ServerConfig::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.key(), "NC_API_TOKEN");
+        assert!(!err.to_string().contains("token with space"));
+
+        let err = ServerConfig {
+            cors_origins: vec!["https://console.example/path".to_string()],
+            ..ServerConfig::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.key(), "NC_CORS_ORIGINS");
+
+        ServerConfig {
+            api_token: Some("secret".to_string()),
+            cors_origins: vec!["https://console.example/".to_string(), "*".to_string()],
+            request_timeout_ms: 0,
+            rate_limit_rps: 100_000,
+            rate_limit_burst: 1_000_000,
+            max_in_flight: 100_000,
+            ..ServerConfig::default()
+        }
+        .validate()
+        .expect("valid security settings should pass validation");
     }
 }

@@ -24,6 +24,24 @@ fn schema_is_created_and_versioned() {
 }
 
 #[test]
+fn integrity_probe_uses_quick_check_and_survives_normal_use() {
+    let (_d, store) = setup();
+    let sched = Scheduler::new(store.clone());
+    sched
+        .ensure_job("metrics.flush", "metrics_flush", 5)
+        .unwrap();
+    for _ in 0..3 {
+        let run_id = sched.enqueue("metrics.flush", "manual").unwrap();
+        let run = sched.claim("worker", 30_000).unwrap().expect("claimed run");
+        assert_eq!(run.id, run_id);
+        assert!(sched
+            .complete_owned(run.id, "worker", run.attempt, Some("ok"))
+            .unwrap());
+        assert!(store.integrity_ok(), "healthy store must pass quick_check");
+    }
+}
+
+#[test]
 fn due_jobs_advance_with_schedule() {
     let (_d, store) = setup();
     let sched = Scheduler::new(store.clone());

@@ -1,9 +1,11 @@
 //! `/api` — API reference: backend connection, capabilities, endpoint table
 //! and the operational caveats the console works around.
 //!
-//! The endpoint reference lists all 17 JSON endpoints and links each one to the
-//! console page that consumes it. Swagger UI and the OpenAPI document are
-//! linked from the connection card.
+//! The endpoint reference lists all 19 JSON endpoints and links each one to the
+//! console page that consumes it. Authentication, CORS and resource limits are
+//! derived from the live `GET /v1/health` payload (`security` and `limits`),
+//! never from a static "unauthenticated / no CORS" assumption. Swagger UI and
+//! the OpenAPI document are linked from the connection card.
 
 use topcoat::{
     Result,
@@ -16,6 +18,7 @@ use crate::client::models::{Capabilities, Health};
 use crate::client::{ApiClient, ApiError, ConsoleState};
 use crate::components::{backend_error, error_status, page_header};
 use crate::ui::{Icon, PageMeta, icon};
+use crate::util::props::format_bytes;
 
 struct Endpoint {
     method: &'static str,
@@ -24,12 +27,24 @@ struct Endpoint {
     shortcut: Option<(&'static str, &'static str)>,
 }
 
-const ENDPOINTS: [Endpoint; 17] = [
+const ENDPOINTS: [Endpoint; 19] = [
     Endpoint {
         method: "GET",
         path: "/v1/health",
-        purpose: "Health, version, commit_seq and startup metric reconciliation",
+        purpose: "Full health payload: liveness, readiness, storage checks, security mode and limits (always 200)",
         shortcut: Some(("/", "Overview")),
+    },
+    Endpoint {
+        method: "GET",
+        path: "/v1/health/live",
+        purpose: "Liveness probe: process alive, uptime and shutdown state (always public)",
+        shortcut: Some(("/", "Overview")),
+    },
+    Endpoint {
+        method: "GET",
+        path: "/v1/health/ready",
+        purpose: "Readiness probe: full health payload; 503 until metadata, storage, metrics and shutdown checks pass",
+        shortcut: Some(("/api", "This page")),
     },
     Endpoint {
         method: "GET",
@@ -154,6 +169,31 @@ fn split_endpoint(raw: &str) -> (String, String) {
     }
 }
 
+/// One-line authentication + CORS mode summary derived from `health.security`.
+fn security_note(health: &Health) -> String {
+    let security = &health.security;
+    let auth = if security.bearer_token_required {
+        "Bearer authentication is enabled: every JSON endpoint except GET /v1/health, GET /v1/health/live and GET /v1/health/ready requires Authorization: Bearer <token>; GET /metrics requires it too. The console attaches its server-side NC_API_TOKEN to every backend call, and the token is never rendered into this page, URLs, logs or browser code."
+    } else {
+        "Bearer authentication is disabled: the backend reports bearer_token_required=false (NC_API_TOKEN is unset), so the JSON endpoints are open on the configured bind address. Set NC_API_TOKEN on both the backend and console to require a token."
+    };
+    let cors = if security.cors_enabled {
+        if security.cors_origins.is_empty() {
+            "CORS is enabled for the configured origins (none listed). Direct browser clients must supply their own bearer token; the console never puts its token in the browser.".to_string()
+        } else {
+            format!(
+                "CORS is enabled for: {}. Direct browser clients must supply their own bearer token; the console never puts its token in the browser.",
+                security.cors_origins.join(", ")
+            )
+        }
+    } else {
+        "CORS is disabled: the backend sends no Access-Control-Allow-Origin headers and answers OPTIONS with 405; browsers call only this console, which proxies every request server-side.".to_string()
+    };
+    format!(
+        "{auth} {cors} The OpenAPI 3.1 document carries typed component schemas for the core requests, responses and the shared ErrorEnvelope (required fields, enums, pagination and error statuses), so Swagger Try it out and /api-doc/openapi.json are usable as the request/response reference."
+    )
+}
+
 async fn load_api(api: &ApiClient) -> Result<(Capabilities, Health), ApiError> {
     let (capabilities, health) = tokio::join!(api.capabilities(), api.health());
     match (capabilities, health) {
@@ -174,6 +214,9 @@ async fn page(cx: &Cx) -> Result<impl View> {
     let base_url = state.api.base_url().to_string();
     let swagger_url = state.api.swagger_url();
     let openapi_url = state.api.openapi_url();
+    let health_url = format!("{base_url}/v1/health");
+    let live_url = format!("{base_url}/v1/health/live");
+    let ready_url = format!("{base_url}/v1/health/ready");
 
     Ok(view! {
         (status)
@@ -213,6 +256,61 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         .iter()
                         .map(|raw| split_endpoint(raw))
                         .collect();
+                    let security = &health.security;
+                    let limits = &health.limits;
+                    let auth_badge = if security.bearer_token_required {
+                        "badge badge-warn"
+                    } else {
+                        "badge badge-neutral"
+                    };
+                    let auth_label = if security.bearer_token_required {
+                        "bearer token required"
+                    } else {
+                        "bearer auth disabled"
+                    };
+                    let cors_badge = if security.cors_enabled {
+                        "badge badge-warn"
+                    } else {
+                        "badge badge-neutral"
+                    };
+                    let cors_label = if security.cors_enabled {
+                        "CORS enabled"
+                    } else {
+                        "CORS disabled"
+                    };
+                    let cors_summary = if !security.cors_enabled {
+                        "Disabled — no Access-Control-Allow-Origin headers, OPTIONS answers 405."
+                            .to_string()
+                    } else if security.cors_origins.is_empty() {
+                        "Enabled (no origins listed).".to_string()
+                    } else {
+                        format!("Enabled for: {}", security.cors_origins.join(", "))
+                    };
+                    let cors_origins_text = security.cors_origins.join(", ");
+                    let console_auth = if state.api.auth_configured() {
+                        "configured (server-side)"
+                    } else {
+                        "not configured"
+                    };
+                    let timeout_text = if limits.request_timeout_ms == 0 {
+                        "disabled (NC_REQUEST_TIMEOUT_MS=0)".to_string()
+                    } else {
+                        format!("{} ms", limits.request_timeout_ms)
+                    };
+                    let rate_text = if limits.rate_limit_rps == 0 {
+                        "disabled (NC_RATE_LIMIT_RPS=0)".to_string()
+                    } else {
+                        format!(
+                            "{} requests/s · burst {}",
+                            limits.rate_limit_rps, limits.rate_limit_burst
+                        )
+                    };
+                    let inflight_text = if limits.max_in_flight == 0 {
+                        "unlimited (NC_MAX_IN_FLIGHT=0)".to_string()
+                    } else {
+                        limits.max_in_flight.to_string()
+                    };
+                    let security_summary = security_note(&health);
 
                     <div class="split-even">
                         <section class="card" aria-labelledby="api-connection-title">
@@ -235,6 +333,44 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                     <dd>
                                         (health.commit_seq)
                                         " · workers "(if health.workers_enabled { "enabled" } else { "disabled" })
+                                    </dd>
+                                    <dt>"Liveness"</dt>
+                                    <dd>
+                                        <span class=(if health.is_live() { "badge badge-ok" } else { "badge badge-err" })>
+                                            (if health.is_live() { "live" } else { "not live" })
+                                        </span>
+                                        <span class="subtle xsmall">" GET /v1/health/live"</span>
+                                    </dd>
+                                    <dt>"Readiness"</dt>
+                                    <dd>
+                                        <span class=(if health.is_ready() { "badge badge-ok" } else { "badge badge-warn" })>
+                                            (if health.is_ready() { "ready" } else { "not ready" })
+                                        </span>
+                                        <span class="subtle xsmall">" GET /v1/health/ready"</span>
+                                    </dd>
+                                    <dt>"Storage check"</dt>
+                                    <dd>
+                                        <span class=(if health.storage_ok { "badge badge-ok" } else { "badge badge-err" })>
+                                            (if health.storage_ok { "ok" } else { "failed" })
+                                        </span>
+                                        if health.shutting_down {
+                                            <span class="badge badge-warn">"shutting down"</span>
+                                        }
+                                    </dd>
+                                    <dt>"Auth / CORS"</dt>
+                                    <dd>
+                                        <span class=(auth_badge)>(auth_label)</span>
+                                        " · "
+                                        <span class=(cors_badge)>(cors_label)</span>
+                                    </dd>
+                                    <dt>"Health probes"</dt>
+                                    <dd>
+                                        <div class="row wrap">
+                                            <a class="btn btn-sm btn-ghost" href=(live_url.as_str()) target="_blank" rel="noopener noreferrer">"/v1/health/live"</a>
+                                            <a class="btn btn-sm btn-ghost" href=(ready_url.as_str()) target="_blank" rel="noopener noreferrer">"/v1/health/ready"</a>
+                                            <a class="btn btn-sm btn-ghost" href=(health_url.as_str()) target="_blank" rel="noopener noreferrer">"/v1/health"</a>
+                                        </div>
+                                        <span class="subtle xsmall">"Always public; readiness returns 503 until the checks pass."</span>
                                     </dd>
                                     <dt>"Swagger UI"</dt>
                                     <dd>
@@ -279,7 +415,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <div class="card-head">
                                 <div class="card-head-text">
                                     <h2 class="card-title" id="api-capabilities-title">"Capabilities"</h2>
-                                    <p class="card-desc">"Static description from GET /v1/capabilities: write, read, job and docs endpoint groups around the 17 JSON operations."</p>
+                                    <p class="card-desc">"Static description from GET /v1/capabilities: write, read, job and docs endpoint groups around the 19 JSON operations."</p>
                                 </div>
                                 <span class="badge badge-info">"GET /v1/capabilities"</span>
                             </div>
@@ -399,13 +535,76 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         </section>
                     </div>
 
+                    <section class="card" aria-labelledby="api-security-title">
+                        <div class="card-head">
+                            <div class="card-head-text">
+                                <h2 class="card-title" id="api-security-title">"Security and limits"</h2>
+                                <p class="card-desc">"Live authentication, CORS and resource limits reported by GET /v1/health — derived from the running backend, not a static assumption."</p>
+                            </div>
+                            <span class="badge badge-neutral">"GET /v1/health"</span>
+                        </div>
+                        <div class="card-body">
+                            <dl class="kv">
+                                <dt>"Backend authentication"</dt>
+                                <dd>
+                                    <span class=(auth_badge)>(auth_label)</span>
+                                    if security.bearer_token_required {
+                                        " The backend requires "<code>"Authorization: Bearer <token>"</code>" on every JSON endpoint (and /metrics) except GET /v1/health, GET /v1/health/live and GET /v1/health/ready. The console attaches its server-side NC_API_TOKEN; the token is never rendered into this page, URLs, logs or browser code."
+                                    } else {
+                                        " The backend reports bearer_token_required=false (NC_API_TOKEN is unset), so its JSON endpoints are open on the configured bind address. Set the same NC_API_TOKEN on both the backend and console to require a token."
+                                    }
+                                </dd>
+                                <dt>"Console credential"</dt>
+                                <dd>
+                                    <span class="badge badge-neutral">(console_auth)</span>
+                                    if state.api.auth_configured() {
+                                        " NC_API_TOKEN is configured in the console process environment; it is sent only server-side as Authorization: Bearer and never exposed to the browser."
+                                    } else {
+                                        " No token is configured for console → backend calls. Set NC_API_TOKEN in the console process environment when the backend requires one."
+                                    }
+                                </dd>
+                                <dt>"CORS"</dt>
+                                <dd>
+                                    <span class=(cors_badge)>(cors_label)</span>
+                                    " "(cors_summary.as_str())
+                                    if security.cors_enabled {
+                                        " Direct browser clients must use their own bearer token; the console never puts its token in the browser."
+                                    } else {
+                                        " The browser calls only this console, which proxies every request server-side."
+                                    }
+                                </dd>
+                                <dt>"Request body limit"</dt>
+                                <dd>
+                                    (format_bytes(limits.max_body_bytes))" · "(limits.max_body_bytes)" bytes · NC_MAX_BODY_BYTES"
+                                </dd>
+                                <dt>"Request timeout"</dt>
+                                <dd>(timeout_text.as_str())" · NC_REQUEST_TIMEOUT_MS"</dd>
+                                <dt>"Rate limit"</dt>
+                                <dd>(rate_text.as_str())</dd>
+                                <dt>"Max in flight"</dt>
+                                <dd>(inflight_text.as_str())</dd>
+                                <dt>"Health probes"</dt>
+                                <dd>
+                                    "GET /v1/health/live = "(if health.is_live() { "ok" } else { "failed" })
+                                    " · GET /v1/health/ready = "(if health.is_ready() { "ready" } else { "not ready" })
+                                    " · storage check = "(if health.storage_ok { "ok" } else { "failed" })
+                                    " — always public and exempt from auth, rate limiting and concurrency gates."
+                                </dd>
+                                <dt>"Prometheus metrics"</dt>
+                                <dd>
+                                    "Prometheus scrape: GET /metrics returns the text exposition format (not JSON, so it is not one of the 19 JSON endpoints). It is protected by the same bearer token when one is configured; GET /swagger* and GET /api-doc/openapi.json stay public. Every backend response carries x-request-id."
+                                </dd>
+                            </dl>
+                        </div>
+                    </section>
+
                     <section class="card" aria-labelledby="api-endpoints-title">
                         <div class="card-head">
                             <div class="card-head-text">
                                 <h2 class="card-title" id="api-endpoints-title">"Endpoint reference"</h2>
-                                <p class="card-desc">"All 17 JSON endpoints, with the console page that consumes each one. Swagger UI also documents GET /swagger/ and GET /api-doc/openapi.json."</p>
+                                <p class="card-desc">"All 19 JSON endpoints, with the console page that consumes each one. GET /metrics is Prometheus text and is documented in Security and limits; Swagger UI also documents GET /swagger/ and GET /api-doc/openapi.json."</p>
                             </div>
-                            <span class="badge badge-neutral">"17 endpoints"</span>
+                            <span class="badge badge-neutral">"19 endpoints"</span>
                         </div>
                         <div class="card-body">
                             <div class="table-region" role="region" aria-label="Endpoint reference table" tabindex="0">
@@ -439,7 +638,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 </table>
                             </div>
                             <p class="form-note">
-                                "All 17 JSON endpoints are unauthenticated and send no CORS headers; the browser calls only this console, which proxies each request server-side. The OpenAPI 3.1 document now carries typed component schemas for the core requests, responses and the shared ErrorEnvelope (required fields, enums, pagination and error statuses), so Swagger Try it out and /api-doc/openapi.json are usable as the request/response reference."
+                                (security_summary.as_str())
                             </p>
                         </div>
                     </section>
@@ -454,8 +653,27 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         </div>
                         <div class="card-body">
                             <dl class="kv">
-                                <dt>"No CORS"</dt>
-                                <dd>"The backend sends no CORS headers and answers OPTIONS with a 405 JSON error (method_not_allowed). The browser never calls it directly; this console proxies every request server-side through its Rust HTTP client."</dd>
+                                <dt>"Authentication and CORS"</dt>
+                                <dd>
+                                    if health.security.bearer_token_required {
+                                        "Bearer authentication is enabled on the backend. The console reads NC_API_TOKEN from its own process environment and sends it server-side as Authorization: Bearer; the token is never rendered into HTML, logs, errors or URLs. The browser never needs the token."
+                                    } else {
+                                        "Bearer authentication is disabled on the backend (bearer_token_required=false; NC_API_TOKEN is unset). Set the same NC_API_TOKEN on both the backend and the console to require one; console calls then carry it server-side."
+                                    }
+                                    if health.security.cors_enabled {
+                                        if cors_origins_text.is_empty() {
+                                            " CORS is enabled for the configured origins; direct browser clients must supply their own bearer token, and the console never puts its token in the browser."
+                                        } else {
+                                            " CORS is enabled for "(cors_origins_text.as_str())" — direct browser clients must supply their own bearer token; the console never puts its token in the browser."
+                                        }
+                                    } else {
+                                        " CORS is disabled: no Access-Control-Allow-Origin headers and OPTIONS answers 405; the browser calls only this console, which proxies every request server-side."
+                                    }
+                                </dd>
+                                <dt>"Request ids, Retry-After and limits"</dt>
+                                <dd>
+                                    "Every backend response carries x-request-id; the console error panel shows it when present. 401 unauthorized/invalid_token also sends WWW-Authenticate: Bearer; 429 rate_limited and 503 overloaded carry Retry-After (seconds) plus X-RateLimit-* headers, and the console shows the Retry-After delay and never retries automatically. A console-side connect/request timeout (NC_API_CONNECT_TIMEOUT_MS / NC_API_TIMEOUT_MS) renders as 504; a refused connection stays 502. Rate limiting and concurrency are opt-in; the body ceiling and backend request deadline are reported under Security and limits."
+                                </dd>
                                 <dt>"Job timestamps"</dt>
                                 <dd>"Job timestamps (last_run_at, next_run_at, queued_at, started_at, finished_at) are epoch milliseconds, while every other API timestamp is epoch microseconds. The jobs page formats them with format_ts_ms and multiplies by 1000 before format_relative."</dd>
                                 <dt>"Single writer & manual jobs"</dt>
@@ -471,7 +689,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 <dt>"Query pagination and ordering"</dt>
                                 <dd>"Results are deterministic: AS OF, DURING and DIFF return nodes (or node deltas) sorted by id, then edges (or edge deltas) sorted by id; TRAVERSE returns visited nodes in BFS order (starts in request order, adjacency by relation id); history is valid-time order; PATH ties break by relation id. limit caps one page of the primary row stream: combined nodes+edges for graph-shaped results, visited nodes for TRAVERSE, versions for history, delta rows for DIFF. Response metadata is cursor/next_cursor (an opaque non-negative offset token), offset/next_offset, limit, total, count and has_more; truncated is a legacy alias of has_more and is true only when another row exists (an exact-fit page is never truncated). A page cut inside nodes carries no edges, and edges only reference nodes returned on that or an earlier page; follow next_cursor until has_more=false to traverse every row exactly once. TRAVERSE unique starts count toward limit and exceeding it is 400 invalid_argument. PATH is one deterministic route, not paginated. limit is clamped to 1..=100000 (0 becomes 1)."</dd>
                                 <dt>"Errors and validation"</dt>
-                                <dd>"Every non-2xx response is JSON {error:{code,message}} — including malformed JSON, missing query/path parameters, wrong content type, oversized bodies and wrong methods. Status/codes: 400 invalid_argument, 404 not_found or route_not_found, 405 method_not_allowed, 413 payload_too_large, 415 unsupported_media_type, 422 invalid_body, 500 internal, 503 unavailable. Malformed JSON syntax is 400 invalid_argument; syntactically valid JSON with a wrong type or missing field is 422 invalid_body; missing/wrong Content-Type is 415. as_of?metrics=true requires both from and to with from < to; traverse/path/history/metrics windows require from < to; metric step must be non-negative. TRAVERSE starts and PATH src/dst must exist at the requested at/tx or the request is 404 not_found. Unknown query parameters and unknown JSON fields are ignored for forward compatibility; invalid known enum values or parameters are 400."</dd>
+                                <dd>"Every non-2xx response is JSON {error:{code,message}} — including malformed JSON, missing query/path parameters, wrong content type, oversized bodies and wrong methods. Status/codes: 400 invalid_argument, 401 unauthorized or invalid_token, 403 cors_origin_denied, 404 not_found or route_not_found, 405 method_not_allowed, 408 request_timeout, 413 payload_too_large, 415 unsupported_media_type, 422 invalid_body, 429 rate_limited, 500 internal, 503 unavailable or overloaded. Malformed JSON syntax is 400 invalid_argument; syntactically valid JSON with a wrong type or missing field is 422 invalid_body; missing/wrong Content-Type is 415. as_of?metrics=true requires both from and to with from < to; traverse/path/history/metrics windows require from < to; metric step must be non-negative. TRAVERSE starts and PATH src/dst must exist at the requested at/tx or the request is 404 not_found. Unknown query parameters and unknown JSON fields are ignored for forward compatibility; invalid known enum values or parameters are 400. 401/403 mean authentication/authorization (or a CORS origin) was refused; 408/429/503 are retryable with the Retry-After hint; see Security and limits for the live mode and limits."</dd>
                                 <dt>"Topology tx and metric time"</dt>
                                 <dd>"AS OF, DURING, DIFF, history, TRAVERSE and PATH accept tx to select the topology belief commit; DIFF applies the same tx to both t1 and t2 snapshots and endpoint-liveness checks. Metric samples carry valid time (ts) only and are latest-wins — they have no commit_seq or transaction time. tx filters which nodes and edges exist, but metric overlays (as_of?metrics=true), TRAVERSE predicates and PATH weights always aggregate every sample currently stored in the requested window, regardless of tx; /v1/relations/{id}/metrics has no tx parameter."</dd>
                                 <dt>"DURING and history"</dt>

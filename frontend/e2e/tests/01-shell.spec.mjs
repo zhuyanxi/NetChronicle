@@ -17,6 +17,12 @@ test.describe("console shell and overview", () => {
     await expect(page.locator(".topbar-crumb")).toContainText("NetChronicle");
     await expect(page.locator(".topbar-crumb")).toContainText("Overview");
     await expect(page.locator(".sidebar .nav-item[aria-current='page']")).toHaveText("Overview");
+    // NC-021 health card: liveness, readiness, storage check and shutdown state.
+    await expect(page.locator(".health-list")).toContainText("Liveness");
+    await expect(page.locator(".health-list")).toContainText("Readiness");
+    await expect(page.locator(".health-list")).toContainText("Storage check");
+    await expect(page.locator(".health-list")).toContainText("Shutting down");
+    await expect(page.locator("main")).toContainText("missing segments: none");
 
     const stats = await page.locator(".stat-card").evaluateAll((elements) =>
       Object.fromEntries(

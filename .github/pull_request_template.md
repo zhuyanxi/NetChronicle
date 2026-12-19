@@ -40,8 +40,8 @@ actually observed. Mark a line N/A only when the suite genuinely does not apply.
 
 **Backend** (use `cargo +1.88.0 ...` for MSRV and `cargo +1.99.1 ...` for the current toolchain):
 
-- [ ] `cargo +1.88.0 test --workspace --locked` — default: `203 passed` / `0 ignored` / `0 failed`
-- [ ] `cargo +1.88.0 test --workspace --all-features --locked` — all features: `276 passed` / `0 ignored` / `0 failed`
+- [ ] `cargo +1.88.0 test --workspace --locked` — default: `248 passed` / `0 ignored` / `0 failed`
+- [ ] `cargo +1.88.0 test --workspace --all-features --locked` — all features: `321 passed` / `0 ignored` / `0 failed`
 - [ ] `cargo +1.99.1 test --workspace --locked` and `--all-features --locked`
 - [ ] `cargo +1.99.1 fmt --all -- --check`
 - [ ] `cargo +1.99.1 clippy --workspace --all-targets --all-features --locked -- -D warnings`
@@ -51,9 +51,9 @@ actually observed. Mark a line N/A only when the suite genuinely does not apply.
 
 - [ ] `cd frontend && cargo fmt --all -- --check`
 - [ ] `cd frontend && cargo clippy --all-targets --locked -- -D warnings`
-- [ ] `cd frontend && cargo test --locked` — `80 passed`
-- [ ] `cd frontend && ./scripts/bundle.sh && ./scripts/smoke.sh` — `214/214` smoke checks
-- [ ] `cd frontend && ./scripts/e2e.sh` — `47/47` (run when UI or stack behaviour is touched; it also refreshes `frontend/docs/screenshots/`)
+- [ ] `cd frontend && cargo test --locked` — `103 passed`
+- [ ] `cd frontend && ./scripts/bundle.sh && ./scripts/smoke.sh` — `253/253` smoke checks (auth mode: `260/260`)
+- [ ] e2e (if UI/stack touched): `cd frontend && ./scripts/e2e.sh` — 49 tests: 48 passed + 1 auth-only skipped; auth mode 01–04 `47/47` (it also refreshes `frontend/docs/screenshots/`)
 - [ ] `./scripts/bench.sh --profile smoke` — `RESULT: PASS`, `116/116` (run for performance-sensitive changes; `--profile full` only when deliberately refreshing the baseline, see [docs/performance.md](docs/performance.md))
 - [ ] `python3 scripts/check-links.py` — passes (run when docs, website or examples change)
 
@@ -68,6 +68,7 @@ CI run / notes: <!-- optional: workflow run URL, or why a gate is N/A -->
 - [ ] `frontend/tests/fixtures/*.json` refreshed from the real backend; `cd frontend && cargo test --locked` and `smoke.sh` re-run (see [frontend/docs/fixture-refresh.md](frontend/docs/fixture-refresh.md) and [frontend/docs/testing.md](frontend/docs/testing.md))
 - [ ] OpenAPI schema/tests updated (`crates/nc-server/tests/http.rs`)
 - [ ] Screenshots regenerated via `cd frontend && ./scripts/e2e.sh` and reviewed; README/test counts updated if they changed
+- [ ] Security/ops change: auth/CORS/limit/health contract reflected in `docs/api.md` and `docs/operations.md`; auth-enabled smoke/e2e run; no token/secret in HTML, logs, fixtures or committed files
 
 ## Migration / compatibility
 

@@ -258,6 +258,76 @@ impl ToSchema for ErrorEnvelope {}
 // Operations: health, stats, capabilities
 // ---------------------------------------------------------------------------
 
+/// Storage readiness probe embedded in `/v1/health` and `/v1/health/ready`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct StorageHealth {
+    /// True when the probe found no issue.
+    pub ok: bool,
+    /// Whether a snapshot file is present (true for a loaded snapshot and for
+    /// a file that exists but failed to load).
+    pub snapshot_present: bool,
+    /// Commit sequence of the loaded snapshot; null when absent or unreadable.
+    #[schema(required = true)]
+    pub snapshot_commit_seq: Option<u64>,
+    /// Current size of `graph/graph.wal` in bytes.
+    pub wal_bytes: u64,
+    /// End offset of the last intact WAL frame.
+    pub wal_valid_bytes: u64,
+    /// Number of intact WAL records scanned.
+    pub wal_records: usize,
+    /// True when the WAL ends with a torn or corrupt frame/header.
+    pub wal_truncated_tail: bool,
+    /// Number of metric segments in the live catalog.
+    pub segments: usize,
+    /// Segment ids whose file is missing or unreadable.
+    pub missing_segments: Vec<u64>,
+    /// Human-readable probe issues; empty when `ok`.
+    pub issues: Vec<String>,
+}
+
+/// Effective security configuration reported by `/v1/health`.
+///
+/// The bearer token itself is never reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SecurityHealth {
+    /// True when `NC_API_TOKEN` is configured and bearer auth is enforced.
+    pub bearer_token_required: bool,
+    /// True when `NC_CORS_ORIGINS` is configured and CORS headers are emitted.
+    pub cors_enabled: bool,
+    /// Normalized CORS allow-list; empty when disabled, `*` allows any origin.
+    pub cors_origins: Vec<String>,
+}
+
+/// Effective request limits reported by `/v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LimitsHealth {
+    /// Maximum request body size in bytes (`NC_MAX_BODY_BYTES`).
+    pub max_body_bytes: u64,
+    /// Per-request timeout in milliseconds, `0` when disabled.
+    pub request_timeout_ms: u64,
+    /// Per-IP token-bucket refill rate per second, `0` when disabled.
+    pub rate_limit_rps: u32,
+    /// Effective token-bucket burst capacity (`0` when rate limiting is off).
+    pub rate_limit_burst: u32,
+    /// Maximum concurrent in-flight requests, `0` when disabled.
+    pub max_in_flight: u32,
+}
+
+/// Individual readiness check results embedded in `/v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HealthChecks {
+    /// Process is alive and serving requests.
+    pub liveness: bool,
+    /// SQLite metadata quick check passed.
+    pub metadata: bool,
+    /// Snapshot, WAL and metric segment probe passed.
+    pub storage: bool,
+    /// Startup metric reconciliation found no issues.
+    pub metrics: bool,
+    /// Graceful shutdown is in progress.
+    pub shutting_down: bool,
+}
+
 /// Startup metric reconciliation totals embedded in `/v1/health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct MetricsReconciliation {
@@ -290,10 +360,14 @@ pub struct MetricsReconciliation {
 }
 
 /// Response of `GET /v1/health`.
+///
+/// `/v1/health` uses `status` = `ok` or `degraded` and is always HTTP 200.
+/// `/v1/health/ready` returns the same payload with `status` = `ready` or
+/// `not_ready` (HTTP 200 or 503 respectively).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct HealthResponse {
-    /// `ok` when metadata integrity and metric reconciliation are both healthy,
-    /// otherwise `degraded`.
+    /// `ok`/`degraded` for `/v1/health`; `ready`/`not_ready` for
+    /// `/v1/health/ready`.
     #[schema(example = "ok")]
     pub status: String,
     /// Server version.
@@ -311,10 +385,48 @@ pub struct HealthResponse {
     pub metrics_ok: bool,
     /// Counts and issues from the startup metric reconciliation pass.
     pub metrics_reconciliation: MetricsReconciliation,
-    /// Mirror of `metrics_reconciliation.issues` for simple probes.
+    /// Deduplicated recovery issues, storage issues and a shutdown notice.
     pub warnings: Vec<String>,
     /// Whether background workers are enabled.
     pub workers_enabled: bool,
+    /// Always true while the process can answer requests.
+    pub live: bool,
+    /// True when metadata, storage and metrics are healthy and shutdown is not
+    /// in progress.
+    pub ready: bool,
+    /// Snapshot/WAL/metric-segment readiness probe verdict.
+    pub storage_ok: bool,
+    /// Graceful shutdown in progress.
+    pub shutting_down: bool,
+    /// Snapshot, WAL and metric-segment probe details.
+    pub storage: StorageHealth,
+    /// Effective security configuration; the token value is never included.
+    pub security: SecurityHealth,
+    /// Effective request limits.
+    pub limits: LimitsHealth,
+    /// Individual readiness check results.
+    pub checks: HealthChecks,
+}
+
+/// Response of `GET /v1/health/live`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LivenessResponse {
+    /// Always `ok` while the process can answer requests.
+    #[schema(example = "ok")]
+    pub status: String,
+    /// Always true while responding.
+    pub live: bool,
+    /// True while graceful shutdown is draining requests/workers.
+    pub shutting_down: bool,
+    /// Server version.
+    #[schema(example = "0.1.0")]
+    pub version: String,
+    /// Worker identity derived from hostname and PID.
+    pub worker_id: String,
+    /// Process start time in microseconds since the Unix epoch.
+    pub started_at: i64,
+    /// Whole seconds since process start.
+    pub uptime_seconds: u64,
 }
 
 /// Graph counters in `/v1/stats`.

@@ -26,12 +26,14 @@ use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
+use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 use utoipa::OpenApi;
 use utoipa_swagger_ui::{Config as SwaggerUiConfig, SwaggerUi};
 
+use crate::guard;
 use crate::state::AppState;
 
 /// Builds the router. Kept free of I/O so tests can drive it with oneshot.
@@ -44,6 +46,9 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .config(SwaggerUiConfig::default().try_it_out_enabled(true)),
         )
         .route("/v1/health", get(admin::health))
+        .route("/v1/health/live", get(admin::health_live))
+        .route("/v1/health/ready", get(admin::health_ready))
+        .route("/metrics", get(admin::metrics))
         .route("/v1/stats", get(admin::stats))
         .route("/v1/capabilities", get(admin::capabilities))
         .route("/v1/jobs", get(admin::list_jobs))
@@ -69,6 +74,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(limit))
+        .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
         .with_state(state)
 }
 

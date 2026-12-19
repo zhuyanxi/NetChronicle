@@ -261,6 +261,12 @@ fn config_json(cfg: &ServerConfig) -> serde_json::Value {
         "retention_secs": cfg.retention_secs,
         "retention_days": cfg.retention_days,
         "lease_ms": cfg.lease_ms,
+        "auth_enabled": cfg.api_token.is_some(),
+        "cors_origins": cfg.cors_origins.clone(),
+        "request_timeout_ms": cfg.request_timeout_ms,
+        "rate_limit_rps": cfg.rate_limit_rps,
+        "rate_limit_burst": cfg.rate_limit_burst,
+        "max_in_flight": cfg.max_in_flight,
     })
 }
 
@@ -377,13 +383,29 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         data_dir = %cfg.data_dir.display(),
         addr = %actual,
         workers = cfg.workers,
+        auth_enabled = cfg.api_token.is_some(),
+        cors_enabled = !cfg.cors_origins.is_empty(),
+        request_timeout_ms = cfg.request_timeout_ms,
+        rate_limit_rps = cfg.rate_limit_rps,
+        max_in_flight = cfg.max_in_flight,
         "netchronicle listening"
     );
     println!("netchronicle listening on http://{actual}");
 
-    let serve_result = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    // ConnectInfo gives the guard middleware the real peer address for the
+    // per-IP rate limiter (oneshot tests have no ConnectInfo and use "unknown").
+    // The shutdown signal first flips `shutting_down` so readiness probes still
+    // in flight observe graceful shutdown; the later call below is idempotent.
+    let shutdown_state = state.clone();
+    let serve_result = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_state.request_shutdown();
+    })
+    .await;
 
     // Stop claiming new jobs and let in-flight runs finish before the final
     // flush/checkpoint, so shutdown never races a running metrics.flush or
@@ -434,6 +456,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn cli_from(args: &[&str]) -> Cli {
         let mut argv = vec!["netchronicle"];
@@ -459,6 +482,76 @@ mod tests {
     fn serve_without_flags_or_env_matches_defaults() {
         assert_eq!(resolved(&["serve"], &[]), ServerConfig::default());
         assert_eq!(resolved(&[], &[]), ServerConfig::default());
+    }
+
+    #[test]
+    fn config_json_reports_security_fields_without_exposing_the_token() {
+        let defaults = config_json(&ServerConfig::default());
+        assert_eq!(defaults["auth_enabled"], false);
+        assert_eq!(defaults["cors_origins"], json!([]));
+        assert_eq!(defaults["request_timeout_ms"], 30_000);
+        assert_eq!(defaults["rate_limit_rps"], 0);
+        assert_eq!(defaults["rate_limit_burst"], 0);
+        assert_eq!(defaults["max_in_flight"], 0);
+        assert!(defaults.get("api_token").is_none());
+
+        let cfg = ServerConfig {
+            api_token: Some("top-secret-token-value".to_string()),
+            cors_origins: vec!["https://console.example".to_string()],
+            request_timeout_ms: 1_500,
+            rate_limit_rps: 5,
+            rate_limit_burst: 10,
+            max_in_flight: 3,
+            ..ServerConfig::default()
+        };
+        let value = config_json(&cfg);
+        assert_eq!(value["auth_enabled"], true);
+        assert_eq!(value["cors_origins"], json!(["https://console.example"]));
+        assert_eq!(value["request_timeout_ms"], 1_500);
+        assert_eq!(value["rate_limit_rps"], 5);
+        assert_eq!(value["rate_limit_burst"], 10);
+        assert_eq!(value["max_in_flight"], 3);
+        let text = value.to_string();
+        assert!(text.contains("\"auth_enabled\":true"), "{text}");
+        assert!(!text.contains("top-secret-token-value"), "{text}");
+        assert!(!text.contains("api_token"), "{text}");
+    }
+
+    #[test]
+    fn security_env_values_reach_the_resolved_config() {
+        let cfg = resolved(
+            &["serve"],
+            &[
+                ("NC_CORS_ORIGINS", "https://console.example/"),
+                ("NC_REQUEST_TIMEOUT_MS", "250"),
+                ("NC_RATE_LIMIT_RPS", "3"),
+                ("NC_RATE_LIMIT_BURST", "7"),
+                ("NC_MAX_IN_FLIGHT", "2"),
+            ],
+        );
+        assert_eq!(cfg.cors_origins, ["https://console.example"]);
+        assert_eq!(cfg.request_timeout_ms, 250);
+        assert_eq!(cfg.rate_limit_rps, 3);
+        assert_eq!(cfg.rate_limit_burst, 7);
+        assert_eq!(cfg.max_in_flight, 2);
+        assert_eq!(cfg.effective_rate_limit_burst(), 7);
+    }
+
+    #[test]
+    fn api_token_is_env_only_and_never_echoed_on_invalid_input() {
+        let cfg = resolved(&["serve"], &[("NC_API_TOKEN", "  secret-token  ")]);
+        assert_eq!(cfg.api_token.as_deref(), Some("secret-token"));
+        assert!(
+            Cli::try_parse_from(["netchronicle", "serve", "--api-token", "secret-token"]).is_err(),
+            "the token is environment-only; no --api-token flag exists"
+        );
+
+        let err = resolve(&["serve"], &[("NC_API_TOKEN", "secret with space")])
+            .expect_err("a token containing whitespace must be rejected");
+        assert_eq!(err.key(), "NC_API_TOKEN");
+        let text = err.to_string();
+        assert!(!text.contains("secret"), "token must not leak: {text}");
+        assert!(text.contains("<redacted>"), "{text}");
     }
 
     #[test]

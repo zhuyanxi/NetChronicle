@@ -509,6 +509,21 @@ ignored for forward compatibility; known invalid values and inconsistent windows
   SQLite UPSERT (no SELECT→UPDATE window). Job *claims* remain atomic conditional UPDATEs, and
   every claim carries `(worker, attempt)` plus a lease; completions are fenced on all three.
   There is no cross-process advisory mode: a second server on the same data directory is refused.
+* HTTP admission is a single outer middleware around the router: request id → CORS → per-peer
+  token bucket → in-flight semaphore → bearer auth → request deadline → handler. CORS preflight
+  and health probes have explicit bypasses; everything else is refused with the standard JSON
+  error envelope (401/403/408/429/503 as applicable). The auth secret is env-only and is never
+  logged, returned in JSON/health or included in error messages; comparison is constant-time.
+  Rate buckets/semaphores live in `AppState`, so every handler and test router shares the same
+  policy. Request counters use the matched route template (never raw ids) to bound labels.
+* `GET /v1/health` is a compatibility view (always 200; `ready` flag and `degraded`). Readiness is
+  a fresh probe of SQLite `quick_check`, snapshot CRC/decode, WAL header/frames, catalogued
+  segment-file presence and the startup metric-reconciliation verdict; `/v1/health/ready` maps
+  it to 200/503 and `/v1/health/live` is a cheap process/event-loop probe. Nothing in the probe
+  mutates state.
+* `GET /metrics` is a separate non-JSON Prometheus surface built from live store gauges and
+  in-process request/job counters. It is protected by the same bearer token when configured and
+  is not one of the 19 JSON operations in capabilities/OpenAPI.
 
 ## 6. Workers
 
@@ -625,7 +640,7 @@ terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding 
 19. **The OpenAPI document describes the real wire contract.** Core request/response DTOs are
     `ToSchema` components (required fields, enums, pagination and diff/history shapes), all
     non-2xx responses reference the shared `ErrorEnvelope`, and `GET /v1/capabilities` lists
-    the complete write/read/job/docs endpoint groups covering all 17 JSON operations.
+    the complete write/read/job/docs endpoint groups covering all 19 JSON operations.
 20. **Derived indexes are never authoritative.** Adjacency type lists, the nested entity lookup and
     metric owner indexes can always be rebuilt from `out_adj`/`in_adj`, entity/relation records and
     `series`; snapshot/WAL formats stay unchanged. Insert, rollback and snapshot restore keep them
@@ -637,6 +652,23 @@ terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding 
 22. **HTTP metric overlays are page-local.** `as_of?metrics=true` computes aggregates only for the
     edges on the returned page (after the deterministic slice); totals and pagination still
     describe the complete run.
+23. **The HTTP guard is authoritative for auth, CORS and admission.** With `NC_API_TOKEN` set,
+    every `/v1/*` route except the three health probes requires a valid bearer token, and so
+    does `/metrics`; health probes are public and exempt from rate/concurrency limits (the request
+    timeout still applies). CORS only
+    echoes allow-listed origins and refuses others; preflight runs before auth. Refusals use the
+    shared JSON error envelope and their `Retry-After`/`WWW-Authenticate` headers. The token is
+    never logged, rendered, serialized or stored in the browser; `info` and `/v1/health` expose
+    only whether authentication is enabled.
+24. **Readiness is a live probe, not a startup flag.** `/v1/health/ready` re-checks metadata,
+    graph snapshot/WAL readability, catalogued segment files and the metric-reconciliation
+    verdict; `/health` remains 200 with `ready`/`degraded`. A corrupt snapshot/WAL, missing
+    segment file, metadata failure or shutdown makes readiness false; `/v1/health/live` stays
+    cheap. Health checks never repair or mutate storage.
+25. **Observability is bounded and correlated.** Every response carries a fresh `x-request-id`
+    that matches one structured access-log line. Metric labels are route templates, methods,
+    defined jobs and statuses (never entity keys/ids); `/metrics` is bearer-protected when auth is
+    enabled and gauges describe the live store without taking a write lock.
 
 ## 8. File formats at a glance
 

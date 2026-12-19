@@ -3,7 +3,7 @@
 - **生成日期**：2026-12-14（2026-12-15 纳入前端应用联动复核）
 - **依据**：2026-12-14 项目状态分析（只读审计 + 实测复现）；2026-12-15 前端应用（`frontend/`）审计
 - **范围**：`crates/nc-core`、`crates/nc-meta`、`crates/nc-server`、`frontend/`、`docs/`（含 `docs/frontend-api-inventory.md`）、`examples/`、`website/` 及工程化基建
-- **状态**：P0（NC-001–NC-005）已完成；P1 的 NC-006–NC-015 已完成；P2 的 NC-016–NC-020 已完成（2026-12-15/16/17/18/19）；剩余 NC-021、NC-022 待办；前端 app 已落地（2026-12-15，基于提交 `2827049` 复核）；完成时更新任务状态并附提交/PR 链接
+- **状态**：P0（NC-001–NC-005）已完成；P1 的 NC-006–NC-015 已完成；P2 的 NC-016–NC-021 已完成（2026-12-15/16/17/18/19）；剩余 NC-022 待办；前端 app 已落地（2026-12-15，基于提交 `2827049` 复核）；完成时更新任务状态并附提交/PR 链接
 - **规模估算**：S（≤0.5 天）、M（1–2 天）、L（3–5 天），单人估算，仅用于排序参考
 
 ## 0. 优先级与执行约定
@@ -18,28 +18,33 @@
 
 2026-12-15 起仓库包含独立前端应用 **NetChronicle Console**（[frontend/README.md](../frontend/README.md)，Topcoat v0.12.1 SSR，
 Rust 1.99 / edition 2024，独立 Cargo workspace，不在根 workspace 中）。浏览器只访问 console，
-console 服务端调用全部 17 个 `/v1` JSON 端点（后端无 CORS）；页面覆盖 `/`、`/graph`、`/traverse`、
+console 服务端调用全部 19 个 `/v1` JSON 端点（默认无鉴权/CORS；NC-021 起可用服务端 `NC_API_TOKEN` bearer 与可选 `NC_CORS_ORIGINS`）；页面覆盖 `/`、`/graph`、`/traverse`、
 `/path`、`/history`、`/metrics`、`/changes`、`/write`、`/jobs`、`/api`。客户端模型/错误处理在
 `frontend/src/client/{mod,models}.rs`，页面在 `frontend/src/app/_console/*.rs`，测试在
 `frontend/tests/` + `frontend/tests/fixtures/`、`frontend/scripts/smoke_check.py` 与
 `frontend/e2e/tests/`；测试基线见 [frontend/docs/testing.md](../frontend/docs/testing.md)，后端 API 审计快照见
 [frontend-api-inventory.md](frontend-api-inventory.md)。
 
-当前基线（2026-12-19，NC-008–NC-020 完成后）：
+当前基线（2026-12-19，NC-008–NC-021 完成后）：
 
-- 后端：默认 `cargo test --workspace` **203 passed / 0 ignored**；`--all-features` **276 passed / 0 ignored**。
-- 前端：80 个 Rust tests（29 unit + 17 routes + 34 pages）、`scripts/smoke.sh` **214** 项 HTTP 检查、
-  Playwright E2E 47 个用例（25.4 s，NC-019 重跑；`frontend/docs/testing.md`）。
+- 后端：默认 `cargo test --workspace` **248 passed / 0 ignored**；`--all-features` **321 passed / 0 ignored**（1.88.0 与 1.99.1 均通过）。
+- 前端：103 个 Rust tests（42 unit + 26 routes + 35 pages）、`scripts/smoke.sh` **253** 项 HTTP 检查（配置 `NC_API_TOKEN` 时 260）、
+  Playwright E2E 49 个用例（默认 48 通过 + 1 个 auth-only skip；带 token 的 47 个 auth specs 通过；`frontend/docs/testing.md`）。
 - 性能（NC-016 后，full 3-run 中位数）：`./scripts/bench.sh --profile smoke` 116/116；
   10,050 实体 / 100,000 关系 / 218,050 版本上 AS OF ~40 ms、DURING ~107 ms、DIFF ~45 ms、
   TRAVERSE 0.87/0.06 ms、PATH 4.84/0.14 ms、200 边 overlay 11.8 ms；console overlay 0.394 s。
   NC-015 对比基线见 `docs/performance-baseline.json`，NC-016 结果见 `docs/performance-nc016.json`
   与 `docs/performance.md`。
 - 工程化（NC-019）：`.github/workflows/ci.yml` 覆盖 push/PR：后端 Rust 1.88.0 MSRV 与 1.99.1 两条
-  工具链（fmt/clippy/rustdoc -D warnings/test 默认+all-features/--locked）、前端 fmt/clippy/test + 214
-  smoke、benchmark smoke、link checker；`.github/workflows/e2e.yml` 每周/手动跑 47 Playwright。
+  工具链（fmt/clippy/rustdoc -D warnings/test 默认+all-features/--locked）、前端 fmt/clippy/test + 253
+  smoke、benchmark smoke、link checker；`.github/workflows/e2e.yml` 每周/手动跑 49 Playwright（默认 48 通过+1 auth-only skip）。
   前端 clippy 27 lib + 4 test lint 已清零；rustdoc 4 warnings 清零；`LICENSE` 由误放的 MIT 文本统一为
   Apache-2.0 并补 NOTICE；`frontend/docs/fixture-refresh.md` 定义 fixture 刷新/门禁。
+- 安全与运维（NC-021）：可选 bearer token（`NC_API_TOKEN`，默认关；保护除 3 个健康探针外的 `/v1/*` 与 `/metrics`）、
+  可选 CORS（`NC_CORS_ORIGINS`）、每 IP 令牌桶（`NC_RATE_LIMIT_RPS/BURST`）、并发闸门（`NC_MAX_IN_FLIGHT`）、
+  请求超时（`NC_REQUEST_TIMEOUT_MS`）、`/v1/health/live` 与 `/v1/health/ready`（200/503 实时存储探测）、
+  结构化访问日志/`x-request-id`、Prometheus `/metrics`；console BFF 服务端 token、可配置超时、401/403/408/429/503
+  + Retry-After 错误面板、动态 `/api` 安全/limits、Origin/Sec-Fetch-Site CSRF 守卫；运维手册 `docs/operations.md`。
 - 前端现有说明：`/api` 页与 README 将单写者、metric 窗口、DURING/history、拓扑 tx 与指标时间边界、查询分页/排序/存在性、统一错误信封与校验、anchor 统计、typed OpenAPI schema/capabilities、change-feed cursor/gap 作为契约说明；
   “无认证/无 CORS、OpenAPI component schema 覆盖范围”等
   契约边界记录在 `frontend/README.md`、`/api` 页或 `docs/frontend-api-inventory.md`。这些必须随对应
@@ -97,7 +102,7 @@ console 服务端调用全部 17 个 `/v1` JSON 端点（后端无 CORS）；页
 | 18 | NC-018 | P2 | 统计、OpenAPI schema 与 API 文档细节修正 | NC-001, NC-009, NC-010, NC-012, NC-013, NC-014 | M | 已完成 | 已完成适配 |
 | 19 | NC-019 | P2 | 工程化基建：Git、LICENSE、CI、MSRV、rustdoc、`.gitignore` | — | S/M | 已完成 | 已完成适配（CI/工具链） |
 | 20 | NC-020 | P2 | 网站定位与示例修复（website、smoke.ps1） | NC-012, NC-014, NC-018 | S/M | 已完成 | 已完成适配（网站/文档/示例） |
-| 21 | NC-021 | P2 | 安全与运维补强：鉴权、CORS、超时/限流、健康检查、可观测性 | NC-008, NC-014, NC-019 | M | 待办 | 需改 |
+| 21 | NC-021 | P2 | 安全与运维补强：鉴权、CORS、超时/限流、健康检查、可观测性 | NC-008, NC-014, NC-019 | M | 已完成 | 已完成适配 |
 | 22 | NC-022 | P2 | 文档一致性收尾与发布说明 | NC-012, NC-014, NC-017, NC-018, NC-019, NC-020, NC-021 | S | 待办 | 需改（文档/截图/发布） |
 
 > 说明：状态分析中的 4 个 P0 问题落实为 NC-002–NC-005；NC-001 是验证这些修复所必需的测试基座，列为 P0 前置任务。
@@ -126,7 +131,7 @@ console 服务端调用全部 17 个 `/v1` JSON 端点（后端无 CORS）；页
 | NC-018 | 已完成适配 | `/`、`/api`、`client/models.rs`、`/jobs`、测试/截图 | anchors/full_snapshots/delta/absent、OpenAPI typed schema/capabilities、history 默认窗口、`{id}` 统一与 fixtures/smoke/e2e/截图已落地。 |
 | NC-019 | 已完成适配 | `frontend/`、CI、README/测试文档 | 双工具链（后端 1.88.0 / 1.99.1，前端1.99.1）、fmt/clippy/test/smoke/benchmark/link 门禁、e2e 每周/手动、fixture 流程与计数；27 lib+4 test lint 清零；rustdoc -D warnings。 |
 | NC-020 | 已完成适配 | `website/`、`examples/`、README | 静态站定位/console 入口/guide/smoke.sh；smoke.ps1 重写 58 断言（rps>=130 跨边）；examples/README；README/zh 网站+示例层；link check。 |
-| NC-021 | 需改 | `client/`、`/`、`/api`、`stack.sh`、文档/测试 | BFF token/401/403、可配置超时与 429/408、健康/就绪/`/metrics` 展示、部署安全文档与测试。 |
+| NC-021 | 已完成适配 | `client/`、`/`、`/api`、`stack.sh`、文档/测试 | 服务端 bearer token（`NC_API_TOKEN`，浏览器不可见）、可配置连接/请求/job 等待超时、401/403/408/429/503 + Retry-After + x-request-id、健康/就绪/存储摘要与 19 行 `/api`、动态安全/limits 文案、CSRF Origin/Sec-Fetch-Site 守卫、auth-enabled smoke/e2e；`docs/operations.md`。 |
 | NC-022 | 需改（文档/截图/发布） | README/zh、`frontend/README.md`、`frontend/docs/`、截图 | 全量收口、移除已修复缺陷 caveat、刷新计数/截图/链接、发布门禁包含前端。 |
 
 ## 2. 依赖关系图与并行建议
@@ -228,11 +233,11 @@ flowchart TD
 
 **前端联动批次（与后端任务同批交付，不单独排到末尾）**：
 
-- **已完成适配/回归，复核即可**：NC-004、NC-006、NC-007、NC-008、NC-009、NC-010、NC-011、NC-012、NC-013、NC-014、NC-015、NC-016、NC-017、NC-018、NC-019、NC-020。
+- **已完成适配/回归，复核即可**：NC-004、NC-006、NC-007、NC-008、NC-009、NC-010、NC-011、NC-012、NC-013、NC-014、NC-015、NC-016、NC-017、NC-018、NC-019、NC-020、NC-021。
 - **仅回归（待后续任务复核时执行）**：NC-002、NC-003、NC-005；NC-001 的前端测试基座已由 NC-019 接入 CI。
-- **需改前端**：NC-021（BFF 鉴权/超时/健康）。
+- **需改前端**：无（NC-021 已完成）。
 - **轻量联动**：NC-022（文档/截图/发布收口）。
-- **同步节奏**：NC-009/010/011/012/013/014/015/016/017/018/019/020 已完成（NC-016 为回归）；NC-021 完成后统一更新 `/api` 页与 README，再由 NC-022 生成截图与发布说明。
+- **同步节奏**：NC-009–NC-021 已完成（NC-016 为回归）；NC-022 做最后的文档一致性、截图审核与发布说明收口。
 
 ## 3. P0 — 发布阻断（NC-001–NC-005）
 
@@ -957,10 +962,10 @@ flowchart TD
 
 ### NC-021 — 安全与运维补强：鉴权、CORS、超时/限流、健康检查、可观测性 `P2`
 
-- **规模**：M ｜ **状态**：待办
+- **规模**：M ｜ **状态**：已完成（2026-12-19）
 - **依赖**：NC-008, NC-014, NC-019
 - **主要文件**：`crates/nc-server/src/config.rs`、`crates/nc-server/src/api/mod.rs`、`crates/nc-server/src/api/admin.rs`、`crates/nc-server/src/main.rs`、文档、`frontend/src/client/{mod,models}.rs`、`frontend/src/app/_console.rs`、`frontend/src/app/_console/{api,jobs}.rs`、`frontend/scripts/stack.sh`、`frontend/tests/`、`frontend/README.md`
-- **前端联动（2026-12-15 复核）**：**需改**。前端是后端唯一的浏览器入口（服务端 BFF）：① 后端启用可选 bearer token 时，console 需通过服务端环境变量（如 `NC_API_TOKEN`，不得下发到浏览器）附带 `Authorization`，并正确渲染 401/403；更新 `stack.sh` 与 README 部署/配置说明；若 console 暴露到非回环，需明确由反向代理/会话保护或增加可选 console 登录，并为 console 写操作表单加 CSRF/Origin/SameSite 防护。② CORS 若改为可配置，console BFF 模式不受影响；若支持浏览器直连，仅更新 `/api` 说明/部署文档，不把 token 放进浏览器。③ 超时/限流/请求上限：`ApiClient` 的连接(3s)/请求(15s)超时与 job 5s 等待应可配置，并处理 408/429/413/503（含 `Retry-After` 提示）与更长查询；表单 limit/body 校验对齐后端上限。④ 若新增 liveness/readiness、健康字段或 `/metrics`，更新 `Health` 模型、概览健康卡、`/api` 端点表与 mock fixtures；否则保持兼容并更新认证/CORS caveat。⑤ `/api` 页当前写死“所有端点未鉴权、无 CORS”，需按配置/模式更新；测试覆盖 401/403/429/超时/503 与 auth-enabled smoke/e2e。
+- **前端联动（已完成适配，2026-12-19；原结论：需改）**。console 服务端 `NC_API_TOKEN` bearer 注入（浏览器/HTML/日志/URL 不出现 token）、`NC_API_CONNECT_TIMEOUT_MS`/`NC_API_TIMEOUT_MS`/`NC_JOB_WAIT_MS`、401/403/408/429/503 错误面板 + `Retry-After`/`x-request-id`、504 超时映射；Health 模型/概览增加 live/ready/storage/shutting_down 与存储摘要；`/api` 19 行 endpoint、按 live health 动态渲染认证/CORS/limits 与 `/metrics`/新错误码（默认和 auth/CORS 模式均测、无 token 泄漏）；CSRF Origin/Sec-Fetch-Site 守卫 + SameSite 主题 cookie + 非回环 HOST 告警；`stack.sh`/seed/smoke/e2e 支持 `NC_API_TOKEN`（不写 token 到 env.sh）。测试：frontend 103（42+26+35）、smoke 253 默认 / 260 auth、e2e 默认 48 通过+1 auth-only skip / auth 47、14 张截图按默认模式重生成审阅；`docs/operations.md` + README/zh + docs 同步。
 
 **问题**：当前无鉴权、CORS、限流、请求超时；`/v1/health` 仅执行 SQLite `SELECT 1`，不检查 WAL/snapshot/segment 完整性；无结构化访问日志/运行指标/Prometheus 指标。默认回环与“无鉴权”虽在文档中声明，但暴露到网络前缺少基本防护。前端 console 及 `scripts/stack.sh` 当前假设后端完全无鉴权，`/api` 页与 README 也把“无鉴权/无 CORS”作为固定事实；后端一旦启用 token/限流/新健康端点，BFF 客户端、错误处理与文档必须同步。
 
@@ -979,6 +984,17 @@ flowchart TD
 - 安全与资源限制可通过配置启用，默认值与文档一致；未启用时行为兼容。
 - 健康检查能发现存储异常；运维文档覆盖备份/恢复与常见故障；新增测试通过。
 - 前端 BFF 在启用鉴权/限流/新健康端点的模式下能正确认证/展示错误与 health/readiness，默认未启用时行为兼容；`stack.sh`、README、`/api` 与 mock/auth 测试同步通过。
+
+**实施记录（2026-12-19）**：
+
+- **配置/边界**：`ServerConfig` 新增 `api_token`（`NC_API_TOKEN`，仅 env；默认无；≤4096 字节、无空白/控制符；错误用 `<redacted>`、`info` 只输出 `auth_enabled`）、`cors_origins`（`NC_CORS_ORIGINS`，默认空；`*` 或规范化绝对 origin；重复/无效拒绝）、`request_timeout_ms`（`NC_REQUEST_TIMEOUT_MS`，默认 30000，0 关）、`rate_limit_rps`/`rate_limit_burst`（`NC_RATE_LIMIT_RPS/BURST`，默认 0 关；burst 0→rps）、`max_in_flight`（`NC_MAX_IN_FLIGHT`，默认 0 关）。`info` config JSON 16→22 键（无 token）并有 CLI 泄漏测试。默认关闭的鉴权/CORS/限流/并发保持行为兼容；30s 超时对正常请求透明。
+- **中间件**（`crates/nc-server/src/guard.rs`/`observe.rs`）：request id → CORS → 每对端 IP token bucket → 并发 semaphore → bearer auth → timeout → handler；健康探针 public 且免限流/并发（仍走请求超时）。401 `unauthorized`/`invalid_token` + `WWW-Authenticate`；403 `cors_origin_denied`；408 `request_timeout`；429 `rate_limited` + Retry-After/X-RateLimit-*；503 `overloaded` + Retry-After:1。所有响应带 `x-request-id`（32 hex）与 `x-content-type-options: nosniff`；结构化 `http request` 日志（route 用 MatchedPath 模板）不记录 header/token。`serve` 用 `into_make_service_with_connect_info`。`/metrics` 也在 auth 范围内（能力 note 已明确）。
+- **健康**：`/v1/health/live`（200 轻量）；`/v1/health/ready`（完整 health payload，200 ready / 503 not_ready，唯一非 ErrorEnvelope 的非 2xx）；`/v1/health` 保留旧字段并加 `live/ready/storage_ok/shutting_down/storage/security/limits/checks`，始终 200。`Database::storage_check()` 读快照（magic/len/CRC+decode）、WAL（torn tail/坏帧）、各 segment 文件存在；`MetaStore::integrity_ok()` 用 `PRAGMA quick_check(1)`+`SELECT 1`。测试覆盖 corrupt snapshot/WAL/missing segment → ready=false、shutdown、既有 metric reconciliation degraded 兼容。
+- **可观测性**：`/metrics` Prometheus text（非 JSON，不在 19 JSON 操作/OpenAPI 内），指标族：build_info/uptime/in_flight、`http_requests_total{method,route,status}`、`http_request_duration_seconds` summary、`query_duration_seconds`（8 条读/查询路由）、`job_runs_total{job,status}` + `job_duration_seconds`（worker 与同步路径）、graph/metric storage gauges、`metrics_recovery_healthy`；HELP/TYPE/转义/排序解析测试；请求响应后记录（当前 scrape 不计入自身）。runtime 计数/限流为进程内（重启清零）。
+- **OpenAPI/能力**：19 JSON 操作（+live/ready）、新增 Health 子 schemas；capabilities read_endpoints 12→14、新增 health/auth/CORS/metrics notes；全仓 17→19 文案/fixture/e2e/smoke 同步。
+- **前端 BFF**：`ApiClient` 服务端 Bearer（Debug 脱敏）、三个超时 env（100..=600000，非法警告回退）、`retry_after`/`request_id` 解析（秒+HTTP-date）、超时 504/连接失败 502/后端状态镜像；错误面板 401/403/408/429/503 + Retry-After/request-id；`load_health` 区分 auth/rate/unavailable；概览 live/ready/storage/shutting_down/WAL/缺失段；`/api` 19 行 + 动态 auth/CORS/limits + `/metrics`/新错误码/重试说明；CSRF 守卫（Origin authority 对 Host 或 `NC_CONSOLE_ALLOWED_ORIGINS`；`Sec-Fetch-Site: cross-site` 403；无 Origin 的 CLI/测试不受影响）+ HttpOnly/SameSite=Lax + 非回环 HOST 告警。`stack.sh`/`seed-canonical.py`/`smoke_check.py`/Playwright config 支持 `NC_API_TOKEN`（token 不写 env.sh；Playwright extraHTTPHeaders）；fixtures（health/capabilities/stats）按 seeded NC-021 backend 刷新。
+- **测试/结果**：后端 **+45**（config 4、guard 9、observe 6、main 3、CLI 1、HTTP 15、nc-core db 6、nc-meta 1）→ 默认 **248** / all-features **321**（1.88.0 与 1.99.1 均通过）；fmt/clippy all-targets all-features `-D warnings`/rustdoc `-D warnings` 通过。前端 80→**103**（42 unit/26 routes/35 pages）；smoke 214→**253**（auth **260**）；e2e 默认 **48 通过 + 1 auth-only skip（49 tests，25.7 s）**、auth 01–04 **47/47（16.3 s）**；14 张截图按默认模式重生成并审阅（api/home 等 NC-021 区域；未在 auth 模式重跑 00-screenshots）。`scripts/check-links.py` 通过；运维手册 `docs/operations.md`（安全配置、探针、Prometheus、备份/恢复、磁盘满/损坏、升级、console 部署）新增；docs/api/testing/architecture/README/zh/frontend docs 同步。
+- **已知边界**：单静态 token（无 RBAC/轮换/多租户）；限流按 socket peer IP、不读 X-Forwarded-For；408 不取消已进入 `spawn_blocking` 的写；readiness 每次读快照/WAL（按 10s 级探针）；CORS 无 credentials；console 无内置登录，非回环需反向代理认证/TLS；CORS-enabled real-stack smoke 未单独跑（backend 测试 + frontend mock 覆盖）；一次 1.88 all-features 全量遇到既有 `server_no_workers_manual_run_reports_terminal_result` free-port 竞态 flake，重跑与 5 次 target 通过；GitHub runner 未实跑。
 
 ---
 
@@ -1025,7 +1041,7 @@ flowchart TD
 
 - **Gate P0**：NC-001–NC-005 完成，P0 回归用例全绿，单机崩溃/并发/重启恢复测试通过，文档明确 ACK 与恢复语义 → 可考虑内部试点。
 - **Gate P1**：NC-006–NC-015 完成，指标持久性/对账、单写者/worker、查询正确性、API 契约与性能基线就绪（NC-015：smoke 116/116、full 10k 实体/100k 关系基线与 NC-016 阈值、console 规模页验收）；NC-008–NC-014 的前端契约/页面切片同步，NC-009/010/011 的旧 workaround、NC-012 的 tx 缺口、NC-013/014 的旧截断/双错误格式缺口已全部清除（topology tx / metric valid-time、query pagination/order/existence、unified JSON errors 边界已明确），`frontend/scripts/test.sh` + `smoke.sh` 通过 → 可进入小规模试点。
-- **Gate P2**：NC-016–NC-022 完成，性能优化、工程化（含前端 CI/双工具链）、安全运维、文档与示例收口；NC-016 已完成（索引/decoded cache/按页 overlay，full 3-run 对照与 console 复验见 `docs/performance.md`、`docs/performance-nc016.json`），NC-017/018 已完成（CLI/config、anchors/OpenAPI/capabilities + 前端切片），**NC-019 已完成**（ci.yml 两条后端工具链 + 前端 fmt/clippy/test/smoke + benchmark-smoke + links；e2e 每周/手动；LICENSE 统一 Apache-2.0；rustdoc/clippy 零警告；MSRV 1.88 实证），**NC-020 已完成**（website 静态定位+console 入口/guide，examples smoke.ps1/smoke.sh 58 断言且 rps>=130 跨边，README/zh 与链接同步）；剩余 **NC-021、NC-022**；截图/测试计数/发布说明包含前端，发布 gate 记录 `frontend/scripts/test.sh`+`smoke.sh`（+ 定时/手动 e2e）→ 可评估 v0.2 发布。
+- **Gate P2**：NC-016–NC-022 完成，性能优化、工程化（含前端 CI/双工具链）、安全运维、文档与示例收口；NC-016 已完成（索引/decoded cache/按页 overlay，full 3-run 对照与 console 复验见 `docs/performance.md`、`docs/performance-nc016.json`），NC-017/018 已完成（CLI/config、anchors/OpenAPI/capabilities + 前端切片），**NC-019 已完成**（ci.yml 两条后端工具链 + 前端 fmt/clippy/test/smoke + benchmark-smoke + links；e2e 每周/手动；LICENSE 统一 Apache-2.0；rustdoc/clippy 零警告；MSRV 1.88 实证），**NC-020 已完成**（website 静态定位+console 入口/guide，examples smoke.ps1/smoke.sh 58 断言且 rps>=130 跨边，README/zh 与链接同步），**NC-021 已完成**（可选 bearer/CORS/限流/超时、live/ready 存储探测、访问日志/`x-request-id`/Prometheus、console token/错误/健康/CSRF 联动与 `docs/operations.md`；248/321 后端、103 前端、253/260 smoke、48+1skip/47 e2e）；剩余 **NC-022**（文档一致性/截图/发布说明）；截图/测试计数/发布说明包含前端，发布 gate 记录 `frontend/scripts/test.sh`+`smoke.sh`（+ 定时/手动 e2e）→ 可评估 v0.2 发布。
 
 ## 7. 验证命令（建议纳入本地与 CI）
 
@@ -1043,9 +1059,11 @@ cargo run -- demo --data-dir "$(mktemp -d)/nc-demo"
 # 前端（独立 Cargo workspace：Rust 1.99.1 / Node24 / Python3）
 (cd frontend && cargo fmt --all -- --check)
 (cd frontend && cargo clippy --all-targets --locked -- -D warnings)
-(cd frontend && cargo test --locked)   # 80 Rust tests（mock backend）
-(cd frontend && ./scripts/smoke.sh)    # 真实栈 HTTP smoke（214 checks）
-(cd frontend && ./scripts/e2e.sh)      # Playwright 47 tests（每周/手动 CI，非逐 PR）
+(cd frontend && cargo test --locked)   # 103 Rust tests（42 unit + 26 routes + 35 pages）
+(cd frontend && ./scripts/smoke.sh)    # 真实栈 HTTP smoke（253 checks）
+(cd frontend && NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/smoke.sh)  # auth 模式 260 checks
+(cd frontend && ./scripts/e2e.sh)      # 49 Playwright tests（默认 48 通过 + 1 auth-only skip）
+(cd frontend && NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/e2e.sh 01-shell.spec.mjs 02-graph.spec.mjs 03-query.spec.mjs 04-ops.spec.mjs) # auth 47/47
 python3 scripts/check-links.py         # docs/website/examples 相对链接
 ./scripts/bench.sh --profile smoke     # 116/116，CI benchmark-smoke
 ```

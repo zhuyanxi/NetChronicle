@@ -43,6 +43,7 @@ pub mod query;
 
 pub use db::{
     Catalog, CheckpointReport, Database, DbConfig, DbStats, MetricRecovery, SegmentRow, SeriesRow,
+    StorageCheck,
 };
 pub use dir_lock::DataDirLock;
 pub use error::{NcError, NcResult};

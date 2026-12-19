@@ -6,5 +6,7 @@
 pub mod api;
 pub mod config;
 pub mod demo;
+pub mod guard;
+pub mod observe;
 pub mod state;
 pub mod workers;

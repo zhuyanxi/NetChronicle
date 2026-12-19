@@ -1,12 +1,22 @@
 # HTTP API reference
 
-Base URL: `http://127.0.0.1:8080`. All bodies are JSON, all responses are JSON.
+Base URL: `http://127.0.0.1:8080`. All JSON bodies and responses are JSON; the optional
+`GET /metrics` surface is Prometheus text and is documented in
+[docs/operations.md](operations.md).
 
 Interactive API documentation is available at `http://127.0.0.1:8080/swagger` after the server
 starts. Swagger UI's **Try it out** actions call this same server; the OpenAPI document is served
-at `/api-doc/openapi.json`. It is an OpenAPI 3.1.0 document describing all 17 JSON operations
+at `/api-doc/openapi.json`. It is an OpenAPI 3.1.0 document describing all **19** JSON operations
 reported by `GET /v1/capabilities`, with typed component schemas for the core requests, responses
 and the shared `ErrorEnvelope` (required fields, enums, pagination metadata and error statuses).
+
+**Authentication, CORS, rate limits and timeouts are opt-in or backward-compatible defaults**:
+with no `NC_API_TOKEN`/`NC_CORS_ORIGINS`, the API behaves as before. When `NC_API_TOKEN` is set,
+all `/v1/*` endpoints **except** `GET /v1/health`, `GET /v1/health/live` and
+`GET /v1/health/ready` require `Authorization: Bearer <token>`; `GET /metrics` requires the same
+token. Every response (including errors) carries `x-request-id`, echoed in structured access logs.
+The [security, limits and operations guide](operations.md) documents the deployment posture,
+probes, Prometheus metrics and backup/restore runbook.
 
 ## Conventions
 
@@ -51,6 +61,22 @@ Intervals are **half-open**, `[valid_from, valid_to)`, and `null` means "still o
 * **Edges** are addressed by `(src, dst, type)` on write; the engine derives a stable id.
 * **Series** are addressed by `(relation id, metric name)`.
 
+### Authentication, CORS and request limits
+
+| setting | default | behaviour |
+|---|---|---|
+| `NC_API_TOKEN` | unset | Bearer auth for all `/v1/*` except the three health probes, plus `/metrics`. Missing token → 401 `unauthorized`; wrong/malformed → 401 `invalid_token`; both carry `WWW-Authenticate: Bearer realm="netchronicle"` (the invalid case adds `error="invalid_token"`). The token is env-only, compared in constant time, never echoed/logged. `/swagger*` and `/api-doc/openapi.json` stay public. |
+| `NC_CORS_ORIGINS` | unset | `*` or comma-separated allowed origins. Allowed origins get `Access-Control-Allow-Origin` + `Vary: Origin`; `OPTIONS` preflight for an allowed origin returns 204 with `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: authorization, content-type, accept` and `Access-Control-Max-Age: 600` (before auth/limits). A request whose `Origin` is not listed is **403** `cors_origin_denied`. With no setting there are no CORS headers and `OPTIONS` is not special-cased: a known route returns the usual 405 once auth (if enabled) passes; an unauthenticated request is 401. No `Allow-Credentials` is emitted. |
+| `NC_REQUEST_TIMEOUT_MS` | `30000` | Deadline for a request; expiry → **408** `request_timeout`. A write already running in `spawn_blocking` may still commit after the 408 — retry reads, never blindly retry graph writes. `0` disables. |
+| `NC_RATE_LIMIT_RPS` / `NC_RATE_LIMIT_BURST` | `0` / `0` | Per-peer-IP token bucket (health probes exempt). Exhaustion → **429** `rate_limited` with `Retry-After: <seconds>` and `X-RateLimit-Limit` / `X-RateLimit-Remaining`. Burst `0` means `max(rps, 1)`; effective values appear in `/v1/health.limits`. |
+| `NC_MAX_IN_FLIGHT` | `0` | Max concurrent non-health requests; excess → **503** `overloaded` + `Retry-After: 1` (not queued). Health probes are exempt. `0` disables. |
+
+`x-request-id` (32 lowercase hex) is added to every response, including errors. Refusals use the
+same JSON error envelope as all other failures. Health probes are always public and exempt from
+rate limiting and the concurrency gate; they remain subject to `NC_REQUEST_TIMEOUT_MS` and are
+still counted in `/metrics`. The console is a server-side BFF
+that reads `NC_API_TOKEN` in its own process environment; the browser never receives the token.
+
 ### Errors
 
 Every failure has the same envelope and a JSON content type — including malformed JSON, missing or
@@ -67,14 +93,23 @@ rejections are wrapped by the API, not returned as plain text):
 | `invalid_body` | 422 | syntactically valid JSON whose shape or field types do not match (missing required field, wrong type/range) |
 | `not_found` | 404 | the referenced entity/relation/series/job does not exist, or a query selector is not present at the requested `at`/`tx` |
 | `route_not_found` | 404 | no such endpoint (see `GET /v1/capabilities`) |
-| `method_not_allowed` | 405 | known route called with an unsupported method; the `Allow` header lists allowed methods (OPTIONS is also a JSON 405) |
+| `method_not_allowed` | 405 | known route called with an unsupported method; the `Allow` header lists allowed methods (OPTIONS is a JSON 405 unless CORS preflight is configured) |
+| `unauthorized` | 401 | `NC_API_TOKEN` is configured but the request has no bearer token |
+| `invalid_token` | 401 | malformed/duplicate `Authorization` or wrong bearer token; `WWW-Authenticate` carries `error="invalid_token"` |
+| `cors_origin_denied` | 403 | `Origin` is present but not in `NC_CORS_ORIGINS` |
+| `request_timeout` | 408 | request exceeded `NC_REQUEST_TIMEOUT_MS` |
 | `payload_too_large` | 413 | request body exceeds the configured `max_body_bytes` limit |
 | `unsupported_media_type` | 415 | JSON write endpoint called without `Content-Type: application/json` |
+| `rate_limited` | 429 | per-peer rate bucket exhausted; inspect `Retry-After` / `X-RateLimit-*` |
 | `internal` | 500 | engine bug; the message carries the detail |
 | `unavailable` | 503 | storage refused: corrupt segment, snapshot failure, IO |
+| `overloaded` | 503 | `NC_MAX_IN_FLIGHT` concurrency gate is saturated; retry after `Retry-After: 1` |
 
 A storage failure never degrades into an empty 200. During an incident an empty topology answer
-is more dangerous than an error.
+is more dangerous than an error. The only non-2xx response that is **not** an `ErrorEnvelope` is
+`GET /v1/health/ready` → 503: it returns the full health payload with `status:"not_ready"` so
+probes can read the failed checks. All middleware refusals (auth, CORS, rate, overload, timeout)
+use the envelope above and carry `x-request-id`.
 
 **Validation rules**
 
@@ -99,13 +134,14 @@ is more dangerous than an error.
 
 ### OpenAPI document
 
-`GET /api-doc/openapi.json` returns an OpenAPI 3.1.0 document for all 17 JSON operations
+`GET /api-doc/openapi.json` returns an OpenAPI 3.1.0 document for all 19 JSON operations
 (`GET /v1/capabilities` is the machine-readable inventory of the same set). Request bodies are
 `$ref`s to typed schemas — `EntitiesRequest`, `RelationsRequest`, `MetricsRequest`,
 `TraverseRequest` and `PathRequest` — and every `200` response references a concrete response
 schema such as `AsOfResponse`, `DuringResponse`, `DiffResponse`, `TraverseResponse`,
 `PathResponse`, `HistoryResponse`, `RelationMetricsResponse`, `ChangesResponse`, `StatsResponse`,
-`CapabilitiesResponse`, `HealthResponse`, `JobsResponse`, `JobDetailResponse`, `JobRunResponse`,
+`CapabilitiesResponse`, `HealthResponse`, `LivenessResponse`, `StorageHealth`, `SecurityHealth`,
+`LimitsHealth`, `HealthChecks`, `JobsResponse`, `JobDetailResponse`, `JobRunResponse`,
 `EntitiesResponse`, `RelationsResponse` or `MetricsResponse`.
 
 The schemas carry real field names, required arrays (for example
@@ -121,12 +157,15 @@ documented long spellings (`outgoing`, `incoming`, `either`, `mean`, `gt`/`gte`/
 `"now"`).
 
 Every non-2xx response on every operation references the single `ErrorEnvelope` schema —
-`{"error": {"code": "...", "message": "..."}}` with `error`, `code` and `message` required — and
-documents the statuses it can return: 400 invalid input, 404 where a resource can be missing, 405
-method not allowed, 413/415/422 on JSON write bodies, 500 internal and 503 storage unavailable.
-`/v1/relations/{id}/metrics` uses the same `{id}` path parameter name as this reference; `id` is
-the dense relation id. Swagger UI at `/swagger/` is served from this same document with **Try it
-out** enabled.
+`{"error": {"code": "...", "message": "..."}}` with `error`, `code` and `message` required — with
+one deliberate exception: `GET /v1/health/ready`'s 503 references `HealthResponse` and returns the
+full health payload with `status:"not_ready"`. Paths document the statuses they can return: 400
+invalid input, 401/403 auth/CORS refusals, 404 where a resource can be missing, 405 method not
+allowed, 408 request timeout, 413/415/422 on JSON write bodies, 429 rate limited, 500 internal and
+503 storage unavailable / overloaded / not ready. New paths `/v1/health/live` and
+`/v1/health/ready` are included in the 19 operations. `/v1/relations/{id}/metrics` uses the same
+`{id}` path parameter name as this reference; `id` is the dense relation id. Swagger UI at
+`/swagger/` is served from this same document with **Try it out** enabled.
 
 ---
 
@@ -761,6 +800,11 @@ new clients should send `cursor`.
 
 ### `GET /v1/health`
 
+Always **HTTP 200** while the process can answer. It is a compatibility/status view: `status` is
+`ok` when metadata, storage, startup metric reconciliation and shutdown checks all pass, otherwise
+`degraded`. Use `/v1/health/ready` for a 503-capable readiness gate and `/v1/health/live` for
+liveness.
+
 ```json
 {
   "status": "ok",
@@ -768,6 +812,10 @@ new clients should send `cursor`.
   "worker_id": "host-1234",
   "started_at": 1700000000000000,
   "commit_seq": 42,
+  "live": true,
+  "ready": true,
+  "storage_ok": true,
+  "shutting_down": false,
   "metadata_ok": true,
   "metrics_ok": true,
   "metrics_reconciliation": {
@@ -785,21 +833,92 @@ new clients should send `cursor`.
     "stale_temps_removed": 0,
     "issues": []
   },
+  "storage": {
+    "ok": true,
+    "snapshot_present": true,
+    "snapshot_commit_seq": 42,
+    "wal_bytes": 8,
+    "wal_valid_bytes": 8,
+    "wal_records": 0,
+    "wal_truncated_tail": false,
+    "segments": 1,
+    "missing_segments": [],
+    "issues": []
+  },
+  "security": {
+    "bearer_token_required": false,
+    "cors_enabled": false,
+    "cors_origins": []
+  },
+  "limits": {
+    "max_body_bytes": 33554432,
+    "request_timeout_ms": 30000,
+    "rate_limit_rps": 0,
+    "rate_limit_burst": 0,
+    "max_in_flight": 0
+  },
+  "checks": {
+    "liveness": true,
+    "metadata": true,
+    "storage": true,
+    "metrics": true,
+    "shutting_down": false
+  },
   "warnings": [],
   "workers_enabled": true
 }
 ```
 
-`metadata_ok` is the SQLite integrity probe. `metrics_ok` is the startup metric
-reconciliation verdict: it is `false` when any corrupt/unmappable file was quarantined, a
-dangling catalog row was removed, or metadata recovery failed. `metrics_reconciliation`
-reports all counts for that startup pass, and `warnings` mirrors `issues` so simple probes can
-watch one array. `status` is `ok` only when both `metadata_ok` and `metrics_ok` are true;
-otherwise it is `degraded`. Imported/repaired segments are counted but do not by themselves
-make the response unhealthy (they were recovered cleanly).
+- `metadata_ok` — SQLite `PRAGMA quick_check(1)` + `SELECT 1` probe.
+- `storage_ok` — a fresh graph-storage probe: the snapshot (if present) must load with a valid
+  header/length/CRC, the WAL must scan without corruption or a torn tail, and every catalogued
+  metric segment file must exist. Details (snapshot commit, WAL bytes/records/truncated tail,
+  segment count, `missing_segments` ids) are in `storage`; failures also appear in `storage.issues`
+  and `warnings`.
+- `metrics_ok` — startup metric-reconciliation verdict: `false` when a corrupt/unmappable file was
+  quarantined, a dangling catalog row was removed, or metadata recovery failed.
+  `metrics_reconciliation` reports all counts for that startup pass.
+- `ready` — `metadata_ok && storage_ok && metrics_ok && !shutting_down`; `checks` mirrors the five
+  sub-verdicts. `warnings` combines startup-recovery and storage issues (plus a shutdown note).
+- `security` — whether bearer auth and CORS are configured and the allowed CORS origins. The token
+  itself is never returned. `limits` — effective settings; `rate_limit_burst` is the effective
+  burst (`0` when rate limiting is off).
+- `status` is `ok` only when ready; otherwise `degraded` (the response is still 200).
 
-`metrics_reconciliation` is a snapshot of startup reconciliation, not a continuous validator:
-later file damage requires a restart to be detected and reconciled.
+Imported/repaired segments are counted but do not by themselves make the response unhealthy (they
+were recovered cleanly). Startup `metrics_reconciliation` is a snapshot of that pass; `storage`,
+`metadata_ok` and the metric segment presence check are re-evaluated on every `/health` and
+`/ready` call, so later file damage (or a missing segment) is detected without a restart.
+
+### `GET /v1/health/live`
+
+Liveness probe: always **200** while the process can answer, even during shutdown or with damaged
+storage. It never touches the storage engine. Auth/CORS/rate/concurrency exemptions apply.
+
+```json
+{
+  "status": "ok",
+  "live": true,
+  "shutting_down": false,
+  "version": "0.1.0",
+  "worker_id": "host-1234",
+  "started_at": 1700000000000000,
+  "uptime_seconds": 3725
+}
+```
+
+### `GET /v1/health/ready`
+
+Readiness probe. Returns the **same full payload as `/v1/health`** (all fields above) with
+`status: "ready"` and **HTTP 200** when ready, or `status: "not_ready"` and **HTTP 503** when
+metadata, storage, metric reconciliation or shutdown checks fail. The 503 body is a health payload,
+not an `ErrorEnvelope`; read `checks`, `storage.issues`, `warnings` and `shutting_down` for the
+reason. Auth-exempt and rate/concurrency-exempt like the other health endpoints (the request
+timeout still applies). Readiness re-reads the
+snapshot/WAL and checks segment files on each call, so probe it at normal intervals (for example
+every 10 s) rather than in a tight loop; a write in progress may briefly block the probe on the
+graph lock. See [docs/operations.md](operations.md#health-and-readiness) for Kubernetes examples and
+failure semantics.
 
 ### `GET /v1/stats`
 
@@ -864,8 +983,8 @@ resources, time unit and interval semantics. Also the socket smoke test
     "POST /v1/query/traverse", "POST /v1/query/path",
     "GET /v1/entities/{kind}/{key}/history",
     "GET /v1/relations/{id}/metrics", "GET /v1/changes",
-    "GET /v1/stats", "GET /v1/health",
-    "GET /v1/jobs", "GET /v1/jobs/{name}"
+    "GET /v1/stats", "GET /v1/health", "GET /v1/health/live",
+    "GET /v1/health/ready", "GET /v1/jobs", "GET /v1/jobs/{name}"
   ],
   "job_endpoints": [
     "GET /v1/jobs", "GET /v1/jobs/{name}", "POST /v1/jobs/{name}/run"
@@ -877,17 +996,23 @@ resources, time unit and interval semantics. Also the socket smoke test
     "edges are addressed by (src, dst, type) and never by a client id",
     "deleting a vertex closes its incident edges in the same commit",
     "metric samples for unknown relations are counted, not silently dropped",
-    "write_endpoints, read_endpoints and job_endpoints enumerate all JSON API operations; docs_endpoints lists the OpenAPI and Swagger resources"
+    "write_endpoints, read_endpoints and job_endpoints enumerate all JSON API operations; docs_endpoints lists the OpenAPI and Swagger resources",
+    "GET /v1/health is always 200 with status ok or degraded; GET /v1/health/live is the liveness probe; GET /v1/health/ready returns 200 with status ready or 503 with status not_ready plus the same full health payload",
+    "GET /metrics is a Prometheus text exposition outside /v1 and is not a JSON API operation; it is protected by the bearer token when NC_API_TOKEN is set",
+    "when NC_API_TOKEN is set, every /v1/ route except the three health probes requires Authorization: Bearer; GET /metrics requires it too; Swagger UI and /api-doc/openapi.json stay public",
+    "CORS headers are emitted only when NC_CORS_ORIGINS is configured; allowed preflight OPTIONS requests answer 204 before auth, rate limiting, concurrency and timeout"
   ]
 }
 ```
 
 `write_endpoints`, `read_endpoints` and `job_endpoints` enumerate every JSON API operation except
-`GET /v1/capabilities` itself, which is the 17th JSON operation and is listed in
+`GET /v1/capabilities` itself, which is the 19th JSON operation and is listed in
 `docs_endpoints` alongside the OpenAPI document and Swagger UI. Together the four lists cover all
-17 operations. `GET /v1/jobs` and `GET /v1/jobs/{name}` appear in both `read_endpoints` and
-`job_endpoints`; `POST /v1/jobs/{name}/run` is only in `job_endpoints`. Old fields and their
-values are unchanged: the job and docs lists are additive.
+19 operations (the read list gained `GET /v1/health/live` and `GET /v1/health/ready`). `GET /v1/jobs`
+and `GET /v1/jobs/{name}` appear in both `read_endpoints` and `job_endpoints`;
+`POST /v1/jobs/{name}/run` is only in `job_endpoints`. `GET /metrics` is Prometheus text, not one
+of the 19 JSON operations, and is not listed in OpenAPI. Old fields and their values are unchanged:
+the job, docs, health and notes additions are additive.
 
 ### `GET /v1/jobs` · `GET /v1/jobs/{name}` · `POST /v1/jobs/{name}/run`
 

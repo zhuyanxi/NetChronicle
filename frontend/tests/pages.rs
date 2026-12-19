@@ -4,7 +4,7 @@
 
 mod support;
 
-use support::{MockResponse, TestApp, canonical_handler};
+use support::{MockRequest, MockResponse, TestApp, canonical_handler, fixture};
 use topcoat::router::StatusCode;
 
 const K0: &str = "2024-01-15T10:30:00Z";
@@ -1211,7 +1211,7 @@ async fn jobs_warns_when_workers_are_disabled() {
     let app = TestApp::with_handler(|request| {
         if request.path == "/v1/health" {
             return MockResponse::ok(
-                r#"{"status":"ok","version":"0.1.0","worker_id":"host-1","started_at":1705314600000000,"commit_seq":8,"metadata_ok":true,"metrics_ok":true,"warnings":[],"workers_enabled":false}"#,
+                r#"{"status":"ok","version":"0.1.0","worker_id":"host-1","started_at":1705314600000000,"commit_seq":8,"metadata_ok":true,"metrics_ok":true,"warnings":[],"workers_enabled":false,"live":true,"ready":true,"storage_ok":true,"shutting_down":false,"storage":{"ok":true,"snapshot_present":true,"snapshot_commit_seq":8,"wal_bytes":1890,"wal_valid_bytes":1890,"wal_records":12,"wal_truncated_tail":false,"segments":1,"missing_segments":[],"issues":[]},"security":{"bearer_token_required":false,"cors_enabled":false,"cors_origins":[]},"limits":{"max_body_bytes":33554432,"request_timeout_ms":30000,"rate_limit_rps":0,"rate_limit_burst":0,"max_in_flight":0},"checks":{"liveness":true,"metadata":true,"storage":true,"metrics":true,"shutting_down":false}}"#,
             );
         }
         canonical_handler(request)
@@ -1283,13 +1283,44 @@ async fn api_page_renders_capabilities_endpoints_and_caveats() {
             "Metric windows",
             "hops == edges.length",
             "retention.gc",
-            "No CORS",
             "Single writer",
             "typed component schemas",
             "ErrorEnvelope",
+            // NC-021: dynamic security/limits and the two health probes.
+            "Security and limits",
+            "Bearer authentication is disabled",
+            "CORS is disabled",
+            "Console credential",
+            "Request body limit",
+            "Request timeout",
+            "Rate limit",
+            "Max in flight",
+            "Health probes",
+            "Prometheus metrics",
+            "GET /metrics",
+            "19 JSON endpoints",
+            "19 JSON operations",
+            "/v1/health/live",
+            "/v1/health/ready",
+            "x-request-id",
+            "Retry-After",
+            "401 unauthorized",
+            "403 cors_origin_denied",
+            "408 request_timeout",
+            "429 rate_limited",
+            "503 unavailable or overloaded",
+            "NC_API_TOKEN",
         ],
     );
-    assert!(response.contains("17 endpoints"), "expected endpoint count");
+    assert!(response.contains("19 endpoints"), "expected endpoint count");
+    assert!(
+        !response.contains("17 endpoints"),
+        "the stale 17-endpoint count must be gone"
+    );
+    assert!(
+        !response.contains("are unauthenticated and send no CORS headers"),
+        "the stale static unauthenticated/no-CORS claim must be gone"
+    );
     assert!(
         !response.contains("lacks component schemas"),
         "the stale no-schema OpenAPI caveat must be gone"
@@ -1313,11 +1344,84 @@ async fn api_page_backend_error_mirrors_status() {
     assert_contains(
         &response.body,
         &[
-            "Storage refused the request",
+            "Backend is busy or storage is unavailable",
             "metadata store unavailable",
             "Retry",
         ],
     );
+}
+
+#[tokio::test]
+async fn api_page_derives_auth_cors_and_limits_from_live_health() {
+    let handler = |request: &MockRequest| {
+        if request.path == "/v1/health" {
+            let mut health: serde_json::Value = serde_json::from_str(fixture("health")).unwrap();
+            health["security"] = serde_json::json!({
+                "bearer_token_required": true,
+                "cors_enabled": true,
+                "cors_origins": ["https://console.example.com", "http://localhost:3000"]
+            });
+            health["limits"] = serde_json::json!({
+                "max_body_bytes": 1_048_576,
+                "request_timeout_ms": 12_000,
+                "rate_limit_rps": 10,
+                "rate_limit_burst": 20,
+                "max_in_flight": 32
+            });
+            return MockResponse::ok(health.to_string());
+        }
+        canonical_handler(request)
+    };
+    let token = "nc-console-test-secret-token-9f3a";
+    let app = TestApp::with_handler_config(handler, |config| {
+        config.token = Some(token.to_string());
+    });
+    let response = app.get("/api").await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_contains(
+        &response.body,
+        &[
+            "Bearer authentication is enabled",
+            "CORS is enabled for: https://console.example.com, http://localhost:3000",
+            "configured (server-side)",
+            "1048576 bytes",
+            "12000 ms",
+            "10 requests/s · burst 20",
+            "32",
+            "Request body limit",
+            "Retry-After",
+            "GET /metrics",
+        ],
+    );
+    assert!(
+        !response.contains("Bearer authentication is disabled"),
+        "dynamic security text must reflect bearer_token_required=true"
+    );
+    assert!(
+        !response.contains("CORS is disabled"),
+        "dynamic security text must reflect cors_enabled=true"
+    );
+    assert!(
+        !response.contains(token),
+        "the server-side bearer token must never appear in /api HTML"
+    );
+    let requests = app.backend.requests();
+    assert!(!requests.is_empty());
+    let expected_auth = format!("Bearer {token}");
+    for request in &requests {
+        assert_eq!(
+            request.header("authorization"),
+            Some(expected_auth.as_str()),
+            "every backend call must carry the bearer token: {} {}",
+            request.method,
+            request.target
+        );
+        assert!(
+            !request.target.contains(token),
+            "the token must never appear in a URL or query: {}",
+            request.target
+        );
+    }
 }
 
 #[tokio::test]

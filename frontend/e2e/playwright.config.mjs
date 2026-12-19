@@ -6,6 +6,13 @@
 import { defineConfig } from "@playwright/test";
 
 const baseURL = process.env.E2E_BASE_URL || "http://127.0.0.1:3099";
+// When the stack runs with NC_API_TOKEN, the console process must hold the same
+// token server-side. These headers are sent to the console (which ignores any
+// client Authorization header) and to direct backend APIRequestContext calls,
+// so auth-enabled e2e runs work without changing the specs. Browser requests
+// to the console are same-origin and pass the CSRF guard either way.
+const authToken = process.env.NC_API_TOKEN;
+const extraHTTPHeaders = authToken ? { Authorization: `Bearer ${authToken}` } : undefined;
 
 export default defineConfig({
   testDir: "./tests",
@@ -25,6 +32,7 @@ export default defineConfig({
     timezoneId: "UTC",
     actionTimeout: 10_000,
     navigationTimeout: 20_000,
+    ...(extraHTTPHeaders ? { extraHTTPHeaders } : {}),
     screenshot: "only-on-failure",
     trace: "retain-on-failure",
   },
