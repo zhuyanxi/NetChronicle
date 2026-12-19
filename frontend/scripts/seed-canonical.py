@@ -105,8 +105,8 @@ EXPECTED_POST = [
     {"accepted": 1, "commit_seq": 6, "entity_ids": [1], "new_entities": 0},
     {"accepted": 1, "commit_seq": 7, "new_relations": 0, "relation_ids": [1]},
     {"accepted": 1, "commit_seq": 8, "new_relations": 1, "relation_ids": [7]},
-    {"accepted": 360, "series_created": 18, "series_touched": 18, "skipped_unknown_relations": 0, "unknown_relation_examples": []},
-    {"accepted": 12, "series_created": 3, "series_touched": 3, "skipped_unknown_relations": 0, "unknown_relation_examples": []},
+    {"accepted": 360, "metric_tx": 1, "series_created": 18, "series_touched": 18, "skipped_unknown_relations": 0, "unknown_relation_examples": []},
+    {"accepted": 12, "metric_tx": 2, "series_created": 3, "series_touched": 3, "skipped_unknown_relations": 0, "unknown_relation_examples": []},
 ]
 
 def call(base, method, path, body=None):
