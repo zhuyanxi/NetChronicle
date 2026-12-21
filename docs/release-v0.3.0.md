@@ -77,3 +77,19 @@ release and the CI job runs on Ubuntu.
 - [ ] Optional follow-up: wire tenancy/OIDC into CI and add cross-browser/visual-regression e2e.
 
 **Gate owner:** repository maintainer. **Recorded by:** release preparation, 2026-12-19.
+
+## Browser E2E acceptance — OIDC login, logout and role isolation
+
+**Status: NOT EXECUTED — BLOCKED. No sign-off conclusion is drawn.**
+
+| Field | Value |
+|---|---|
+| Baseline commit | `303ade560e5fbaf6a41fe9ad4226c169d3069070` (annotated tag `v0.3.0`, "chore: release v0.3.0"). HEAD == baseline; working tree clean. This is the only baseline used. |
+| Date | 2026-12-20 (Asia/Shanghai) |
+| Test environment | macOS (darwin), local workspace; Node/npm with Playwright 1.66.0 (`channel: "chrome"`), Rust toolchain for backend/console builds. No `NC_OIDC_*` or `NC_TENANTS_FILE` variables set; no IdP service listening (only nginx on `:8090`). |
+| Requested cases | C1 login success via the target IdP; C2 session invalid after logout; C3 role isolation — reader/writer/admin reach only their authorized resources and are mutually isolated. |
+| Case results | C1 / C2 / C3: **NOT RUN** (blocked). Pass/fail: **N/A**. |
+| Blocker | No "target IdP" is configured or provided anywhere: issuer, client ID/secret, redirect URL, JWKS and tenant role policy are absent — only placeholders (`https://id.example.org`, `https://issuer.example`) exist in docs/code. v0.3.0 also ships no browser E2E specs for OIDC login/logout or tenant role isolation: `frontend/e2e/tests/00-04` cover shell/graph/query/ops only, and `.github/workflows/e2e.yml` exercises the mutually exclusive shared-`NC_API_TOKEN` mode. The gate's own note ("Tenant/OIDC browser e2e and CI jobs for these paths are not yet wired up") is unchanged. |
+| Why no substitute was used | Per the acceptance instruction, no result from another version or an alternative IdP may be used. `scripts/test-tenancy.mjs` is API-level (self-signed JWT, placeholder issuer `https://issuer.example`), not a browser E2E and not the target IdP, so it was not treated as acceptance evidence. |
+| Evidence / links | Baseline: `git show v0.3.0` → `303ade5`. Specs: `frontend/e2e/tests/`. Harness: `frontend/e2e/playwright.config.mjs`, `frontend/scripts/e2e.sh`. CI: `.github/workflows/e2e.yml`. API-only tenant check: `scripts/test-tenancy.mjs`. IdP requirements: `docs/operations.md#oidc-and-tenants`, `frontend/src/oidc.rs`. |
+| Next step to complete | Provide the target IdP (HTTPS issuer + discovery, client ID/secret, HTTPS console-root redirect, JWKS, tenant policy with subject→role grants) and OIDC/tenant browser E2E specs; then re-run C1–C3 against `303ade5` and replace this entry with case-level results and pass/fail. |

@@ -1,0 +1,90 @@
+# NetChronicle v0.3.0 stack: server (HTTP API + workers) and frontend (BFF/UI).
+# Images are pulled from Docker Hub; no local build is performed.
+#
+#   docker compose pull
+#   docker compose up -d
+#   docker compose logs -f backend console
+#   docker compose down              # keep data in the nc-data volume
+#   docker compose down -v           # delete the data volume
+#
+# Publish new images from a checkout with scripts/docker-publish.sh (requires
+# docker login). Override the account/version with DOCKERHUB_USER and VERSION.
+#
+# Optional bearer auth: set NC_API_TOKEN in the environment (or an .env file)
+# before starting. The same token is passed to the backend and the console's
+# server-side BFF; it is never exposed to the browser.
+#
+# Seed the canonical 2024 demo scenario (optional, one-shot):
+#   docker compose --profile seed run --rm seed
+# The backend keeps NC_RETENTION_DAYS=0 by default so those fixed-date metrics
+# are not swept by retention.gc. Override it in .env for a normal deployment.
+
+name: netchronicle
+
+services:
+  backend:
+    image: ${DOCKERHUB_USER:-zhuyanxi}/netchronicle-server:${VERSION:-0.3.0}
+    environment:
+      NC_DATA_DIR: /data
+      NC_BIND: 0.0.0.0:8080
+      NC_RETENTION_DAYS: ${NC_RETENTION_DAYS:-0}
+      NC_API_TOKEN: ${NC_API_TOKEN:-}
+      NC_LOG: ${NC_LOG:-info}
+      # For tenant mode, mount the policy read-only and set NC_TENANTS_FILE:
+      #   NC_TENANTS_FILE: /etc/netchronicle/tenants.json
+      # Tenant mode is mutually exclusive with NC_API_TOKEN.
+    volumes:
+      - nc-data:/data
+      # - ./tenants.json:/etc/netchronicle/tenants.json:ro
+    ports:
+      - "${NC_BACKEND_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/v1/health/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    # The backend drains in-flight jobs and checkpoints on SIGTERM.
+    stop_grace_period: 30s
+
+  console:
+    image: ${DOCKERHUB_USER:-zhuyanxi}/netchronicle-frontend:${VERSION:-0.3.0}
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3000"
+      NC_API_URL: ${NC_API_URL:-http://backend:8080}
+      NC_API_TOKEN: ${NC_API_TOKEN:-}
+      NC_API_CONNECT_TIMEOUT_MS: ${NC_API_CONNECT_TIMEOUT_MS:-3000}
+      NC_API_TIMEOUT_MS: ${NC_API_TIMEOUT_MS:-15000}
+      NC_JOB_WAIT_MS: ${NC_JOB_WAIT_MS:-5000}
+      # Without OIDC the console has no built-in login: put it behind an
+      # authenticated TLS reverse proxy for any non-local deployment.
+    ports:
+      - "${NC_CONSOLE_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  seed:
+    image: python:3.12-slim
+    profiles: ["seed"]
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      NC_API_TOKEN: ${NC_API_TOKEN:-}
+    volumes:
+      - ./frontend/scripts/seed-canonical.py:/seed/seed-canonical.py:ro
+    command: ["python3", "/seed/seed-canonical.py", "--base", "http://backend:8080", "--verify"]
+    restart: "no"
+
+volumes:
+  nc-data:

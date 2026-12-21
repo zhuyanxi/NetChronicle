@@ -1,0 +1,10 @@
+.git
+.github
+.workbuddy
+**/target
+**/node_modules
+**/test-results
+**/__pycache__
+*.log
+.DS_Store
+.env
