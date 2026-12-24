@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DOCKERHUB_USER="${DOCKERHUB_USER:-zhuyanxi}"
-VERSION="${VERSION:-0.3.0}"
+VERSION="${VERSION:-0.4.0}"
 SERVER="${DOCKERHUB_USER}/netchronicle-server"
 FRONTEND="${DOCKERHUB_USER}/netchronicle-frontend"
 

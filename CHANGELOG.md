@@ -4,7 +4,13 @@ All notable changes to NetChronicle are recorded here. This project follows a li
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style; versions are release candidates
 until explicitly tagged.
 
-## [Unreleased]
+## [v0.4.0] — 2026-12-24
+
+**Status: internal preview — not production-ready.** This release adds offline load-test
+comparison, the analysis API and console page, and container images on top of v0.3.0. The
+workspace, console and asset-bundle versions are now `0.4.0`; the release is identified by the
+`v0.4.0` tag. The [v0.4.0 gate](docs/release-v0.4.0.md) records the evidence and remaining
+sign-off items.
 
 ### Added
 
@@ -15,6 +21,22 @@ until explicitly tagged.
 - **Analysis API and console page**: seven `/v1/analysis` operations (26 JSON operations in total)
   with reader/writer separation and bounded writes, plus **Release comparison** in the console for
   uploads, side-by-side reports, evidence drill-down and export.
+- **Container images**: a multi-stage `Dockerfile` builds the server and console (asset bundle via
+  `frontend/tools/bundle`), `docker-compose.yml` runs both from published images, and
+  `scripts/docker-publish.sh` builds, tags and pushes `zhuyanxi/netchronicle-server` and
+  `zhuyanxi/netchronicle-frontend`.
+
+### Compatibility and validation
+
+- `netchronicle analyze` works on files only and never opens the database; it requires a new
+  `--store` directory. Existing v0.3.0 data directories need no migration.
+- Backend **293** default / **366** all-features tests pass (default also on MSRV 1.88.0),
+  frontend **117** tests pass, and fmt plus clippy (`-D warnings`) and rustdoc are clean in both
+  workspaces. `scripts/test-tenancy.mjs` passes, the link checker reports **267** targets, and
+  benchmark smoke is **115/116** (the RSS probe is unavailable in this sandbox). The release
+  binary reports `netchronicle 0.4.0`.
+- Hosted CI has not observed the release commit; tenant/OIDC browser e2e acceptance remains
+  unexecuted (no target IdP or browser specs were available).
 
 ## [v0.3.0] — 2026-12-19
 

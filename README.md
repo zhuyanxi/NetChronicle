@@ -30,14 +30,17 @@ samples currently stored in the requested valid-time window.
 
 ## Release status
 
-**v0.3.0 / internal preview — not production-ready.** The workspace, console and asset-bundle
-versions are `0.3.0`, identified by the `v0.3.0` tag. This release contains the completed
-NC-001–NC-022 remediation programme plus multi-tenancy, console OIDC, catalog v2 metric
-revisions, durable HTTP metric ACK and bounded compaction. Read [CHANGELOG.md](CHANGELOG.md) for
-behaviour changes, upgrade notes and known limitations, [docs/release-v0.3.0.md](docs/release-v0.3.0.md)
-for the current release gate and evidence, [docs/operations.md](docs/operations.md) for deployment/backup/security,
-and [docs/remediation-tasks.md](docs/remediation-tasks.md) for the completed task record and
-Backlog.
+**v0.4.0 / internal preview — not production-ready.** The workspace, console and asset-bundle
+versions are `0.4.0`, identified by the `v0.4.0` tag. This release adds offline load-test
+comparison (`netchronicle analyze`), the analysis API and console **Release comparison** page,
+and published server/frontend container images on top of v0.3.0. Read [CHANGELOG.md](CHANGELOG.md)
+for behaviour changes, upgrade notes and known limitations,
+[docs/release-v0.4.0.md](docs/release-v0.4.0.md) for the current release gate and evidence,
+[docs/operations.md](docs/operations.md) for deployment/backup/security, and
+[docs/remediation-tasks.md](docs/remediation-tasks.md) for the completed task record and Backlog.
+
+Container images are published as `zhuyanxi/netchronicle-server` and
+`zhuyanxi/netchronicle-frontend`; `docker compose pull && docker compose up -d` starts the stack.
 
 Default posture is still a loopback, single-writer preview: bearer auth and CORS are opt-in
 (`NC_API_TOKEN`/`NC_CORS_ORIGINS`). [Console OIDC and tenant roles](docs/operations.md#oidc-and-tenants)

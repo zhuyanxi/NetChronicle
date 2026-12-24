@@ -1,5 +1,8 @@
 # Release gate — v0.3.0
 
+> **Historical record.** The current release is v0.4.0; see [docs/release-v0.4.0.md](release-v0.4.0.md)
+> for the active gate and evidence.
+
 **Date:** 2026-12-19 (Asia/Shanghai) · **Version:** `0.3.0` (root workspace, console and asset bundle)
 · **Tag:** `v0.3.0` · **Baseline:** `4c467ac` plus the merged canonical-seed fix (`9b9f4f9`).
 

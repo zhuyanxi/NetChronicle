@@ -1,4 +1,4 @@
-# NetChronicle v0.3.0 stack: server (HTTP API + workers) and frontend (BFF/UI).
+# NetChronicle v0.4.0 stack: server (HTTP API + workers) and frontend (BFF/UI).
 # Images are pulled from Docker Hub; no local build is performed.
 #
 #   docker compose pull
@@ -23,7 +23,7 @@ name: netchronicle
 
 services:
   backend:
-    image: ${DOCKERHUB_USER:-zhuyanxi}/netchronicle-server:${VERSION:-0.3.0}
+    image: ${DOCKERHUB_USER:-zhuyanxi}/netchronicle-server:${VERSION:-0.4.0}
     environment:
       NC_DATA_DIR: /data
       NC_BIND: 0.0.0.0:8080
@@ -49,7 +49,7 @@ services:
     stop_grace_period: 30s
 
   console:
-    image: ${DOCKERHUB_USER:-zhuyanxi}/netchronicle-frontend:${VERSION:-0.3.0}
+    image: ${DOCKERHUB_USER:-zhuyanxi}/netchronicle-frontend:${VERSION:-0.4.0}
     depends_on:
       backend:
         condition: service_healthy

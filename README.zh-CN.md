@@ -23,11 +23,14 @@ PATH     在时间约束下，查找两个容器之间的路径
 
 ## 发布状态
 
-**v0.3.0 / 内部预览——尚非生产就绪。** workspace、console 与资源包版本均为 `0.3.0`，发布 tag 为 `v0.3.0`。
-本版本包含已完成的 NC-001–NC-022 修复，以及多租户、console OIDC、catalog v2 指标修订、HTTP 指标 ACK 落盘与有界压缩。
-行为变化、升级说明与已知限制见 [CHANGELOG.md](CHANGELOG.md)；当前发布 gate 与证据见 [docs/release-v0.3.0.md](docs/release-v0.3.0.md)；
-部署/备份/安全见 [docs/operations.md](docs/operations.md)；完整任务记录与 Backlog 见
-[docs/remediation-tasks.md](docs/remediation-tasks.md)。
+**v0.4.0 / 内部预览——尚非生产就绪。** workspace、console 与资源包版本均为 `0.4.0`，发布 tag 为 `v0.4.0`。
+本版本在 v0.3.0 基础上新增离线压测对比（`netchronicle analyze`）、Analysis API 与控制台「Release comparison」页面，
+以及已发布的 server/frontend 容器镜像。行为变化、升级说明与已知限制见 [CHANGELOG.md](CHANGELOG.md)；
+当前发布 gate 与证据见 [docs/release-v0.4.0.md](docs/release-v0.4.0.md)；部署/备份/安全见 [docs/operations.md](docs/operations.md)；
+完整任务记录与 Backlog 见 [docs/remediation-tasks.md](docs/remediation-tasks.md)。
+
+容器镜像发布为 `zhuyanxi/netchronicle-server` 与 `zhuyanxi/netchronicle-frontend`；
+`docker compose pull && docker compose up -d` 即可启动。
 
 默认形态仍是回环地址、单写者的预览：bearer 鉴权与 CORS 为可选（`NC_API_TOKEN`/`NC_CORS_ORIGINS`），console
 可启用 OIDC 登录及后端多租户权限控制，默认不启用。HTTP 指标 ACK 等待本地落盘，尚无 HA。
