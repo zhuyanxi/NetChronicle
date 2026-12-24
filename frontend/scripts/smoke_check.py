@@ -229,6 +229,10 @@ def main():
         "next_cursor 1.1", "count 2", "has_more", "More events are available",
     ], name="GET /changes page inside commit")
 
+    page_check(base, "/analysis", [
+        "Release comparison", "No load-test runs yet", "Import the first run",
+    ], name="GET /analysis")
+
     page_check(base, "/jobs", [
         "Jobs & workers", "metrics.flush", "graph.checkpoint", "catalog.persist", "retention.gc",
         "Run now",
@@ -241,7 +245,7 @@ def main():
 
     api_needles = [
         "API reference", "Capabilities", "Swagger", "OpenAPI", "/v1/query/traverse",
-        "Endpoint reference", "19 endpoints", "Single writer", "Metric windows",
+        "Endpoint reference", "26 endpoints", "Single writer", "Metric windows",
         "DURING and history", "Change feed cursor and gaps", "Topology tx and metric time",
         "no tx parameter", "Query pagination and ordering", "Errors and validation",
         "Job endpoints", "Docs endpoints", "typed component schemas", "ErrorEnvelope",
@@ -250,7 +254,7 @@ def main():
         "Health probes", "Prometheus metrics", "GET /metrics",
         "/v1/health/live", "/v1/health/ready", "x-request-id", "Retry-After",
         "401 unauthorized", "403 cors_origin_denied", "408 request_timeout",
-        "429 rate_limited", "503 unavailable or overloaded", "19 JSON endpoints",
+        "429 rate_limited", "503 unavailable or overloaded", "26 JSON endpoints",
         "Bearer authentication is enabled" if AUTH_TOKEN else "Bearer authentication is disabled",
     ]
     page_check(base, "/api", api_needles, name="GET /api")

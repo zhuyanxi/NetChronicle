@@ -21,6 +21,7 @@ test-failpoints = ["nc-core/test-failpoints", "nc-meta/test-failpoints"]
 [dependencies]
 nc-core.workspace = true
 nc-meta.workspace = true
+nc-analysis.workspace = true
 axum.workspace = true
 utoipa.workspace = true
 utoipa-swagger-ui.workspace = true

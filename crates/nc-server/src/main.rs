@@ -12,6 +12,7 @@
 //! Invalid `NC_*` configuration is rejected with a non-zero exit and a message
 //! naming the offending variable instead of silently falling back.
 
+mod analyze;
 mod tenancy;
 
 use std::path::{Path, PathBuf};
@@ -104,6 +105,10 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Seal load-test runs and compare two of them offline.
+    ///
+    /// Works on files only: it never opens the database or takes its lock.
+    Analyze(analyze::AnalyzeArgs),
 }
 
 fn main() {
@@ -146,6 +151,7 @@ async fn async_main() -> anyhow::Result<()> {
         Command::Serve => serve(cfg).await,
         Command::Info { create } => info(cfg, create),
         Command::Demo { windows, force } => run_demo(cfg, windows as usize, force),
+        Command::Analyze(args) => analyze::run(args, &cfg.data_dir),
     }
 }
 

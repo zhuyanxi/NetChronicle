@@ -46,13 +46,25 @@ impl Role {
                     | "/v1/graph/diff"
                     | "/v1/changes"
                     | "/v1/changes/stream"
-            ) || (path.starts_with("/v1/entities/") && path.ends_with("/history"))
+                    | "/v1/analysis/apps"
+                    | "/v1/analysis/runs"
+                    | "/v1/analysis/reports"
+            ) || path.starts_with("/v1/analysis/reports/")
+                || (path.starts_with("/v1/entities/") && path.ends_with("/history"))
                 || (path.starts_with("/v1/relations/") && path.ends_with("/metrics"));
         }
         method == Method::POST
             && (matches!(path, "/v1/query/path" | "/v1/query/traverse")
                 || (self == Self::Writer
-                    && matches!(path, "/v1/entities" | "/v1/relations" | "/v1/metrics")))
+                    && matches!(
+                        path,
+                        "/v1/entities"
+                            | "/v1/relations"
+                            | "/v1/metrics"
+                            | "/v1/analysis/runs"
+                            | "/v1/analysis/imports/k6-prometheus"
+                            | "/v1/analysis/reports"
+                    )))
     }
 }
 
@@ -213,6 +225,8 @@ mod tests {
             ("/v1/stats", 404),
             ("/tenants/alpha/v1/stats", 401),
             ("/tenants/beta/v1/changes/stream", 401),
+            ("/tenants/alpha/v1/analysis/apps", 401),
+            ("/tenants/beta/v1/analysis/reports/demo/shop/x", 401),
         ] {
             let request = Request::builder()
                 .uri(path)
@@ -227,5 +241,21 @@ mod tests {
         assert!(Role::Reader.allows(&Method::POST, "/v1/query/path"));
         assert!(Role::Writer.allows(&Method::POST, "/v1/entities"));
         assert!(!Role::Writer.allows(&Method::POST, "/v1/jobs/catalog.persist/run"));
+        for path in [
+            "/v1/analysis/runs",
+            "/v1/analysis/imports/k6-prometheus",
+            "/v1/analysis/reports",
+        ] {
+            assert!(!Role::Reader.allows(&Method::POST, path), "{path}");
+            assert!(Role::Writer.allows(&Method::POST, path), "{path}");
+        }
+        for path in [
+            "/v1/analysis/apps",
+            "/v1/analysis/runs",
+            "/v1/analysis/reports",
+            "/v1/analysis/reports/demo/shop/x",
+        ] {
+            assert!(Role::Reader.allows(&Method::GET, path), "{path}");
+        }
     }
 }

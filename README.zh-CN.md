@@ -61,7 +61,7 @@ cargo build --release
 
 服务启动后可访问 `http://127.0.0.1:8080/swagger` 打开交互式 API 文档并使用 **Try it out**。
 OpenAPI 3.1 文档（`/api-doc/openapi.json`）包含核心请求/响应与共享 `ErrorEnvelope` 的 typed component schema；
-`GET /v1/capabilities` 在 write/read/job 三组中列出全部 19 个 JSON 操作并另列 docs，`GET /v1/stats`
+`GET /v1/capabilities` 在 write/read/job 三组中列出全部 26 个 JSON 操作并另列 docs，`GET /v1/stats`
 把真正的 anchors/full_snapshots 与 delta versions、absence markers 分开统计。
 
 也可以用一条命令查看整个引擎的运行效果（无需服务器或客户端）：
@@ -341,6 +341,7 @@ console 部署）见 [docs/operations.md](docs/operations.md)。
 crates/
   nc-core/     存储引擎：版本链、WAL、快照、指标数据段、查询引擎
   nc-meta/     SQLite 元数据与基于租约的任务调度器
+  nc-analysis/ 压测运行封存、跨运行对照与回归报告（离线，见 examples/README.md）
   nc-server/   HTTP API（axum）、后台运行时、CLI
 docs/
   api.md, architecture.md, operations.md
@@ -408,9 +409,9 @@ pwsh -File examples/smoke.ps1 -Base http://127.0.0.1:8080   # PowerShell 7 等�
 ```
 
 冒烟分层（从窄到宽）：`examples/smoke.*`（58 条 API-only 断言，含真正跨边的 metric TRAVERSE：
-api-7d9 出发 `rps avg >= 130`）、console 的 `frontend/scripts/smoke.sh`（253 条 HTTP 检查，覆盖全部页面/
-集成；配置 `NC_API_TOKEN` 时 260 条）与 `frontend/scripts/e2e.sh`（49 个 Playwright 测试：默认 48 通过 +
-1 个 auth-only skip；带 token 的 47 个 auth specs 通过）。console 的 canonical
+api-7d9 出发 `rps avg >= 130`）、console 的 `frontend/scripts/smoke.sh`（258 条 HTTP 检查，覆盖全部页面/
+集成；配置 `NC_API_TOKEN` 时 265 条）与 `frontend/scripts/e2e.sh`（54 个 Playwright 测试：默认 53 通过 +
+1 个 auth-only skip；带 token 的 52 个 auth specs 通过）。console 的 canonical
 seed 是 `frontend/scripts/seed-canonical.py --verify`；分层对照见
 [examples/README.md](examples/README.md#smoke-test-layers)。
 
@@ -422,10 +423,10 @@ Playwright 需要 Node 24）都由 GitHub Actions 覆盖：
 * [.github/workflows/ci.yml](.github/workflows/ci.yml) 在 push 到 `main`、pull request 与
   `workflow_dispatch` 时运行：后端在 Rust **1.88.0** 与 **1.99.1** 上测试（默认 + `--all-features`，
   `--locked`）；**1.99.1** 另跑 fmt、clippy（`-D warnings`）与 rustdoc（`-D warnings`）；前端
-  fmt/clippy/test + asset bundle + 253 项 smoke stack；116 项 benchmark smoke；以及仓库链接检查器。
+  fmt/clippy/test + asset bundle + 258 项 smoke stack；116 项 benchmark smoke；以及仓库链接检查器。
   必需门禁汇总到 `CI summary` job。
-* [.github/workflows/e2e.yml](.github/workflows/e2e.yml) 每周日 04:00 UTC 定时运行并按需手动触发 49 个
-  Playwright 测试（默认 48 通过 + 1 个 auth-only skip）；由于需要 Node 24 与系统 Chrome，Playwright 不作为逐 PR 门禁。本地运行：
+* [.github/workflows/e2e.yml](.github/workflows/e2e.yml) 每周日 04:00 UTC 定时运行并按需手动触发 54 个
+  Playwright 测试（默认 53 通过 + 1 个 auth-only skip）；由于需要 Node 24 与系统 Chrome，Playwright 不作为逐 PR 门禁。本地运行：
   `cd frontend && ./scripts/e2e.sh`。
 * [CONTRIBUTING.md](CONTRIBUTING.md) 记录双工具链策略、本地命令、PR 模板、提交规范与 fixture 门禁；
   fixture 刷新流程见 [frontend/docs/fixture-refresh.md](frontend/docs/fixture-refresh.md)。

@@ -4,6 +4,7 @@
 //! layout shared by every console page, and maps its overview page to `/`.
 //! Child modules map to `/graph`, `/traverse`, `/path`, ... .
 
+mod analysis;
 mod api;
 mod changes;
 mod graph;

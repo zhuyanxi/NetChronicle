@@ -55,6 +55,37 @@ try {
   await request('alpha', token('bob'), 200, data);
   assert.equal((await request('alpha', token('alice'), 200)).graph.commit_seq, 1);
   assert.equal((await request('beta', token('carol'), 200)).graph.commit_seq, 0);
+
+  const analysis = async (tenant, jwt, expected, path, data) => {
+    const response = await fetch(`${origin}/tenants/${tenant}/v1/analysis/${path}`, {
+      headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
+      method: data ? 'POST' : 'GET', body: JSON.stringify(data),
+    });
+    assert.equal(response.status, expected, `${tenant}/analysis/${path}`);
+    return response.json();
+  };
+  const run = {
+    schema: 'netchronicle.run-input/v1',
+    header: {
+      workspace: 'demo', app: 'shop', run_id: 'load-1', version: '1.0.0', scenario: { id: 'peak' },
+      load: {}, window: { from_us: 0, to_us: 600_000_000 },
+      sources: [{ id: 'graph', kind: 'manual', reference: 'tenancy test' }],
+    },
+    services: [{ workload: { namespace: 'shop', service: 'api' }, kind: 'service' }],
+    edges: [], metrics: [],
+  };
+  const pair = { workspace: 'demo', app: 'shop', baseline: { run_id: 'load-1' }, candidate: { run_id: 'load-1' } };
+  await analysis('alpha', token('alice', { exp: 1 }), 401, 'apps');
+  await analysis('alpha', token('alice'), 403, 'runs', run);
+  await analysis('alpha', token('bob'), 200, 'runs', run);
+  await analysis('alpha', token('alice'), 403, 'reports', pair);
+  const { report } = await analysis('alpha', token('bob'), 200, 'reports', pair);
+  const document = `reports/demo/shop/${report.report_id}`;
+  assert.equal((await analysis('alpha', token('alice'), 200, document)).report_id, report.report_id);
+  await analysis('beta', token('alice'), 403, document);
+  await analysis('beta', token('carol'), 404, document);
+  await analysis('beta', token('carol'), 404, 'reports', pair);
+  assert.deepEqual((await analysis('beta', token('carol'), 200, 'apps')).apps, []);
 } finally {
   server.kill('SIGTERM');
   await exited;

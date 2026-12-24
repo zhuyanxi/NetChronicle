@@ -296,7 +296,7 @@ test.describe("jobs and workers", () => {
 });
 
 test.describe("API reference", () => {
-  test("shows capabilities, 19 endpoints, dynamic security, Swagger/OpenAPI links and caveats", async ({ page }) => {
+  test("shows capabilities, 26 endpoints, dynamic security, Swagger/OpenAPI links and caveats", async ({ page }) => {
     const response = await page.goto("/api");
     expect(response.status()).toBe(200);
     await expect(page.locator("h1")).toHaveText("API reference");
@@ -355,7 +355,7 @@ test.describe("API reference", () => {
     await expect(openapi).toHaveAttribute("href", `${backend}/api-doc/openapi.json`);
 
     const table = page.getByRole("region", { name: "Endpoint reference table" });
-    await expect(table.locator("tbody tr")).toHaveCount(19);
+    await expect(table.locator("tbody tr")).toHaveCount(26);
     await expect(table.locator("tbody")).toContainText("/v1/graph/as-of");
     await expect(table.locator("tbody")).toContainText("/v1/query/traverse");
     await expect(table.locator("tbody")).toContainText("/v1/entities/{kind}/{key}/history");

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nc-core", "crates/nc-meta", "crates/nc-server"]
+members = ["crates/nc-core", "crates/nc-meta", "crates/nc-analysis", "crates/nc-server"]
 
 [workspace.package]
 version = "0.3.0"
@@ -14,6 +14,7 @@ description = "Temporal Property Graph Database for Infrastructure Observability
 [workspace.dependencies]
 nc-core = { path = "crates/nc-core" }
 nc-meta = { path = "crates/nc-meta" }
+nc-analysis = { path = "crates/nc-analysis" }
 nc-server = { path = "crates/nc-server" }
 
 thiserror = "2"

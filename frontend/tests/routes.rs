@@ -698,7 +698,7 @@ async fn fixture_sanity_check_matches_the_canonical_scenario() {
     }
 
     // NC-021: health carries the new liveness/readiness/storage/security/limits
-    // fields, and capabilities advertises both health probes (19 JSON endpoints).
+    // fields, and capabilities advertises both health probes (26 JSON endpoints).
     let health: serde_json::Value = serde_json::from_str(fixture("health")).unwrap();
     assert_eq!(health["live"], true);
     assert_eq!(health["ready"], true);

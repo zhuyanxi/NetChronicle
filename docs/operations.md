@@ -153,7 +153,7 @@ for compatibility and reports the same `ready` flag in the body.
 - **Request id**: all responses (including errors, `/metrics`, and middleware refusals) carry
   `x-request-id`, a fresh 32-hex identifier; include it in bug reports and search by it in logs.
   The same id is also exposed on frontend error panels when the backend returned one.
-- **Prometheus**: `GET /metrics` returns `text/plain; version=0.0.4` (not JSON; not part of the 19
+- **Prometheus**: `GET /metrics` returns `text/plain; version=0.0.4` (not JSON; not part of the 26
   JSON operations), protected by `NC_API_TOKEN` when configured. Scrape config:
 
   ```yaml
@@ -199,6 +199,7 @@ engine/graph/snapshot.ncs  # newest graph checkpoint (atomic rename, CRC)
 engine/graph/graph.wal     # commits since that checkpoint
 engine/metrics/seg-*.ncm   # immutable compressed metric segments (+ sidecars)
 engine/metrics/...         # hot buffer is in memory / appended in segments
+analysis/                  # sealed load-test runs and reports (created on first import)
 ```
 
 **Safe backup (preferred)**:
@@ -206,8 +207,8 @@ engine/metrics/...         # hot buffer is in memory / appended in segments
 1. Stop traffic and send `SIGTERM` (or let `scripts/stack.sh down` / `systemctl stop` do it). Wait
    for the process to exit: it stops claiming jobs, drains in-flight runs, flushes metrics,
    checkpoints the graph, syncs the WAL and releases the lease.
-2. Copy the **entire data directory** (including `meta.db`, `engine/graph/`, `engine/metrics/` and
-   any catalog sidecars) to the backup target while the server is stopped. Do not copy a live data
+2. Copy the **entire data directory** (including `meta.db`, `engine/graph/`, `engine/metrics/`,
+   `analysis/` and any catalog sidecars) to the backup target while the server is stopped. Do not copy a live data
    directory file-by-file: WAL/snapshot/catalog files can be from different instants. If you must
    back up a running server, use a filesystem snapshot that is atomic across the directory, then
    verify by restoring into a temp dir and starting with `--bind 127.0.0.1:<free> --no-workers`.

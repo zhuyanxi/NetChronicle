@@ -26,9 +26,10 @@ pure-static docs/explainer site (no API calls), and the API-only smoke fixture l
 | **Entity history** | `/history` | Positive-length resolved version intervals, present/absent markers, property diffs, entity picker; zero-length same-valid_from corrections omitted; server-side version pager | `GET /v1/entities/{kind}/{key}/history`, `GET /v1/graph/as-of` |
 | **Relation metrics** | `/metrics` | Series chart (raw points or step buckets), summary statistics, accessible data table, metric-name chips, relation picker; explicit valid-time-only/latest-wins boundary (no transaction time) | `GET /v1/relations/{id}/metrics`, `GET /v1/graph/as-of` |
 | **Change feed** | `/changes` | Cursor pagination (`commit_seq[.event_index]`, `next_cursor`, `has_more`), `gap`/`oldest_cursor` resync state, follow-mode URL state, snapshot/metrics links | `GET /v1/changes`, `GET /v1/health` |
+| **Release comparison** | `/analysis` | Upload k6 + Prometheus exports, compare two sealed runs, review conditions, leads, metrics, topology and upstream impact, open the evidence for a service, export JSON or Markdown | `/v1/analysis/*` |
 | **Write studio** | `/write` | JSON batch editors for entities, relations and metrics; error-preserving drafts; seed the canonical demo scenario | `POST /v1/entities`, `/v1/relations`, `/v1/metrics`, plus the seed batches |
 | **Jobs & workers** | `/jobs` | Four scheduled jobs; manual **Run now** queues + polls with workers, or executes synchronously with `--no-workers`; run history | `GET /v1/jobs`, `GET /v1/jobs/{name}`, `POST /v1/jobs/{name}/run`, `GET /v1/health` |
-| **API reference** | `/api` | Complete capabilities groups (write/read/job/docs), all 19 JSON endpoints with console shortcuts, live auth/CORS/limits from `health.security`/`health.limits`, Prometheus/health-probe notes, typed OpenAPI/ErrorEnvelope schema description, Swagger links, design notes and known caveats | `GET /v1/capabilities`, `GET /v1/health` |
+| **API reference** | `/api` | Complete capabilities groups (write/read/job/docs), all 26 JSON endpoints with console shortcuts, live auth/CORS/limits from `health.security`/`health.limits`, Prometheus/health-probe notes, typed OpenAPI/ErrorEnvelope schema description, Swagger links, design notes and known caveats | `GET /v1/capabilities`, `GET /v1/health` |
 
 A branded 404 renders inside the shell for unknown routes, and every page degrades to a designed
 error panel (with `Retry`) when the backend is unreachable or returns an error — the HTTP status is
@@ -110,7 +111,7 @@ To run an auth-enabled stack locally:
 ```bash
 cd frontend
 export NC_API_TOKEN="$(openssl rand -hex 32)"
-./scripts/smoke.sh          # 260 checks (default: 253)
+./scripts/smoke.sh          # 265 checks (default: 258)
 ./scripts/e2e.sh 01-shell.spec.mjs 02-graph.spec.mjs 03-query.spec.mjs 04-ops.spec.mjs  # 47 passed; screenshots stay in default mode
 ```
 
@@ -142,7 +143,7 @@ the console prints a stderr warning when it binds to a non-loopback host.
   `storage_ok`, `shutting_down`, `storage`, `security`, `limits` and `checks`;
   `GET /v1/health/live` is the liveness probe and `GET /v1/health/ready` returns 200 or 503 with
   the same full payload. All three are public. `GET /metrics` is Prometheus text (not one of the
-  19 JSON endpoints) and requires the bearer token when configured. The overview shows
+  26 JSON endpoints) and requires the bearer token when configured. The overview shows
   liveness/readiness/storage checks and storage issues; `/api` shows the live security mode,
   limits, timeout/rate settings and the two new health rows in the endpoint table.
 * **Timeouts and retry hints.** The defaults are 3 s connect, 15 s request and 5 s job wait.
@@ -319,7 +320,7 @@ The audit found live defects and traps; the console handles them explicitly inst
   (70.0%), 2 delta versions and 4 absent markers.
 * **OpenAPI schemas and capabilities** — `/api` shows the full capabilities surface: write,
   read, job and docs endpoint groups. The job endpoints also appear in `job_endpoints`, and
-  `docs_endpoints` lists the OpenAPI/Swagger/self resources; together the groups cover all 19
+  `docs_endpoints` lists the OpenAPI/Swagger/self resources; together the groups cover all 26
   JSON operations (including `GET /v1/health/live` and `GET /v1/health/ready` in `read_endpoints`).
   The `/api-doc/openapi.json` document carries typed component schemas for the core
   requests/responses and the shared `ErrorEnvelope`, including required fields and enums
@@ -329,7 +330,7 @@ The audit found live defects and traps; the console handles them explicitly inst
   CORS”: it derives the auth mode, CORS origins, body/timeout/rate/concurrency limits, and health
   probe verdicts from live `GET /v1/health`. `/api` and the overview explain `NC_API_TOKEN`
   server-side handling, show `Retry-After`/`x-request-id` guidance and the new 401/403/408/429/503
-  error codes, and note that `GET /metrics` is Prometheus text outside the 19 JSON endpoints.
+  error codes, and note that `GET /metrics` is Prometheus text outside the 26 JSON endpoints.
   The 401/403/408/429/503 panels have tailored titles; the overview adds Liveness, Readiness,
   Storage check, Shutting down, storage WAL/snapshot/missing-segment details and storage issues.
 * **Retention trap** — with workers + default `NC_RETENTION_DAYS=7`, `retention.gc` deletes the fixed
@@ -359,16 +360,16 @@ The audit found live defects and traps; the console handles them explicitly inst
 ```bash
 cd frontend
 ./scripts/test.sh     # Rust unit + in-process integration tests (mock backend, fixtures)
-./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (253 checks)
+./scripts/smoke.sh    # HTTP smoke test against a fresh real stack (258 checks)
 ./scripts/e2e.sh      # Playwright browser suite against a fresh real stack
 # Auth-enabled variants (NC_API_TOKEN is inherited by backend, console and seed):
-NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/smoke.sh   # 260 checks
+NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/smoke.sh   # 265 checks
 NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/e2e.sh 01-shell.spec.mjs 02-graph.spec.mjs 03-query.spec.mjs 04-ops.spec.mjs  # 47 passed; screenshots stay default-mode
 ```
 
 ### Rust tests (`cargo test`)
 
-Rust total: **103 tests** (42 unit + 26 route + 35 page).
+Rust total: **117 tests** (46 unit + 26 route + 35 page + 10 analysis).
 CI (`.github/workflows/ci.yml`) runs fmt, `cargo clippy --all-targets -- -D warnings`, these tests
 and `scripts/smoke.sh` on every push/PR; Playwright e2e runs weekly/manual. The fixture contract and
 refresh steps are in [docs/fixture-refresh.md](docs/fixture-refresh.md).
@@ -410,15 +411,15 @@ refresh steps are in [docs/fixture-refresh.md](docs/fixture-refresh.md).
 ### Smoke test (`scripts/smoke.sh`)
 
 Starts a fresh real backend + console via `scripts/stack.sh` (whose readiness poll uses the public
-`/v1/health/ready` endpoint), runs `scripts/smoke_check.py` (253
+`/v1/health/ready` endpoint), runs `scripts/smoke_check.py` (258
 assertions: every page, query pagination/exact-fit/URL preservation, validation errors, unified JSON
 error envelopes for extractor/method/window failures, hashed assets, theme POST, write → backend
 persistence, invalid JSON draft preservation, job run → flash, health/stats, `/v1/health/live`,
 `/v1/health/ready`, the extended health/security/limits payload, Prometheus `/metrics` and
-`x-request-id`), then tears the stack down. Latest default run: **253/253 passed**. With
+`x-request-id`), then tears the stack down. Latest default run: **258/258 passed**. With
 `NC_API_TOKEN` set it also asserts anonymous `/v1/stats`, `/v1/capabilities` and `/metrics` get
 401 JSON envelopes with `WWW-Authenticate: Bearer`, the token works, health probes stay public and
-`/api` shows “Bearer authentication is enabled”: **260/260 passed**.
+`/api` shows “Bearer authentication is enabled”: **265/265 passed**.
 
 ### Browser E2E (`scripts/e2e.sh`)
 
@@ -447,13 +448,13 @@ real stack. Specs:
   metric-window, DURING/history, topology-tx/metric-time and change-feed cursor caveats and
   clipboard copy; direct backend assertions that malformed JSON / wrong shape / missing content type
   / missing query / bad path / wrong method / window validation all share one JSON error envelope;
-  NC-021 checks the 19-row endpoint table, dynamic security/limits wording in both auth modes, the
+  NC-021 checks the 26-row endpoint table, dynamic security/limits wording in both auth modes, the
   cross-origin/cross-site 403 guard (no cookie), and an auth-mode test that anonymous backend
   calls get 401 while the console stays usable.
 
-Latest default run: **48 passed, 1 skipped** (49 tests: two screenshot specs + 01–04; 30.4 s). The
+Latest default run: **53 passed, 1 skipped** (54 tests: two screenshot specs + 01–05; 31.3 s). The
 skipped test is the auth-only case. Auth-enabled run (01–04 specs, screenshots kept in default
-mode): **47 passed** (19.8 s). See [docs/testing.md](docs/testing.md) for the spec-by-spec
+mode): **52 passed** (21.3 s). See [docs/testing.md](docs/testing.md) for the spec-by-spec
 breakdown and known gaps.
 
 ### Screenshots
@@ -519,7 +520,7 @@ frontend/
 * Console and backend timeout/rate settings are independent: `NC_API_TIMEOUT_MS` bounds the
   console's HTTP client; the backend's `NC_REQUEST_TIMEOUT_MS` is reported via `health.limits` and
   shown on `/api`. Long queries can need both raised. `GET /metrics` is Prometheus text and outside
-  the 19 JSON endpoints.
+  the 26 JSON endpoints.
 * One writer per data directory (`data.lock`): do not point two backend servers at the same data
   directory. With `--no-workers`, periodic jobs do not fire; **Run now** executes synchronously and
   metrics remain buffered until a manual `metrics.flush` or graceful shutdown.
@@ -527,7 +528,7 @@ frontend/
   rows by id for stable rendering and follows the backend's deterministic pager (nodes then edges);
   changing a form value intentionally resets to page 0. PATH is one deterministic route and has no
   pager.
-* CI gates fmt, clippy, Rust tests and the 253-check HTTP smoke on every PR; there is no automated
+* CI gates fmt, clippy, Rust tests and the 258-check HTTP smoke on every PR; there is no automated
   page-load performance gate or per-PR Playwright job yet (Playwright runs weekly/manual). The
   NC-015/NC-016 full-fixture scale check ([docs/performance.md](../docs/performance.md)) reports
   the metric overlay page at 0.39 s after NC-016 (was 9.3 s); traverse/path pages are ~0.72 s

@@ -1,7 +1,7 @@
 //! `/api` — API reference: backend connection, capabilities, endpoint table
 //! and the operational caveats the console works around.
 //!
-//! The endpoint reference lists all 19 JSON endpoints and links each one to the
+//! The endpoint reference lists all 26 JSON endpoints and links each one to the
 //! console page that consumes it. Authentication, CORS and resource limits are
 //! derived from the live `GET /v1/health` payload (`security` and `limits`),
 //! never from a static "unauthenticated / no CORS" assumption. Swagger UI and
@@ -27,7 +27,7 @@ struct Endpoint {
     shortcut: Option<(&'static str, &'static str)>,
 }
 
-const ENDPOINTS: [Endpoint; 19] = [
+const ENDPOINTS: [Endpoint; 26] = [
     Endpoint {
         method: "GET",
         path: "/v1/health",
@@ -141,6 +141,48 @@ const ENDPOINTS: [Endpoint; 19] = [
         path: "/v1/changes",
         purpose: "Incremental in-memory graph change feed",
         shortcut: Some(("/changes", "Change feed")),
+    },
+    Endpoint {
+        method: "GET",
+        path: "/v1/analysis/apps",
+        purpose: "Applications that have sealed load-test runs",
+        shortcut: Some(("/analysis", "Release comparison")),
+    },
+    Endpoint {
+        method: "GET",
+        path: "/v1/analysis/runs",
+        purpose: "Sealed runs of one application, paged",
+        shortcut: Some(("/analysis", "Release comparison")),
+    },
+    Endpoint {
+        method: "POST",
+        path: "/v1/analysis/runs",
+        purpose: "Seal a run-input package; idempotent for equal content",
+        shortcut: Some(("/analysis/import", "Import a run")),
+    },
+    Endpoint {
+        method: "POST",
+        path: "/v1/analysis/imports/k6-prometheus",
+        purpose: "Import a k6 summary with Prometheus service-graph exports",
+        shortcut: Some(("/analysis/import", "Import a run")),
+    },
+    Endpoint {
+        method: "GET",
+        path: "/v1/analysis/reports",
+        purpose: "Comparison reports of one application, paged",
+        shortcut: Some(("/analysis", "Release comparison")),
+    },
+    Endpoint {
+        method: "POST",
+        path: "/v1/analysis/reports",
+        purpose: "Compare two sealed runs and store the report",
+        shortcut: Some(("/analysis", "Release comparison")),
+    },
+    Endpoint {
+        method: "GET",
+        path: "/v1/analysis/reports/{workspace}/{app}/{report_id}",
+        purpose: "One report as sealed JSON or Markdown",
+        shortcut: Some(("/analysis", "Release comparison")),
     },
 ];
 
@@ -427,7 +469,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <div class="card-head">
                                 <div class="card-head-text">
                                     <h2 class="card-title" id="api-capabilities-title">"Capabilities"</h2>
-                                    <p class="card-desc">"Static description from GET /v1/capabilities: write, read, job and docs endpoint groups around the 19 JSON operations."</p>
+                                    <p class="card-desc">"Static description from GET /v1/capabilities: write, read, job and docs endpoint groups around the 26 JSON operations."</p>
                                 </div>
                                 <span class="badge badge-info">"GET /v1/capabilities"</span>
                             </div>
@@ -610,7 +652,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 </dd>
                                 <dt>"Prometheus metrics"</dt>
                                 <dd>
-                                    "Prometheus scrape: GET /metrics returns the text exposition format (not JSON, so it is not one of the 19 JSON endpoints). It is protected by the same bearer token when one is configured; GET /swagger* and GET /api-doc/openapi.json stay public. Every backend response carries x-request-id."
+                                    "Prometheus scrape: GET /metrics returns the text exposition format (not JSON, so it is not one of the 26 JSON endpoints). It is protected by the same bearer token when one is configured; GET /swagger* and GET /api-doc/openapi.json stay public. Every backend response carries x-request-id."
                                 </dd>
                             </dl>
                         </div>
@@ -620,9 +662,9 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         <div class="card-head">
                             <div class="card-head-text">
                                 <h2 class="card-title" id="api-endpoints-title">"Endpoint reference"</h2>
-                                <p class="card-desc">"All 19 JSON endpoints, with a console page or operator link for each (the two health probes have no console page; scripts/stack.sh polls /v1/health/ready). GET /metrics is Prometheus text and is documented in Security and limits; Swagger UI also documents GET /swagger/ and GET /api-doc/openapi.json."</p>
+                                <p class="card-desc">"All 26 JSON endpoints, with a console page or operator link for each (the two health probes have no console page; scripts/stack.sh polls /v1/health/ready). GET /metrics is Prometheus text and is documented in Security and limits; Swagger UI also documents GET /swagger/ and GET /api-doc/openapi.json."</p>
                             </div>
-                            <span class="badge badge-neutral">"19 endpoints"</span>
+                            <span class="badge badge-neutral">"26 endpoints"</span>
                         </div>
                         <div class="card-body">
                             <div class="table-region" role="region" aria-label="Endpoint reference table" tabindex="0">

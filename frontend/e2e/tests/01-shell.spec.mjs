@@ -75,6 +75,7 @@ test.describe("console shell and overview", () => {
       ["/changes", "Change feed"],
       ["/traverse", "Traverse"],
       ["/path", "Path finder"],
+      ["/analysis", "Release comparison"],
       ["/history", "Entity history"],
       ["/metrics", "Relation metrics"],
       ["/write", "Write studio"],

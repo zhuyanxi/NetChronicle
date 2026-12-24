@@ -7,7 +7,7 @@
 | 层 | 位置 | 运行方式 | 说明 |
 |---|---|---|---|
 | 默认单元/集成测试 | `crates/*/src` 内单测、`crates/*/tests/engine.rs`、`scheduler.rs`、`http.rs`、`regressions.rs`、`cli.rs` | `cargo test --workspace` | 当前默认 248 passed + 0 ignored；`--all-features` 321 passed + 0 ignored；必须始终通过（WAL/恢复/checkpoint/指标目录/调度租约/PATH/DURING/tx/changes/分页/错误信封/CLI 配置/统计/OpenAPI/NC-016 索引与缓存、NC-021 鉴权/CORS/限流/健康/指标回归已计入） |
-| 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 103 Rust tests（42 unit + 26 routes + 35 pages）+ 253 smoke checks（auth 模式 260）+ 49 Playwright tests（默认 48 通过 + 1 auth-only skip；auth 模式 47）；详见 `frontend/docs/testing.md`，CI 门禁见 §7 |
+| 前端控制台 | `frontend/`（独立 Cargo workspace） | `cd frontend && ./scripts/test.sh`；`./scripts/smoke.sh`；`./scripts/e2e.sh` | 当前 117 Rust tests（46 unit + 26 routes + 35 pages + 10 analysis）+ 258 smoke checks（auth 模式 265）+ 54 Playwright tests（默认 53 通过 + 1 auth-only skip；auth 模式 52）；详见 `frontend/docs/testing.md`，CI 门禁见 §7 |
 | 性能基准 | `crates/nc-core/examples/bench.rs`、`scripts/bench.sh` | `./scripts/bench.sh --profile smoke`（CI 短门禁）；`--profile full`（手动基线） | NC-015：35 项测量、116 条断言、15 个校验和；smoke 约 0.2 s，full 从约 2.3 s 降至 NC-016 后约 1.1 s（10,050 实体/100,000 关系/218,050 版本）；基线 `docs/performance-baseline.json`、NC-016 结果 `docs/performance-nc016.json` 与 `docs/performance.md` |
 | 查询/API 缺陷复现 | `crates/nc-server/tests/regressions.rs` | `cargo test -p nc-server --test regressions` | 原 9 个 P1 复现已全部修复并取消 `#[ignore]`（NC-006×2、NC-007×3、NC-009×1、NC-010×2、NC-011×1）；随默认套件运行 |
 | 崩溃/恢复复现 | `crates/nc-core/tests/durability.rs`、`crates/nc-server/tests/crash_recovery.rs` | 需要 `test-failpoints` feature，见下 | 写 WAL、快照、提交、目录与子进程崩溃 |
@@ -374,7 +374,7 @@ CI 已由 NC-019 落地（`.github/workflows/ci.yml`、`e2e.yml`；约定见 [CO
 | frontend (Rust 1.99.1, Node 24) | 1.99.1 / Node24 / Python3.12 | `cargo fmt --all -- --check`；`cargo clippy --all-targets --locked -- -D warnings`；`cargo test --locked`（103）；locked release backend；`scripts/bundle.sh`；`scripts/smoke.sh`（253） |
 | benchmark-smoke | 1.99.1 | locked release example build；`./scripts/bench.sh --profile smoke`（116/116）并上传报告 |
 | links | Python3.12 | `python3 scripts/check-links.py`（README/docs/frontend docs/examples/website 相对链接、HTML 资源、website JS 路由/路径） |
-| e2e.yml schedule（周日 04:00 UTC）/ workflow_dispatch | 1.99.1 / Node24 / Chrome | `npm ci`；locked metadata；release backend；bundle；49 Playwright（默认 48 通过 + 1 auth-only skip）；失败上传 `frontend/e2e/test-results` 与 stack logs。**不逐 PR 阻塞**（PR 由 Rust 测试 + 253 smoke 覆盖）；本地 `cd frontend && ./scripts/e2e.sh`。 |
+| e2e.yml schedule（周日 04:00 UTC）/ workflow_dispatch | 1.99.1 / Node24 / Chrome | `npm ci`；locked metadata；release backend；bundle；54 Playwright（默认 53 通过 + 1 auth-only skip）；失败上传 `frontend/e2e/test-results` 与 stack logs。**不逐 PR 阻塞**（PR 由 Rust 测试 + 253 smoke 覆盖）；本地 `cd frontend && ./scripts/e2e.sh`。 |
 
 工具链结论（与早先“后端 1.82”不同，已记录证据）：
 

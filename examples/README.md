@@ -131,6 +131,43 @@ PowerShell script in about 0.9 s (including pwsh startup). The health wait repor
 ready immediately in both runs; it still polls for up to 30 s so a just-launched backend has time
 to bind.
 
+## Offline load-test comparison
+
+`netchronicle analyze` seals two load-test runs and compares them. It works on files only and never
+opens the database. Try it with synthetic data from the repository root:
+
+```bash
+cargo build
+cargo run -p nc-analysis --example synthetic_runs -- /tmp/nc-runs
+for run in baseline candidate; do
+  ./target/debug/netchronicle analyze --store /tmp/nc-analysis import \
+    --manifest /tmp/nc-runs/$run/manifest.json \
+    --k6 /tmp/nc-runs/$run/k6.json \
+    --prometheus /tmp/nc-runs/$run/prometheus.json
+done
+./target/debug/netchronicle analyze --store /tmp/nc-analysis compare \
+  --workspace demo --app shop --baseline load-1.8.0 --candidate load-1.9.0
+```
+
+For your own runs, start from the generated `manifest.json` and note:
+
+- **k6**: add `p(99)` to `summaryTrendStats`. `steady_state` is `whole_run` only when the summary
+  covers nothing but the steady window; otherwise name its tag, e.g. `phase:steady`.
+- **Prometheus**: save the `query_range` response of the raw Tempo counters
+  `traces_service_graph_request_total`, `traces_service_graph_request_failed_total` and
+  `traces_service_graph_request_server_seconds_bucket` for the steady window. `rate()` results and
+  native histograms are rejected.
+- Set `missing_failures_mean_zero` only if the failure counter was part of the export. Otherwise the
+  error rate of calls without that counter stays unknown.
+- Missing conditions or coverage lead to `insufficient_evidence`, never to a pass.
+- `analyze rules` prints the default thresholds. They are starting points; tune them per pilot and
+  change `version` when you do.
+
+The same comparison is available over [HTTP](../docs/api.md#analysis-endpoints) and in the console under
+**Release comparison**. Both use the `analysis` directory inside the server's data directory.
+
+Other tools can write a `netchronicle.run-input/v1` file and use `analyze seal --input`.
+
 ## Smoke test layers
 
 The API-only examples and the console's own gates cover different contracts; neither replaces the

@@ -334,6 +334,7 @@ pub async fn graph_view(
     legend: &[LegendItem],
     empty_message: &str,
     #[default(true)] show_edge_labels: bool,
+    #[default("Nodes link to history; edges link to relation metrics.")] link_note: &str,
 ) -> Result<impl View> {
     let total_nodes = nodes.len();
     let total_edges = edges.len();
@@ -525,7 +526,7 @@ pub async fn graph_view(
 
             <div class="graph-footer">
                 <span class="table-note">(count_note.as_str())</span>
-                <span class="table-note">"Nodes link to history; edges link to relation metrics."</span>
+                <span class="table-note">(link_note)</span>
             </div>
         </div>
     })

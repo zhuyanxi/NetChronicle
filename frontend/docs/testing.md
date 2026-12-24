@@ -1,6 +1,6 @@
 # Testing report
 
-Everything below was run from `frontend/` on 2026-12-19 (Asia/Shanghai) against the checked-in
+Everything below was run from `frontend/` on 2026-12-19, with totals and the comparison spec refreshed on 2026-12-24 (Asia/Shanghai), against the checked-in
 canonical scenario (`seed/`), on macOS arm64, Rust 1.99.1, Node 24.14, Playwright 1.66 with system
 Chrome. NC-021 added the bearer-auth, timeout, health/readiness, dynamic `/api` security and
 CSRF/origin coverage; the default and `NC_API_TOKEN`-enabled smoke/e2e runs are both recorded
@@ -9,11 +9,11 @@ below. Commands are reproducible from a clean checkout.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings   # clean since NC-019 (0 warnings)
-./scripts/test.sh     # cargo test: 42 unit + 61 integration tests (103 total)
-./scripts/smoke.sh    # real stack, HTTP smoke: 253/253 checks
-./scripts/e2e.sh      # real stack, Playwright: 48 passed, 1 skipped (49 tests)
+./scripts/test.sh     # cargo test: 46 unit + 71 integration tests (117 total)
+./scripts/smoke.sh    # real stack, HTTP smoke: 258/258 checks
+./scripts/e2e.sh      # real stack, Playwright: 53 passed, 1 skipped (54 tests)
 # NC-021 auth-enabled runs (random token; never written to env.sh or logs):
-NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/smoke.sh   # 260/260 checks
+NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/smoke.sh   # 265/265 checks
 NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/e2e.sh 01-shell.spec.mjs 02-graph.spec.mjs 03-query.spec.mjs 04-ops.spec.mjs  # 47/47
 ```
 
@@ -24,13 +24,13 @@ NC_API_TOKEN="$(openssl rand -hex 24)" ./scripts/e2e.sh 01-shell.spec.mjs 02-gra
 | Rust unit | `cargo test --lib` | **42 passed** | Time/prop/parse helpers, theme redirect safety, graph layout determinism/bounds, chart geometry, canonical seed payloads/timeline/shortcut links; NC-021 env/timeout parsing + fallbacks, `Retry-After` parsing, `ApiError` helpers, token redaction, health model defaults/`is_ready`, CSRF policy/host matching and loopback detection |
 | Rust in-process routes | `cargo test --test routes` | **26 passed** | Shell + overview, hashed assets & immutable cache headers, security headers, 404 inside shell, backend-unreachable 502, degraded health + storage issues, theme cookie lifecycle, AS OF/DURING/DIFF (including belief `tx` propagation to DIFF's two snapshots and table links), combined-row pagination (cursor/next, exact fit, dangling-edge rule, URL filters), unified 405/413/415/422 error panels, validation + backend errors; NC-021 bearer header on every call + no leak, 401/403/408/429/503 panels with `Retry-After`/`x-request-id`, timeout → 504, health labels, CSRF allow/deny cases and configured origins |
 | Rust in-process pages | `cargo test --test pages` | **35 passed** | Traverse (incl. metric-window validation and node pagination / no false-positive caveat), path (metric/hop routes, local window validation, backend window-error mirroring, no stale NC-009 warning), history (positive-length timeline, no zero-length warning, version pagination), metrics (raw/step/404/picker + valid-time-only boundary copy), changes (cursor paging inside a commit, `has_more`, `gap`/`oldest_cursor`, invalid cursor, caught-up empty state), write (all batches, invalid JSON, backend error, seed order, PRG), jobs (async run-now/PRG, sync `--no-workers` success/failure without polling, workers-disabled warning, missing selection), API reference (capability groups, typed-schema wording, removal of old OpenAPI/capabilities caveats); NC-021 dynamic `/api` security/limits from live health (default + auth/CORS-enabled, token absent from HTML) |
-| HTTP smoke | `./scripts/smoke.sh` | **253/253 checks** (default); **260/260** auth-enabled | Fresh real stack: every page, query pagination/exact-fit/URL filters, 400/405/413/415/422 JSON error envelopes, validation (incl. overlay/history windows), DURING/history semantics and `tx=1`, anchor accounting, capability groups/OpenAPI schema copy, change-feed pagination, topology-tx/metric-time and pagination/error boundary copy, assets, theme POST, real write persistence, draft preservation, job run flash, backend state; NC-021 `/v1/health/live`, `/v1/health/ready`, extended health payload, Prometheus `/metrics`, `x-request-id`, dynamic `/api` security copy, and (auth mode) 401 envelope + `WWW-Authenticate`, token access and public health probes |
-| Browser E2E | `./scripts/e2e.sh` | **48 passed, 1 skipped** (49 tests) default; **47/47** auth specs | Real browser flows across every page, real writes verified through the backend, mobile modal nav, keyboard/labels/tables, graph pan/zoom and pagination, chart hover, clipboard copy, screenshots + zero console errors; NC-021 overview health rows, 19-row endpoint table, dynamic security text in both auth modes, cross-origin/cross-site 403 guard, auth-mode anonymous-401 check |
+| HTTP smoke | `./scripts/smoke.sh` | **258/258 checks** (default); **265/265** auth-enabled | Fresh real stack: every page, query pagination/exact-fit/URL filters, 400/405/413/415/422 JSON error envelopes, validation (incl. overlay/history windows), DURING/history semantics and `tx=1`, anchor accounting, capability groups/OpenAPI schema copy, change-feed pagination, topology-tx/metric-time and pagination/error boundary copy, assets, theme POST, real write persistence, draft preservation, job run flash, backend state; NC-021 `/v1/health/live`, `/v1/health/ready`, extended health payload, Prometheus `/metrics`, `x-request-id`, dynamic `/api` security copy, and (auth mode) 401 envelope + `WWW-Authenticate`, token access and public health probes |
+| Browser E2E | `./scripts/e2e.sh` | **53 passed, 1 skipped** (54 tests) default; **52/52** auth specs | Real browser flows across every page, real writes verified through the backend, mobile modal nav, keyboard/labels/tables, graph pan/zoom and pagination, chart hover, clipboard copy, screenshots + zero console errors; NC-021 overview health rows, 19-row endpoint table, dynamic security text in both auth modes, cross-origin/cross-site 403 guard, auth-mode anonymous-401 check |
 | Formatting | `cargo fmt --check` | **clean** | Standard rustfmt; Topcoat `view!` bodies are preserved as tokens |
 | Clippy | `cargo clippy --all-targets -- -D warnings` | **clean** | Rust 1.99 lint gate (27 lib + 4 test lints fixed in NC-019; no `#[allow]` added) |
 | Compiler | `cargo check --message-format=short` | **0 errors, 0 warnings** | Clean build of lib, binary and tests |
 
-Rust total: **103 tests** (42 + 26 + 35). Integration total: 61.
+Rust total: **117 tests** (46 + 26 + 35 + 10). Integration total: 71.
 
 ## Rust test harness
 
@@ -115,9 +115,9 @@ Notable coverage details:
   `Engine unavailable`) instead of “Engine unreachable”.
 * **NC-021 health, readiness and `/api`** — the overview health card renders Liveness, Readiness,
   Storage check and Shutting down rows, the WAL/snapshot/missing-segment summary and storage
-  issues; the `/api` endpoint table has 19 rows and the Security and limits card is derived from
+  issues; the `/api` endpoint table has 26 rows and the Security and limits card is derived from
   `health.security`/`health.limits`. Tests cover the default fixture (auth/CORS disabled) and an
-  auth + CORS + rate/in-flight-enabled health payload (19 endpoints, live auth/CORS copy,
+  auth + CORS + rate/in-flight-enabled health payload (26 endpoints, live auth/CORS copy,
   `NC_API_TOKEN` never in HTML, every backend call authenticated). Health `is_ready()` and the
   legacy-payload defaults are unit-tested, and `is_ok()` still means `status == "ok"`.
 * **NC-021 CSRF/origin guard** — same-origin browser POSTs (matching `Origin` + Host, with or
@@ -182,7 +182,7 @@ writes the token into `env.sh`. Checks include:
   303 → flash; final health/stats/topology/metrics assertions.
 * NC-021: overview Liveness/Readiness/Storage check/Shutting down rows and storage summary;
   `GET /v1/health/live` payload, `GET /v1/health/ready` full `status:"ready"` payload, extended
-  `/v1/health` fields, `x-request-id`, Prometheus-text `/metrics`; `/api` 19-endpoint table and
+  `/v1/health` fields, `x-request-id`, Prometheus-text `/metrics`; `/api` 26-endpoint table and
   dynamic security/limits/`NC_API_TOKEN`/`Retry-After`/`x-request-id` copy (default:
   “Bearer authentication is disabled”).
 * auth mode (only with `NC_API_TOKEN`): direct `/v1/stats` and `/v1/capabilities` without a token
@@ -191,8 +191,8 @@ writes the token into `env.sh`. Checks include:
   probes stay public without a token; `/api` shows “Bearer authentication is enabled” and
   “configured (server-side)”.
 
-Results of the last run: default **253/253 smoke checks passed — SMOKE OK**; with a random
-`NC_API_TOKEN` **260/260 passed — SMOKE OK** (the token was never printed by any script or log).
+Results of the last run: default **258/258 smoke checks passed — SMOKE OK**; with a random
+`NC_API_TOKEN` **265/265 passed — SMOKE OK** (the token was never printed by any script or log).
 
 ## Browser E2E
 
@@ -206,10 +206,11 @@ baseURL from `E2E_BASE_URL`, backend URL from `E2E_BACKEND_URL`). Specs:
 | `02-graph.spec.mjs` | 8 | AS OF + metric overlay; DURING positive-length/effective-interval semantics and belief `tx=1` (5 nodes, 0 edges; links keep tx); DIFF stats/tone counts and `tx=1` empty diff with reverse-diff keeping tx; node/edge clicks; zoom/pan/reset; empty result; DURING required-field validation + `aria-invalid` bridge; combined-row pagination (limit=3 inside nodes → node+edge page → edges-only → last, exact-fit limit=11 no Next, DIFF limit=2 with unchanged summary) |
 | `03-query.spec.mjs` | 15 | Traverse T2/T1/empty/validation/404 and node pagination; Path P2/P1/P4/failover/metric-window validation/no stale inconsistency warning, live disconnected pair (no route) vs absent endpoint (404); history positive-length timeline/picker/404 + version pagination; metrics raw chart + hover readout + chips, step buckets, 404 + picker, valid-time-only boundary copy |
 | `04-ops.spec.mjs` | 16 | Change feed cursor paging across commit boundaries (`next_cursor 1.1 → 1.3 → 2.0`), boundary normalization, `has_more`, links, follow state; write studio samples/invalid JSON/entity/relation/metrics writes verified through the backend/seed; jobs Run now for metrics.flush + catalog.persist via PRG; API reference capability groups (job/docs endpoints), typed-schema wording, 19 endpoints, dynamic security/limits, single-writer/metric-window/DURING-history/topology-tx-and-metric-time/query-pagination/errors/change-feed caveats, Swagger/OpenAPI links, clipboard copy; direct-backend unified JSON error-envelope checks; cross-origin/cross-site 403 guard; auth-mode anonymous-401 check (skipped unless `NC_API_TOKEN` is set) |
+| `05-analysis.spec.mjs` | 5 | Empty state; import two runs, compare, drill down, export with matching digest; repeated and conflicting import; different scenario without a verdict; 404 and phone width |
 
-Result of the last default run: **48 passed, 1 skipped** (49 tests; 30.4 s) — the skipped test is
-the auth-only case in `04-ops`. Auth-enabled run of `01`–`04` (screenshots excluded so the tracked
-images stay in the default no-token mode): **47 passed** (19.8 s), including the auth-mode check
+Result of the last default run: **53 passed, 1 skipped** (54 tests; 31.3 s) — the skipped test is
+the auth-only case in `04-ops`. Auth-enabled run of `01`–`05` (screenshots excluded so the tracked
+images stay in the default no-token mode): **52 passed** (21.3 s), including the auth-mode check
 that anonymous backend calls get 401 while the console stays usable.
 
 Notes:
@@ -231,7 +232,7 @@ Notes:
   carry it. The auth-mode test uses plain Node `fetch` for genuinely anonymous calls. The CSRF
   guard is still exercised in auth mode because browser forms send `Origin`/`Sec-Fetch-Site` and
   the console's own client adds the token server-side.
-* NC-021 default-mode e2e also asserts the overview health rows and the 19-row `/api` endpoint
+* NC-021 default-mode e2e also asserts the overview health rows and the 26-row `/api` endpoint
   table/security wording; the `/api` claims switch to “Bearer authentication is enabled” and
   “configured (server-side)” only when the token is present.
 
@@ -261,7 +262,7 @@ was unchanged.
 - `.github/workflows/ci.yml` `frontend` job (Rust 1.99.1, Node 24, Python 3.12) runs
   `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`,
   `cargo test --locked` (103), builds the locked release backend, runs `scripts/bundle.sh` and
-  `scripts/smoke.sh` (253 checks). Required on push main / PR.
+  `scripts/smoke.sh` (258 checks). Required on push main / PR.
 - `.github/workflows/e2e.yml` (weekly Sunday 04:00 UTC + `workflow_dispatch`) runs
   `cd e2e && npm ci` then `scripts/e2e.sh` against a fresh stack; failure artifacts include
   `e2e/test-results` and stack logs. Playwright is **not** a per-PR gate (system Chrome + Node 24);

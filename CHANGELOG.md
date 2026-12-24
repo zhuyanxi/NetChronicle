@@ -4,6 +4,18 @@ All notable changes to NetChronicle are recorded here. This project follows a li
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style; versions are release candidates
 until explicitly tagged.
 
+## [Unreleased]
+
+### Added
+
+- **Offline load-test comparison** (`netchronicle analyze`, crate `nc-analysis`): imports k6 and
+  Tempo service-graph exports, seals immutable runs and writes a reproducible JSON/Markdown report
+  with comparability, topology and metric differences, ranked leads and upstream impact. Verified
+  with synthetic data only; see [examples/README.md](examples/README.md#offline-load-test-comparison).
+- **Analysis API and console page**: seven `/v1/analysis` operations (26 JSON operations in total)
+  with reader/writer separation and bounded writes, plus **Release comparison** in the console for
+  uploads, side-by-side reports, evidence drill-down and export.
+
 ## [v0.3.0] — 2026-12-19
 
 **Status: internal preview / limited pilot — not production-ready.** This release includes the

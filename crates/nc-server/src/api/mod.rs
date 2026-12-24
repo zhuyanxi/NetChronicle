@@ -14,6 +14,7 @@
 //! operator needs.
 
 pub mod admin;
+pub mod analysis;
 pub mod dto;
 pub mod error;
 pub mod extract;
@@ -72,6 +73,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/changes", get(query::get_changes))
         .route("/v1/changes/stream", get(query::stream_changes))
+        .route("/v1/analysis/apps", get(analysis::list_apps))
+        .route(
+            "/v1/analysis/runs",
+            get(analysis::list_runs).post(analysis::seal_run),
+        )
+        .route(
+            "/v1/analysis/imports/k6-prometheus",
+            post(analysis::import_k6_prometheus),
+        )
+        .route(
+            "/v1/analysis/reports",
+            get(analysis::list_reports).post(analysis::create_report),
+        )
+        .route(
+            "/v1/analysis/reports/{workspace}/{app}/{report_id}",
+            get(analysis::get_report),
+        )
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(limit))

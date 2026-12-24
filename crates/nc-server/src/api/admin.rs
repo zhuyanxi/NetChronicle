@@ -326,7 +326,10 @@ pub async fn capabilities() -> Json<Value> {
         "write_endpoints": [
             "POST /v1/entities",
             "POST /v1/relations",
-            "POST /v1/metrics"
+            "POST /v1/metrics",
+            "POST /v1/analysis/runs",
+            "POST /v1/analysis/imports/k6-prometheus",
+            "POST /v1/analysis/reports"
         ],
         "read_endpoints": [
             "GET /v1/graph/as-of",
@@ -342,7 +345,11 @@ pub async fn capabilities() -> Json<Value> {
             "GET /v1/health/live",
             "GET /v1/health/ready",
             "GET /v1/jobs",
-            "GET /v1/jobs/{name}"
+            "GET /v1/jobs/{name}",
+            "GET /v1/analysis/apps",
+            "GET /v1/analysis/runs",
+            "GET /v1/analysis/reports",
+            "GET /v1/analysis/reports/{workspace}/{app}/{report_id}"
         ],
         "job_endpoints": [
             "GET /v1/jobs",

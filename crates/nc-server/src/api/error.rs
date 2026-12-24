@@ -46,6 +46,15 @@ impl ApiError {
         }
     }
 
+    /// 409 when an identifier is already taken by different content.
+    pub fn conflict(message: impl Into<String>) -> Self {
+        ApiError {
+            status: StatusCode::CONFLICT,
+            code: "conflict",
+            message: message.into(),
+        }
+    }
+
     /// 503 with the supplied message.
     pub fn unavailable(message: impl Into<String>) -> Self {
         ApiError {

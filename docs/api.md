@@ -6,7 +6,7 @@ Base URL: `http://127.0.0.1:8080`. All JSON bodies and responses are JSON; the o
 
 Interactive API documentation is available at `http://127.0.0.1:8080/swagger` after the server
 starts. Swagger UI's **Try it out** actions call this same server; the OpenAPI document is served
-at `/api-doc/openapi.json`. It is an OpenAPI 3.1.0 document describing all **19** JSON operations
+at `/api-doc/openapi.json`. It is an OpenAPI 3.1.0 document describing all **26** JSON operations
 reported by `GET /v1/capabilities`, with typed component schemas for the core requests, responses
 and the shared `ErrorEnvelope` (required fields, enums, pagination metadata and error statuses).
 
@@ -97,6 +97,7 @@ rejections are wrapped by the API, not returned as plain text):
 | `invalid_token` | 401 | malformed/duplicate `Authorization` or wrong bearer token; `WWW-Authenticate` carries `error="invalid_token"` |
 | `cors_origin_denied` | 403 | `Origin` is present but not in `NC_CORS_ORIGINS` |
 | `request_timeout` | 408 | request exceeded `NC_REQUEST_TIMEOUT_MS` |
+| `conflict` | 409 | a sealed run revision already holds different content |
 | `payload_too_large` | 413 | request body exceeds the configured `max_body_bytes` limit |
 | `unsupported_media_type` | 415 | JSON write endpoint called without `Content-Type: application/json` |
 | `rate_limited` | 429 | per-peer rate bucket exhausted; inspect `Retry-After` / `X-RateLimit-*` |
@@ -134,7 +135,7 @@ CORS, rate, overload, timeout) use the envelope above and carry `x-request-id`.
 
 ### OpenAPI document
 
-`GET /api-doc/openapi.json` returns an OpenAPI 3.1.0 document for all 19 JSON operations
+`GET /api-doc/openapi.json` returns an OpenAPI 3.1.0 document for all 26 JSON operations
 (`GET /v1/capabilities` is the machine-readable inventory of the same set). Request bodies are
 `$ref`s to typed schemas — `EntitiesRequest`, `RelationsRequest`, `MetricsRequest`,
 `TraverseRequest` and `PathRequest` — and every `200` response references a concrete response
@@ -168,7 +169,7 @@ repeated on every path**; they use the same `ErrorEnvelope` and are described in
 [Authentication, CORS and request limits](#authentication-cors-and-request-limits). The document
 also has no OAuth/bearer `securityScheme`, so Swagger UI cannot attach an `NC_API_TOKEN` header —
 use curl or your HTTP client with `Authorization: Bearer` when auth is enabled. New paths
-`/v1/health/live` and `/v1/health/ready` are included in the 19 operations.
+`/v1/health/live` and `/v1/health/ready` are included in the 26 operations.
 `/v1/relations/{id}/metrics` (and its Prometheus route label) uses the same `{id}` path parameter
 name as this reference; `id` is the dense relation id. Swagger UI at `/swagger/` is served from
 this same document with **Try it out** enabled when the API is unauthenticated.
@@ -807,6 +808,55 @@ new clients should send `cursor`.
 
 ---
 
+## Analysis endpoints
+
+Compare two load-test runs. Runs and reports are sealed files under `analysis/` in the data
+directory; these endpoints never read or change the live graph. The CLI (`netchronicle analyze`)
+uses the same store by default. See [the walkthrough](../examples/README.md#offline-load-test-comparison)
+for preparing exports.
+
+| endpoint | purpose |
+|---|---|
+| `GET /v1/analysis/apps` | workspace and application pairs with data |
+| `GET /v1/analysis/runs?workspace=&app=` | sealed runs, ordered by run id and revision |
+| `POST /v1/analysis/runs` | seal a `netchronicle.run-input/v1` package |
+| `POST /v1/analysis/imports/k6-prometheus` | import a k6 summary with service-graph exports |
+| `GET /v1/analysis/reports?workspace=&app=` | stored reports, ordered by report id |
+| `POST /v1/analysis/reports` | compare two sealed runs |
+| `GET /v1/analysis/reports/{workspace}/{app}/{report_id}` | read or export a report |
+
+Imports send each exported file as text, so that its digest matches the original file:
+
+```bash
+jq -n --rawfile manifest manifest.json --rawfile k6 k6.json --rawfile p prometheus.json \
+  '{manifest: $manifest, k6: $k6, prometheus: [$p]}' |
+  curl -s http://127.0.0.1:8080/v1/analysis/imports/k6-prometheus \
+    -H 'content-type: application/json' --data-binary @-
+```
+
+A comparison names both runs; `revision` defaults to the newest and `rules` to the built-in ones:
+
+```json
+{ "workspace": "demo", "app": "shop",
+  "baseline": { "run_id": "load-1.8.0" }, "candidate": { "run_id": "load-1.9.0", "revision": 1 } }
+```
+
+* **Repeats are safe.** Equal content returns 200 with `already_sealed` or `already_exists`. A
+  revision that already holds different content returns 409 `conflict`; seal a new revision instead.
+* **Unknown fields are rejected** with 422 in request bodies, unlike the rest of the API.
+* **Lists** take `limit` (1..=100, default 50) and `cursor` (`next_cursor` of the previous page).
+* **Export** takes `format=json` (default) or `format=markdown`. The JSON body is the sealed
+  document byte for byte: its SHA-256 is the digest in the `ETag` header.
+* **Limits.** Bodies follow `NC_MAX_BODY_BYTES`. At most two analysis writes run at once per data
+  directory; more get 503 `overloaded` with `Retry-After: 1`.
+* **Access.** In tenant mode readers can list and export, writers can also import and compare, and
+  every tenant has its own store. `workspace` only groups runs inside one store; it is not an
+  access boundary.
+* Deleting is CLI-only: `netchronicle analyze delete` removes a revision and its reports. Do not
+  run it while a comparison of that run is in progress.
+
+---
+
 ## Operational endpoints
 
 ### `GET /v1/health`
@@ -990,7 +1040,9 @@ resources, time unit and interval semantics. Also the socket smoke test
   "interval_semantics": "half_open",
   "queries": ["as_of", "during", "diff", "traverse", "path"],
   "write_endpoints": [
-    "POST /v1/entities", "POST /v1/relations", "POST /v1/metrics"
+    "POST /v1/entities", "POST /v1/relations", "POST /v1/metrics",
+    "POST /v1/analysis/runs", "POST /v1/analysis/imports/k6-prometheus",
+    "POST /v1/analysis/reports"
   ],
   "read_endpoints": [
     "GET /v1/graph/as-of", "GET /v1/graph/during", "GET /v1/graph/diff",
@@ -998,7 +1050,9 @@ resources, time unit and interval semantics. Also the socket smoke test
     "GET /v1/entities/{kind}/{key}/history",
     "GET /v1/relations/{id}/metrics", "GET /v1/changes",
     "GET /v1/stats", "GET /v1/health", "GET /v1/health/live",
-    "GET /v1/health/ready", "GET /v1/jobs", "GET /v1/jobs/{name}"
+    "GET /v1/health/ready", "GET /v1/jobs", "GET /v1/jobs/{name}",
+    "GET /v1/analysis/apps", "GET /v1/analysis/runs", "GET /v1/analysis/reports",
+    "GET /v1/analysis/reports/{workspace}/{app}/{report_id}"
   ],
   "job_endpoints": [
     "GET /v1/jobs", "GET /v1/jobs/{name}", "POST /v1/jobs/{name}/run"
@@ -1020,12 +1074,12 @@ resources, time unit and interval semantics. Also the socket smoke test
 ```
 
 `write_endpoints`, `read_endpoints` and `job_endpoints` enumerate every JSON API operation except
-`GET /v1/capabilities` itself, which is the 19th JSON operation and is listed in
+`GET /v1/capabilities` itself, which is the 26th JSON operation and is listed in
 `docs_endpoints` alongside the OpenAPI document and Swagger UI. Together the four lists cover all
-19 operations (the read list gained `GET /v1/health/live` and `GET /v1/health/ready`). `GET /v1/jobs`
+26 operations (the read list gained `GET /v1/health/live` and `GET /v1/health/ready`). `GET /v1/jobs`
 and `GET /v1/jobs/{name}` appear in both `read_endpoints` and `job_endpoints`;
 `POST /v1/jobs/{name}/run` is only in `job_endpoints`. `GET /metrics` is Prometheus text, not one
-of the 19 JSON operations, and is not listed in OpenAPI. Old fields and their values are unchanged:
+of the 26 JSON operations, and is not listed in OpenAPI. Old fields and their values are unchanged:
 the job, docs, health and notes additions are additive.
 
 ### `GET /v1/jobs` · `GET /v1/jobs/{name}` · `POST /v1/jobs/{name}/run`

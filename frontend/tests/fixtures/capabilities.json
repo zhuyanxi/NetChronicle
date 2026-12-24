@@ -43,13 +43,20 @@
     "GET /v1/health/live",
     "GET /v1/health/ready",
     "GET /v1/jobs",
-    "GET /v1/jobs/{name}"
+    "GET /v1/jobs/{name}",
+    "GET /v1/analysis/apps",
+    "GET /v1/analysis/runs",
+    "GET /v1/analysis/reports",
+    "GET /v1/analysis/reports/{workspace}/{app}/{report_id}"
   ],
   "time_unit": "microseconds_since_epoch",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "write_endpoints": [
     "POST /v1/entities",
     "POST /v1/relations",
-    "POST /v1/metrics"
+    "POST /v1/metrics",
+    "POST /v1/analysis/runs",
+    "POST /v1/analysis/imports/k6-prometheus",
+    "POST /v1/analysis/reports"
   ]
 }

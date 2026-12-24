@@ -521,7 +521,7 @@ ignored for forward compatibility; known invalid values and inconsistent windows
   mutates state.
 * `GET /metrics` is a separate non-JSON Prometheus surface built from live store gauges and
   in-process request/job counters. It is protected by the same bearer token when configured and
-  is not one of the 19 JSON operations in capabilities/OpenAPI.
+  is not one of the 26 JSON operations in capabilities/OpenAPI.
 
 ## 6. Workers
 
@@ -638,7 +638,7 @@ terminal status/detail/error (HTTP 200 records a `failed` run instead of hiding 
 19. **The OpenAPI document describes the real wire contract.** Core request/response DTOs are
     `ToSchema` components (required fields, enums, pagination and diff/history shapes), all
     non-2xx responses reference the shared `ErrorEnvelope`, and `GET /v1/capabilities` lists
-    the complete write/read/job/docs endpoint groups covering all 19 JSON operations.
+    the complete write/read/job/docs endpoint groups covering all 26 JSON operations.
 20. **Derived indexes are never authoritative.** Adjacency type lists, the nested entity lookup and
     metric owner indexes can always be rebuilt from `out_adj`/`in_adj`, entity/relation records and
     `series`; snapshot/WAL formats stay unchanged. Insert, rollback and snapshot restore keep them

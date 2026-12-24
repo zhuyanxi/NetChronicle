@@ -4,8 +4,8 @@
 (2024) backend. `frontend/tests/support/mod.rs` replays those files through an
 in-process mock; `tests/routes.rs` and `tests/pages.rs` assert the console's
 behaviour against them. The **real** stack is exercised separately by
-`scripts/smoke.sh` (253 HTTP checks default; 260 with `NC_API_TOKEN`) and `scripts/e2e.sh`
-(49 Playwright tests default: 48 passed + 1 auth-only skip; 47 auth-mode non-screenshot specs).
+`scripts/smoke.sh` (258 HTTP checks default; 265 with `NC_API_TOKEN`) and `scripts/e2e.sh`
+(54 Playwright tests default: 53 passed + 1 auth-only skip; 52 auth-mode non-screenshot specs).
 
 Keeping fixtures honest matters because a contract change can pass a stale mock
 while breaking the real console. This page is the gate for changing them.
@@ -40,7 +40,8 @@ console fixtures.
 Existing fixture → endpoint mapping lives in `frontend/tests/support/mod.rs`
 (e.g. `asof-k5` ← `GET /v1/graph/as-of?t=<K5>`, `during-k0-k20`,
 `diff-k5-k17`, `history-api7d9`, `traverse-t1/t2`, `path-p1/p2/p4`,
-`stats`, `capabilities`, `health`, `changes`, `jobs`). Capture each file from
+`stats`, `capabilities`, `health`, `changes`, `jobs`). The `analysis-*` files come from importing the
+`synthetic_runs` example of `nc-analysis` and comparing `load-1.8.0` with `load-1.9.0`. Capture each file from
 the corresponding live response; use the same query strings the mock matches.
 The NC-021 `health` fixture carries the `live`/`ready`/`storage_ok`/`shutting_down`/`storage`/
 `security`/`limits`/`checks` fields captured from the seeded backend, and `capabilities` adds
@@ -60,11 +61,11 @@ counts or invent fields.
 cd frontend
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test                                   # 42 unit + 26 routes + 35 pages (103 total)
+cargo test                                   # 46 unit + 26 routes + 35 pages + 10 analysis (117 total)
 cargo test --test routes fixture_sanity_check_matches_the_canonical_scenario
 cargo test --test pages
-./scripts/smoke.sh                           # 253 checks against the real stack (260 auth-enabled)
-./scripts/e2e.sh                             # 49 Playwright tests (if UI/stack touched; 48+1 skip default)
+./scripts/smoke.sh                           # 258 checks against the real stack (265 auth-enabled)
+./scripts/e2e.sh                             # 54 Playwright tests (if UI/stack touched; 53+1 skip default)
 ```
 
 `tests/routes.rs::fixture_sanity_check_matches_the_canonical_scenario` is the

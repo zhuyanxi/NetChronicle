@@ -2,12 +2,19 @@
 
 use std::sync::Arc;
 
+use nc_analysis::store::Store;
 use nc_core::{DataDirLock, Database, DbConfig};
 use nc_meta::{MetaStore, Scheduler};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use crate::config::ServerConfig;
 use crate::observe::RuntimeObservability;
+
+/// Sealed runs and reports, relative to the data directory.
+pub const ANALYSIS_DIR: &str = "analysis";
+
+/// Imports and comparisons that may run at once.
+pub const ANALYSIS_CONCURRENCY: usize = 2;
 
 /// Everything a handler needs.
 pub struct AppState {
@@ -22,6 +29,8 @@ pub struct AppState {
     pub config: Arc<ServerConfig>,
     /// Runtime metrics, rate limiter and concurrency limiter.
     pub observe: Arc<RuntimeObservability>,
+    /// Slots for memory-heavy analysis writes.
+    pub analysis_permits: Arc<Semaphore>,
     /// Identity of this process inside the lease table.
     pub worker_id: String,
     /// Start time in epoch microseconds.
@@ -94,6 +103,7 @@ impl AppState {
             scheduler,
             config: Arc::new(config),
             observe,
+            analysis_permits: Arc::new(Semaphore::new(ANALYSIS_CONCURRENCY)),
             worker_id,
             started_at: nc_meta::now_millis() * 1000,
             shutdown_tx,
@@ -114,6 +124,11 @@ impl AppState {
     /// A receiver that wakes when shutdown is requested.
     pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
+    }
+
+    /// Store of sealed runs and reports inside this data directory.
+    pub fn analysis_store(&self) -> Store {
+        Store::new(self.config.data_dir.join(ANALYSIS_DIR))
     }
 
     /// Path of the exclusive data-directory lock file.

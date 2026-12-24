@@ -25,4 +25,8 @@ fi
 # shellcheck disable=SC1090
 source "${NC_RUN_DIR:-/tmp/netchronicle-console-run}/env.sh"
 
+# Synthetic load-test exports for the comparison spec.
+export E2E_RUNS_DIR="${NC_RUN_DIR:-/tmp/netchronicle-console-run}/load-test-runs"
+(cd .. && cargo run --quiet --locked -p nc-analysis --example synthetic_runs -- "$E2E_RUNS_DIR" >/dev/null)
+
 (cd e2e && ./node_modules/.bin/playwright test --config playwright.config.mjs "$@")

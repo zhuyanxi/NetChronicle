@@ -73,7 +73,7 @@ cargo build --release
 
 Open `http://127.0.0.1:8080/swagger` for the interactive API reference and **Try it out**.
 The OpenAPI 3.1 document (`/api-doc/openapi.json`) carries typed component schemas for the core
-requests, responses and the shared `ErrorEnvelope`; `GET /v1/capabilities` lists all 19 JSON
+requests, responses and the shared `ErrorEnvelope`; `GET /v1/capabilities` lists all 26 JSON
 operations in write/read/job groups plus docs, and `GET /v1/stats` separates true
 anchors/full_snapshots from delta versions and absence markers.
 
@@ -399,6 +399,7 @@ disk-full and corruption handling, upgrade steps and console deployment — is
 crates/
   nc-core/     storage engine: version chains, WAL, snapshots, metric segments, query engine
   nc-meta/     SQLite metadata + lease-based job scheduler
+  nc-analysis/ sealed load-test runs, cross-run comparison, regression reports (offline, see examples/README.md)
   nc-server/   HTTP API (axum), worker runtime, CLI
 docs/
   api.md, architecture.md, operations.md
@@ -478,9 +479,9 @@ pwsh -File examples/smoke.ps1 -Base http://127.0.0.1:8080   # PowerShell 7 equiv
 
 Smoke layers, from narrowest to broadest: `examples/smoke.*` (58 API-only assertions, one sweep
 with a metric traversal that actually crosses an edge — `rps avg >= 130` from api-7d9), the console
-`frontend/scripts/smoke.sh` (253 HTTP checks across every page/stack integration; 260 with
-`NC_API_TOKEN`) and `frontend/scripts/e2e.sh` (49 Playwright tests: 48 passed + one auth-only skip
-in default mode; 47/47 auth-enabled specs). The console's
+`frontend/scripts/smoke.sh` (258 HTTP checks across every page/stack integration; 265 with
+`NC_API_TOKEN`) and `frontend/scripts/e2e.sh` (54 Playwright tests: 53 passed + one auth-only skip
+in default mode; 52/52 auth-enabled specs). The console's
 canonical seed is `frontend/scripts/seed-canonical.py --verify`; see
 [examples/README.md](examples/README.md#smoke-test-layers) for the layer comparison.
 
@@ -494,11 +495,11 @@ The root backend workspace (edition 2021, **MSRV 1.88**) and the separate fronte
 * [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on pushes to `main`, pull requests and
   `workflow_dispatch`: backend tests on Rust **1.88.0** and **1.99.1** (default + `--all-features`,
   `--locked`); on **1.99.1** also fmt, clippy (`-D warnings`) and rustdoc (`-D warnings`); frontend
-  fmt/clippy/tests + asset bundle + the 253-check smoke stack; the 116-check benchmark smoke
+  fmt/clippy/tests + asset bundle + the 258-check smoke stack; the 116-check benchmark smoke
   profile; and the repo link checker. Required gates roll up into the `CI summary` job.
-* [.github/workflows/e2e.yml](.github/workflows/e2e.yml) runs the 49-test Playwright suite weekly
-  (Sunday 04:00 UTC) and on demand — default 48 passed + one auth-only skip; auth mode 01–04
-  47/47. Playwright is not a per-PR gate because it needs Node 24 and system Chrome. Run it
+* [.github/workflows/e2e.yml](.github/workflows/e2e.yml) runs the 54-test Playwright suite weekly
+  (Sunday 04:00 UTC) and on demand — default 53 passed + one auth-only skip; auth mode 01–05
+  52/52. Playwright is not a per-PR gate because it needs Node 24 and system Chrome. Run it
   locally with `cd frontend && ./scripts/e2e.sh`.
 * [CONTRIBUTING.md](CONTRIBUTING.md) documents the dual-toolchain policy, local commands, PR
   template, commit conventions and the fixture gate; see

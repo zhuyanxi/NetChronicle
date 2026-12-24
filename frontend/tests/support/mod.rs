@@ -30,6 +30,10 @@ pub fn fixture(name: &str) -> &'static str {
         "health" => include_str!("../fixtures/health.json"),
         "stats" => include_str!("../fixtures/stats.json"),
         "capabilities" => include_str!("../fixtures/capabilities.json"),
+        "analysis-apps" => include_str!("../fixtures/analysis-apps.json"),
+        "analysis-runs" => include_str!("../fixtures/analysis-runs.json"),
+        "analysis-reports" => include_str!("../fixtures/analysis-reports.json"),
+        "analysis-report" => include_str!("../fixtures/analysis-report.json"),
         "jobs" => include_str!("../fixtures/jobs.json"),
         "job-metrics-flush" => include_str!("../fixtures/job-metrics-flush.json"),
         "changes" => include_str!("../fixtures/changes.json"),
@@ -728,6 +732,9 @@ pub fn canonical_handler(request: &MockRequest) -> MockResponse {
                 )
             }
         }
+        ("GET", "/v1/analysis/apps") => MockResponse::ok(fixture("analysis-apps")),
+        ("GET", "/v1/analysis/runs") => MockResponse::ok(fixture("analysis-runs")),
+        ("GET", "/v1/analysis/reports") => MockResponse::ok(fixture("analysis-reports")),
         _ => MockResponse::error(
             404,
             "route_not_found",

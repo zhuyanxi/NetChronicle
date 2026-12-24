@@ -288,6 +288,10 @@ async fn capabilities_list_jobs_and_docs_and_cover_every_operation() {
             "GET /v1/health/ready",
             "GET /v1/jobs",
             "GET /v1/jobs/{name}",
+            "GET /v1/analysis/apps",
+            "GET /v1/analysis/runs",
+            "GET /v1/analysis/reports",
+            "GET /v1/analysis/reports/{workspace}/{app}/{report_id}",
         ]
     );
     assert_eq!(
@@ -312,11 +316,14 @@ async fn capabilities_list_jobs_and_docs_and_cover_every_operation() {
             "POST /v1/entities",
             "POST /v1/relations",
             "POST /v1/metrics",
+            "POST /v1/analysis/runs",
+            "POST /v1/analysis/imports/k6-prometheus",
+            "POST /v1/analysis/reports",
         ]
     );
 
-    // read + write + job cover 18 JSON operations; capabilities itself is the
-    // 19th and lives in docs_endpoints. The union of all four lists covers
+    // read + write + job cover 25 JSON operations; capabilities itself is the
+    // 26th and lives in docs_endpoints. The union of all four lists covers
     // every JSON operation in the OpenAPI document plus the documentation
     // resource paths.
     let mut union = BTreeSet::new();
@@ -352,13 +359,20 @@ async fn capabilities_list_jobs_and_docs_and_cover_every_operation() {
         "GET /v1/entities/{kind}/{key}/history",
         "GET /v1/relations/{id}/metrics",
         "GET /v1/changes",
+        "GET /v1/analysis/apps",
+        "GET /v1/analysis/runs",
+        "POST /v1/analysis/runs",
+        "POST /v1/analysis/imports/k6-prometheus",
+        "GET /v1/analysis/reports",
+        "POST /v1/analysis/reports",
+        "GET /v1/analysis/reports/{workspace}/{app}/{report_id}",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
     assert_eq!(
         union, expected,
-        "capabilities lists must cover all 19 JSON ops"
+        "capabilities lists must cover all 26 JSON ops"
     );
 
     let mut non_docs = BTreeSet::new();
@@ -753,6 +767,13 @@ async fn swagger_ui_and_openapi_are_served() {
         ("/v1/entities/{kind}/{key}/history", "get"),
         ("/v1/relations/{id}/metrics", "get"),
         ("/v1/changes", "get"),
+        ("/v1/analysis/apps", "get"),
+        ("/v1/analysis/runs", "get"),
+        ("/v1/analysis/runs", "post"),
+        ("/v1/analysis/imports/k6-prometheus", "post"),
+        ("/v1/analysis/reports", "get"),
+        ("/v1/analysis/reports", "post"),
+        ("/v1/analysis/reports/{workspace}/{app}/{report_id}", "get"),
     ];
     for (path, method) in operations {
         assert!(
@@ -765,8 +786,8 @@ async fn swagger_ui_and_openapi_are_served() {
         documented_operations += item.as_object().unwrap().len();
     }
     assert_eq!(
-        documented_operations, 19,
-        "the document must describe exactly the 19 JSON operations"
+        documented_operations, 26,
+        "the document must describe exactly the 26 JSON operations"
     );
     assert!(
         spec["paths"]["/v1/relations/{id}/metrics"]["get"]["parameters"]

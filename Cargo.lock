@@ -809,6 +809,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nc-analysis"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "utoipa",
+]
+
+[[package]]
 name = "nc-core"
 version = "0.3.0"
 dependencies = [
@@ -847,6 +859,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "jsonwebtoken",
+ "nc-analysis",
  "nc-core",
  "nc-meta",
  "parking_lot",

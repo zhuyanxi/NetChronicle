@@ -8,6 +8,7 @@
 //! job wait are configurable through `NC_API_CONNECT_TIMEOUT_MS`,
 //! `NC_API_TIMEOUT_MS` and `NC_JOB_WAIT_MS`.
 
+pub mod analysis;
 pub mod models;
 
 use std::fmt;
@@ -317,6 +318,14 @@ fn parse_retry_after(raw: &str) -> Option<u64> {
     Some((when.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64)
 }
 
+struct RawResponse {
+    url: Url,
+    status: u16,
+    headers: reqwest::header::HeaderMap,
+    body: Vec<u8>,
+    request_id: Option<String>,
+}
+
 /// Client-side view of one backend endpoint.
 #[derive(Clone)]
 pub struct ApiClient {
@@ -435,6 +444,21 @@ impl ApiClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<Value, ApiError> {
+        let method_name = method.as_str().to_string();
+        let raw = self.request(method, path, query, body).await?;
+        let text = String::from_utf8_lossy(&raw.body);
+        serde_json::from_str::<Value>(&text)
+            .map_err(|_| decode_error(&method_name, &raw.url, raw.status, &text, raw.request_id))
+    }
+
+    /// Sends one request and returns the body of a successful response as is.
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<RawResponse, ApiError> {
         let url = self.build_url(path, query)?;
         let method_name = method.as_str().to_string();
         let path_name = path.to_string();
@@ -465,6 +489,7 @@ impl ApiClient {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
+        let headers = response.headers().clone();
         let bytes = response.bytes().await.map_err(|error| {
             if error.is_timeout() {
                 ApiError {
@@ -490,18 +515,16 @@ impl ApiClient {
                 }
             }
         })?;
-        let text = String::from_utf8_lossy(&bytes);
         if status.is_success() {
-            serde_json::from_str::<Value>(&text).map_err(|_| {
-                decode_error(
-                    &method_name,
-                    &url,
-                    status.as_u16(),
-                    &text,
-                    request_id.clone(),
-                )
+            Ok(RawResponse {
+                url,
+                status: status.as_u16(),
+                headers,
+                body: bytes.to_vec(),
+                request_id,
             })
         } else {
+            let text = String::from_utf8_lossy(&bytes);
             let envelope = serde_json::from_str::<ErrorEnvelope>(&text).ok();
             match envelope {
                 Some(ErrorEnvelope { error }) => Err(ApiError {

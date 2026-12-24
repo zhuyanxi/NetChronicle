@@ -1298,8 +1298,8 @@ async fn api_page_renders_capabilities_endpoints_and_caveats() {
             "Health probes",
             "Prometheus metrics",
             "GET /metrics",
-            "19 JSON endpoints",
-            "19 JSON operations",
+            "26 JSON endpoints",
+            "26 JSON operations",
             "not an ErrorEnvelope",
             "/v1/health/live",
             "/v1/health/ready",
@@ -1313,7 +1313,7 @@ async fn api_page_renders_capabilities_endpoints_and_caveats() {
             "NC_API_TOKEN",
         ],
     );
-    assert!(response.contains("19 endpoints"), "expected endpoint count");
+    assert!(response.contains("26 endpoints"), "expected endpoint count");
     assert!(
         !response.contains("17 endpoints"),
         "the stale 17-endpoint count must be gone"

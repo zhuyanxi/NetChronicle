@@ -12,6 +12,7 @@ pub enum Section {
     Overview,
     Graph,
     Changes,
+    Analysis,
     Traverse,
     Path,
     History,
@@ -42,7 +43,12 @@ impl NavGroup {
 
     pub const fn sections(self) -> &'static [Section] {
         match self {
-            NavGroup::Observe => &[Section::Overview, Section::Graph, Section::Changes],
+            NavGroup::Observe => &[
+                Section::Overview,
+                Section::Graph,
+                Section::Changes,
+                Section::Analysis,
+            ],
             NavGroup::Query => &[
                 Section::Traverse,
                 Section::Path,
@@ -55,10 +61,11 @@ impl NavGroup {
 }
 
 impl Section {
-    pub const ALL: [Section; 10] = [
+    pub const ALL: [Section; 11] = [
         Section::Overview,
         Section::Graph,
         Section::Changes,
+        Section::Analysis,
         Section::Traverse,
         Section::Path,
         Section::History,
@@ -73,6 +80,7 @@ impl Section {
             Section::Overview => "Overview",
             Section::Graph => "Graph explorer",
             Section::Changes => "Change feed",
+            Section::Analysis => "Release comparison",
             Section::Traverse => "Traverse",
             Section::Path => "Path finder",
             Section::History => "Entity history",
@@ -88,6 +96,7 @@ impl Section {
             Section::Overview => "Overview",
             Section::Graph => "Graph",
             Section::Changes => "Changes",
+            Section::Analysis => "Compare",
             Section::Traverse => "Traverse",
             Section::Path => "Path",
             Section::History => "History",
@@ -103,6 +112,7 @@ impl Section {
             Section::Overview => "/",
             Section::Graph => "/graph",
             Section::Changes => "/changes",
+            Section::Analysis => "/analysis",
             Section::Traverse => "/traverse",
             Section::Path => "/path",
             Section::History => "/history",
@@ -118,6 +128,7 @@ impl Section {
             Section::Overview => Icon::Overview,
             Section::Graph => Icon::Graph,
             Section::Changes => Icon::Activity,
+            Section::Analysis => Icon::Layers,
             Section::Traverse => Icon::Route,
             Section::Path => Icon::Flag,
             Section::History => Icon::Clock,
@@ -168,6 +179,30 @@ impl PageMeta {
             Section::Changes,
             "Change feed",
             "Incremental commit log for keeping a live view in sync. The feed is an in-memory ring and resets when the backend restarts.",
+        )
+    }
+
+    pub const fn analysis() -> Self {
+        Self::new(
+            Section::Analysis,
+            "Release comparison",
+            "Compare two sealed load-test runs and review what changed between them.",
+        )
+    }
+
+    pub const fn analysis_import() -> Self {
+        Self::new(
+            Section::Analysis,
+            "Import a load-test run",
+            "Seal a k6 summary and its Prometheus service-graph exports as one immutable run.",
+        )
+    }
+
+    pub const fn analysis_report() -> Self {
+        Self::new(
+            Section::Analysis,
+            "Comparison report",
+            "Observations and leads from two sealed runs. Nothing here proves a cause.",
         )
     }
 
